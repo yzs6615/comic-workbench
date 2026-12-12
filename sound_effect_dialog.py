@@ -129,6 +129,7 @@ class SoundEffectControls(QToolButton):
             self.window.error(exc)
             return
         self.reload()
+        self.window.schedule_flow()
 
     def populate(self):
         menu = self.menu()
@@ -203,4 +204,5 @@ class SoundEffectControls(QToolButton):
             self.window.error(exc)
             return
         self.reload()
+        self.window.schedule_flow()
         self.window.statusBar().showMessage("拟声词图层已保存")

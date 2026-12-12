@@ -88,6 +88,7 @@ def run_ink(project, targets, text_plan, image_config, progress, *, generate=Non
                 counts["errors"].append(f"对白 {original.id} 译文已更改，已跳过。")
                 continue
             ink = None
+            keep_existing_ink = False
             try:
                 if service_block:
                     raise ImageConfigurationError(service_block)
@@ -107,10 +108,19 @@ def run_ink(project, targets, text_plan, image_config, progress, *, generate=Non
             except ImageConfigurationError as exc:
                 service_block = str(exc)
                 note = f"本次任务暂停图像请求，已回退本地。{service_block}"
+                if bubble.gen_mode == "generated" and bubble.generated_ink is not None:
+                    keep_existing_ink = True
+                    counts["errors"].append(f"对白 {bubble.id} 图像服务配置或额度异常，已保留原生成字层：{service_block}")
             except ImageServiceError as exc:
                 note = f"图像服务未完成，已回退本地。{exc}"
+                if bubble.gen_mode == "generated" and bubble.generated_ink is not None:
+                    keep_existing_ink = True
+                    counts["errors"].append(f"对白 {bubble.id} 图像服务失败，已保留原生成字层：{exc}")
             except (ValueError, RuntimeError, OSError) as exc:
                 note = f"文字图层未通过检查，已回退本地。{exc}"
+            if keep_existing_ink:
+                counts["skipped"] += 1
+                continue
             try:
                 project.set_generated_lettering(bubble, ink, model=image_config.model, note=note)
             except (ValueError, KeyError) as exc:

@@ -73,9 +73,10 @@ class LibraryStore:
     def __init__(self, path):
         self.path = Path(path).expanduser().absolute()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, isolation_level=None)
+        self._db = sqlite3.connect(self.path, isolation_level=None, timeout=10.0)
         self._db.row_factory = sqlite3.Row
         try:
+            self._db.execute("PRAGMA busy_timeout = 10000")
             self._db.execute("PRAGMA foreign_keys = ON")
             with self._write():
                 app = self._db.execute("PRAGMA application_id").fetchone()[0]

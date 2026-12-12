@@ -2,7 +2,9 @@
 
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -12,7 +14,8 @@ from pathlib import Path
 from emphasis import validate_ranges
 
 APPLICATION_ID = int.from_bytes(b"CMWB", "big")
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
+SCAN_STATUSES = ("unscanned", "scanning", "done", "no_dialogue", "failed", "cancelled", "needs_rescan")
 
 _METADATA_ROWS = {
     "characters": ("name", "voice"),
@@ -230,12 +233,15 @@ class Project:
         self.path = path
         self._connection = connection
         self._savepoints = count()
+        self._tx_depth = 0
+        self._seen_review_revs: dict[int, int] = {}
 
     @staticmethod
     def _connect(path: Path, *, readonly=False) -> sqlite3.Connection:
         mode = "ro" if readonly else "rw"
-        db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
+        db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, isolation_level=None, timeout=10.0)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 10000")
         db.execute("PRAGMA foreign_keys = ON")
         return db
 
@@ -245,6 +251,7 @@ class Project:
         # Reserve atomically. An existing project or unrelated file must survive.
         with path.open("xb"):
             pass
+        path = path.resolve(strict=True)
         db = None
         try:
             db = cls._connect(path)
@@ -285,6 +292,7 @@ class Project:
                 project._add_role_queue()
                 project._add_source_checks()
                 project._add_page_positions()
+                project._add_v14_tables()
             return project
         except BaseException:
             if db is not None:
@@ -296,6 +304,7 @@ class Project:
     def open(cls, path: str | Path, *, readonly=False) -> "Project":
         path = Path(path).expanduser().resolve(strict=True)
         db = cls._connect(path, readonly=readonly)
+        backup_path = None
         try:
             if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
                 raise ValueError("这个文件不是漫画工作台工程。")
@@ -320,6 +329,13 @@ class Project:
                         source.close()
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA foreign_keys = ON")
+                else:
+                    backup_path = path.with_name(f".{path.name}.v{version}.bak")
+                    try:
+                        shutil.copy2(path, backup_path)
+                    except OSError:
+                        backup_path.unlink(missing_ok=True)
+                        backup_path = None
                 # Recheck under a write lock in case a second window has already migrated.
                 db.execute("BEGIN IMMEDIATE")
                 current_version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -348,15 +364,35 @@ class Project:
                     project._add_source_checks()
                 if 1 <= current_version <= 12:
                     project._add_page_positions()
+                if 1 <= current_version <= 13:
+                    project._add_v14_tables()
+                if current_version < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 db.commit()
+                if backup_path is not None:
+                    backup_path.unlink(missing_ok=True)
+                    backup_path = None
             if readonly:
                 db.execute("PRAGMA query_only = ON")
         except sqlite3.DatabaseError as exc:
+            if db.in_transaction:
+                db.rollback()
             db.close()
+            if backup_path is not None and backup_path.exists():
+                try:
+                    os.replace(backup_path, path)
+                except OSError:
+                    pass
             raise ValueError("无法读取工程：文件格式错误或数据库已损坏。") from exc
         except BaseException:
+            if db.in_transaction:
+                db.rollback()
             db.close()
+            if backup_path is not None and backup_path.exists():
+                try:
+                    os.replace(backup_path, path)
+                except OSError:
+                    pass
             raise
         return cls(path, db)
 
@@ -496,6 +532,11 @@ class Project:
 
     def _sync_variants_on_edit(self, bubble, previous_text, *, protect=False, keep_candidate=False):
         pair, full, short, basis = self._variant_data(bubble)
+        if not bubble.translation.strip():
+            # Clearing translation to retranslate resets active short-variant coupling cleanly.
+            if pair.active == "short" or (not pair.short_manual and not keep_candidate):
+                self._connection.execute("DELETE FROM translation_variants WHERE bubble_id=?", (bubble.id,))
+            return
         if pair.active == "full" and pair.short_stale and not pair.short_manual and not keep_candidate:
             self._connection.execute("DELETE FROM translation_variants WHERE bubble_id=?", (bubble.id,))
         elif pair.active == "short" and bubble.translation != previous_text:
@@ -924,8 +965,12 @@ class Project:
     def use_version(self, page_id: int, version_id: int):
         if version_id not in self.versions(page_id):
             raise ValueError("所选处理版本不属于这页。")
-        if not self._connection.execute("UPDATE pages SET active_version=? WHERE id=?", (version_id, page_id)).rowcount:
-            raise KeyError(f"找不到页面 {page_id}。")
+        with self.transaction():
+            if not self._connection.execute("UPDATE pages SET active_version=? WHERE id=?", (version_id, page_id)).rowcount:
+                raise KeyError(f"找不到页面 {page_id}。")
+            status, _ = self.scan_state(page_id, version_id)
+            self._connection.execute("UPDATE pages SET scanned=? WHERE id=?",
+                                     (1 if status in ("done", "no_dialogue") else 0, page_id))
 
     def add_version(self, page_id: int, data: bytes) -> int:
         with self.transaction():
@@ -939,15 +984,23 @@ class Project:
         """Commit all enclosed writes together; nested scopes roll back independently."""
         name = f"edit_{next(self._savepoints)}"
         db = self._connection
+        outer = self._tx_depth == 0
         db.execute(f"SAVEPOINT {name}")
+        self._tx_depth += 1
         try:
             yield
             db.execute(f"RELEASE SAVEPOINT {name}")
         except BaseException:
             if db.in_transaction:
-                db.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                db.execute(f"RELEASE SAVEPOINT {name}")
+                if outer:
+                    # Outermost ROLLBACK always releases locks even if RELEASE SAVEPOINT hit SQLITE_BUSY.
+                    db.execute("ROLLBACK")
+                else:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    db.execute(f"RELEASE SAVEPOINT {name}")
             raise
+        finally:
+            self._tx_depth -= 1
 
     def pages(self) -> list[Page]:
         return [
@@ -974,16 +1027,217 @@ class Project:
             self._connection.execute("ALTER TABLE pages ADD COLUMN scanned INTEGER NOT NULL DEFAULT 0")
         self._connection.execute("UPDATE pages SET position=id WHERE position IS NULL")
 
-    def mark_scanned(self, page_id: int):
-        """Dialogue has been looked for on this page, found or not."""
-        self._connection.execute("UPDATE pages SET scanned=1 WHERE id=?", (page_id,))
+    def _add_v14_tables(self):
+        db = self._connection
+        db.execute("""CREATE TABLE IF NOT EXISTS bubble_lineage (
+            bubble_id INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
+            logical_id INTEGER NOT NULL,
+            parent_bubble_id INTEGER,
+            shape_manual INTEGER NOT NULL DEFAULT 0 CHECK(shape_manual IN (0,1)))""")
+        db.execute("CREATE INDEX IF NOT EXISTS bubble_lineage_logical ON bubble_lineage(logical_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS page_scan_states (
+            page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+            version_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unscanned'
+                CHECK(status IN ('unscanned','scanning','done','no_dialogue','failed','cancelled','needs_rescan')),
+            error TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(page_id, version_id)
+        ) WITHOUT ROWID""")
+        db.execute("""CREATE TABLE IF NOT EXISTS review_rules (
+            line INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
+            phrase TEXT NOT NULL, wording TEXT NOT NULL, by_role INTEGER NOT NULL,
+            speaker TEXT NOT NULL, listener TEXT NOT NULL, language TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS review_pairs (
+            anchor INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
+            reveal INTEGER NOT NULL, secret TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS review_revisions (
+            bubble_id INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0)""")
+        db.execute("""INSERT OR IGNORE INTO page_scan_states(page_id, version_id, status, error)
+            SELECT p.id, p.active_version,
+                   CASE WHEN EXISTS (SELECT 1 FROM bubbles b WHERE b.page_id=p.id AND b.version_id=p.active_version)
+                        THEN 'done' ELSE 'no_dialogue' END,
+                   ''
+            FROM pages p WHERE p.scanned <> 0""")
+
+    def logical_bubble_id(self, bubble_id: int) -> int:
+        row = self._connection.execute(
+            "SELECT logical_id FROM bubble_lineage WHERE bubble_id=?", (bubble_id,)).fetchone()
+        return row[0] if row is not None else bubble_id
+
+    def link_bubble_lineage(self, source_bubble_id: int, target_bubble_id: int):
+        logical_id = self.logical_bubble_id(source_bubble_id)
+        manual = 1 if self.is_shape_manual(source_bubble_id) else 0
+        self._connection.execute("""INSERT INTO bubble_lineage(bubble_id, logical_id, parent_bubble_id, shape_manual)
+            VALUES (?,?,?,?) ON CONFLICT(bubble_id) DO UPDATE SET
+              logical_id=excluded.logical_id, parent_bubble_id=excluded.parent_bubble_id,
+              shape_manual=excluded.shape_manual""", (target_bubble_id, logical_id, source_bubble_id, manual))
+
+    def resolve_active_bubble_id(self, bubble_id: int) -> int | None:
+        """Resolve a bubble ID to its active-version counterpart via logical identity, if present."""
+        row = self._connection.execute("""
+            SELECT b.id, b.page_id, b.version_id, p.active_version, COALESCE(l.logical_id, b.id) AS logical_id
+            FROM bubbles b JOIN pages p ON p.id=b.page_id
+            LEFT JOIN bubble_lineage l ON l.bubble_id=b.id
+            WHERE b.id=?""", (bubble_id,)).fetchone()
+        if row is None:
+            return None
+        if row["version_id"] == row["active_version"]:
+            return row["id"]
+        mapped = self._connection.execute("""
+            SELECT b.id FROM bubbles b LEFT JOIN bubble_lineage l ON l.bubble_id=b.id
+            WHERE b.page_id=? AND b.version_id=? AND COALESCE(l.logical_id, b.id)=?
+            ORDER BY b.id DESC LIMIT 1""", (row["page_id"], row["active_version"], row["logical_id"])).fetchone()
+        return mapped[0] if mapped is not None else None
+
+    def is_shape_manual(self, bubble_id: int) -> bool:
+        row = self._connection.execute(
+            "SELECT shape_manual FROM bubble_lineage WHERE bubble_id=?", (bubble_id,)).fetchone()
+        return bool(row and row[0])
+
+    def set_shape_manual(self, bubble_id: int, manual: bool = True):
+        logical_id = self.logical_bubble_id(bubble_id)
+        self._connection.execute("""INSERT INTO bubble_lineage(bubble_id, logical_id, shape_manual)
+            VALUES (?,?,?) ON CONFLICT(bubble_id) DO UPDATE SET shape_manual=excluded.shape_manual""",
+            (bubble_id, logical_id, 1 if manual else 0))
+
+    def copy_source_check(self, source: Bubble, target: Bubble):
+        check = self.source_check(source)
+        if check is not None and check["quote"] in target.source:
+            self.set_source_check(target, check)
+
+    def copy_review_metadata(self, bubble_map: dict[int, int]):
+        """Copy per-version review rules and cross-page links for retained bubbles only."""
+        if not bubble_map:
+            return
+        db = self._connection
+        for old_id, new_id in bubble_map.items():
+            rule = db.execute("SELECT * FROM review_rules WHERE line=?", (old_id,)).fetchone()
+            if rule is not None:
+                db.execute("""INSERT OR REPLACE INTO review_rules
+                    (line, phrase, wording, by_role, speaker, listener, language)
+                    VALUES (?,?,?,?,?,?,?)""",
+                    (new_id, rule["phrase"], rule["wording"], rule["by_role"],
+                     rule["speaker"], rule["listener"], rule["language"]))
+            pair = db.execute("SELECT reveal, secret FROM review_pairs WHERE anchor=?", (old_id,)).fetchone()
+            if pair is not None:
+                mapped_reveal = bubble_map.get(pair["reveal"], pair["reveal"])
+                db.execute("INSERT OR REPLACE INTO review_pairs(anchor, reveal, secret) VALUES (?,?,?)",
+                           (new_id, mapped_reveal, pair["secret"]))
+
+    def is_bubble_replaceable(self, bubble: Bubble) -> bool:
+        """True only for untouched machine OCR regions with zero human edits or attached review data."""
+        if (bubble.source_origin != "ocr" or bubble.translation.strip()
+                or bubble.translation_state != "empty" or bubble.translation_language
+                or bubble.speaker.strip() or bubble.listener.strip()
+                or bubble.erase_points is not None or bubble.layout_points is not None
+                or bubble.font_source != "default" or bubble.font_family != "Noto Sans CJK SC"
+                or bubble.font_size != 24 or bubble.font_bold or bubble.font_base_size is not None
+                or bubble.emphasis or bubble.emphasis_source != "default"
+                or bubble.gen_mode or bubble.generated_ink is not None):
+            return False
+        if self.is_shape_manual(bubble.id):
+            return False
+        db = self._connection
+        checks = (
+            ("translation_variants", "bubble_id"),
+            ("translation_advice", "bubble_id"),
+            ("source_checks", "bubble_id"),
+            ("role_retranslation_queue", "bubble_id"),
+            ("review_rules", "line"),
+            ("review_pairs", "anchor"),
+            ("review_pairs", "reveal"),
+        )
+        for table, column in checks:
+            if db.execute(f"SELECT 1 FROM {table} WHERE {column}=? LIMIT 1", (bubble.id,)).fetchone():
+                return False
+        return True
+
+    def review_revision(self, bubble_id: int) -> int:
+        row = self._connection.execute(
+            "SELECT revision FROM review_revisions WHERE bubble_id=?", (bubble_id,)).fetchone()
+        return row[0] if row is not None else 0
+
+    def note_review_revision(self, bubble_id: int) -> int:
+        rev = self.review_revision(bubble_id)
+        self._seen_review_revs[bubble_id] = rev
+        return rev
+
+    def check_review_revision(self, bubble_id: int):
+        if bubble_id in self._seen_review_revs and self.review_revision(bubble_id) != self._seen_review_revs[bubble_id]:
+            raise ValueError("该对白的校对设置已在其他窗口变更，请重新载入后再保存。")
+
+    def bump_review_revision(self, bubble_id: int) -> int:
+        row = self._connection.execute("""INSERT INTO review_revisions(bubble_id, revision) VALUES (?, 1)
+            ON CONFLICT(bubble_id) DO UPDATE SET revision=revision+1 RETURNING revision""", (bubble_id,)).fetchone()
+        rev = row[0]
+        self._seen_review_revs[bubble_id] = rev
+        return rev
+
+    def scan_state(self, page_id: int, version_id: int | None = None) -> tuple[str, str]:
+        """Effective (status, error) for a specific page version."""
+        ver = self.active_version(page_id) if version_id is None else version_id
+        row = self._connection.execute(
+            "SELECT status, error FROM page_scan_states WHERE page_id=? AND version_id=?",
+            (page_id, ver)).fetchone()
+        has_bubbles = self._connection.execute(
+            "SELECT 1 FROM bubbles WHERE page_id=? AND version_id=? LIMIT 1", (page_id, ver)).fetchone() is not None
+        if row is not None:
+            status, error = row["status"], row["error"]
+            if status == "unscanned" and has_bubbles:
+                return "done", ""
+            return status, error
+        return ("done" if has_bubbles else "unscanned"), ""
+
+    def set_scan_state(self, page_id: int, status: str, *, version_id: int | None = None, error: str = ""):
+        if status not in SCAN_STATUSES:
+            raise ValueError(f"未知识别状态：{status}")
+        ver = self.active_version(page_id) if version_id is None else version_id
+        with self.transaction():
+            self._connection.execute("""INSERT INTO page_scan_states(page_id, version_id, status, error)
+                VALUES (?,?,?,?) ON CONFLICT(page_id, version_id) DO UPDATE SET
+                  status=excluded.status, error=excluded.error""", (page_id, ver, status, error or ""))
+            if ver == self.active_version(page_id):
+                self._connection.execute("UPDATE pages SET scanned=? WHERE id=?",
+                                         (1 if status in ("done", "no_dialogue") else 0, page_id))
+
+    def mark_scanned(self, page_id: int, *, version_id: int | None = None):
+        """Dialogue has been looked for on this page version, found or not."""
+        ver = self.active_version(page_id) if version_id is None else version_id
+        has_bubbles = self._connection.execute(
+            "SELECT 1 FROM bubbles WHERE page_id=? AND version_id=? LIMIT 1", (page_id, ver)).fetchone() is not None
+        self.set_scan_state(page_id, "done" if has_bubbles else "no_dialogue", version_id=ver, error="")
+
+    def _effective_page_scan_rows(self):
+        return self._connection.execute("""
+            SELECT p.id, p.active_version,
+                   COALESCE(
+                       CASE WHEN s.status = 'unscanned' AND EXISTS (
+                                SELECT 1 FROM bubbles b WHERE b.page_id=p.id AND b.version_id=p.active_version)
+                            THEN 'done' ELSE s.status END,
+                       CASE WHEN EXISTS (
+                                SELECT 1 FROM bubbles b WHERE b.page_id=p.id AND b.version_id=p.active_version)
+                            THEN 'done' ELSE 'unscanned' END
+                   ) AS status,
+                   COALESCE(s.error, '') AS error
+            FROM pages p
+            LEFT JOIN page_scan_states s ON s.page_id=p.id AND s.version_id=p.active_version
+            ORDER BY p.position, p.id""").fetchall()
 
     def unscanned_pages(self) -> list[int]:
-        """Pages nobody has looked for dialogue on yet, in reading order."""
-        return [row[0] for row in self._connection.execute("""
-            SELECT p.id FROM pages p WHERE NOT p.scanned AND NOT EXISTS
-                (SELECT 1 FROM bubbles b WHERE b.page_id=p.id AND b.version_id=p.active_version)
-            ORDER BY p.position, p.id""")]
+        """Pages whose active version still needs dialogue scanning, in reading order."""
+        return [row["id"] for row in self._effective_page_scan_rows()
+                if row["status"] not in ("done", "no_dialogue")]
+
+    def scan_summary(self) -> dict:
+        counts = {key: 0 for key in SCAN_STATUSES}
+        failed_pages = []
+        for row in self._effective_page_scan_rows():
+            counts[row["status"]] += 1
+            if row["status"] == "failed":
+                failed_pages.append((row["id"], row["error"]))
+        counts["failed_pages"] = failed_pages
+        return counts
 
     def review_places(self) -> list[tuple[int, int]]:
         """(page id, bubble id) of every machine draft not yet confirmed, in reading order."""
@@ -1023,25 +1277,46 @@ class Project:
                    COALESCE(SUM(trim(b.translation)<>''), 0),
                    COALESCE(SUM(trim(b.translation)<>'' AND b.translation_state IN ('manual','confirmed')), 0)
             FROM bubbles b JOIN pages p ON p.id=b.page_id AND b.version_id=p.active_version""").fetchone()
-        scanned = db.execute("""
-            SELECT count(*) FROM pages p WHERE p.scanned OR EXISTS
-                (SELECT 1 FROM bubbles b WHERE b.page_id=p.id AND b.version_id=p.active_version)""").fetchone()[0]
+        scanned = sum(1 for r in self._effective_page_scan_rows() if r["status"] in ("done", "no_dialogue"))
         return {"pages": pages, "scanned": scanned, "regions": row[0], "translated": row[1], "final": row[2],
                 "doubts": len(self.source_check_places())}
 
-    def page_overview(self) -> dict[int, dict]:
+    def page_overview(self, *, include_scan_status: bool = False) -> dict[int, dict]:
         """Per page: the image version shown and how far its dialogue has come, for the page list."""
         doubts = {}
         for page_id, _ in self.source_check_places():
             doubts[page_id] = doubts.get(page_id, 0) + 1
-        return {row[0]: {"version": row[1], "scanned": bool(row[2]), "regions": row[3], "translated": row[4],
-                         "final": row[5], "doubts": doubts.get(row[0], 0)}
-                for row in self._connection.execute("""
-            SELECT p.id, p.active_version, p.scanned, count(b.id),
+        explicit_scan = {
+            row["id"]: (row["status"], row["error"])
+            for row in self._connection.execute("""
+                SELECT p.id, s.status, s.error FROM pages p
+                JOIN page_scan_states s ON s.page_id=p.id AND s.version_id=p.active_version""")
+        }
+        result = {}
+        for row in self._connection.execute("""
+            SELECT p.id, p.active_version, count(b.id),
                    COALESCE(SUM(trim(b.translation)<>''), 0),
                    COALESCE(SUM(trim(b.translation)<>'' AND b.translation_state IN ('manual','confirmed')), 0)
             FROM pages p LEFT JOIN bubbles b ON b.page_id=p.id AND b.version_id=p.active_version
-            GROUP BY p.id""")}
+            GROUP BY p.id"""):
+            raw = explicit_scan.get(row[0])
+            explicit_scanned = bool(raw is not None and raw[0] in ("done", "no_dialogue"))
+            entry = {
+                "version": row[1],
+                "scanned": explicit_scanned,
+                "regions": row[2],
+                "translated": row[3],
+                "final": row[4],
+                "doubts": doubts.get(row[0], 0),
+            }
+            if include_scan_status:
+                eff_status = raw[0] if raw is not None else ("done" if row[2] else "unscanned")
+                if eff_status == "unscanned" and row[2]:
+                    eff_status = "done"
+                entry["scan_status"] = eff_status
+                entry["scan_error"] = raw[1] if raw is not None else ""
+            result[row[0]] = entry
+        return result
 
     def line_order(self) -> list[tuple[int, int, bool]]:
         """(page id, bubble id, final) of every dialogue on the active versions, in reading order."""
@@ -1050,13 +1325,16 @@ class Project:
             FROM bubbles b JOIN pages p ON p.id=b.page_id AND b.version_id=p.active_version
             ORDER BY p.position, p.id, b.reading_position, b.id""")]
 
-    def restore_translation_states(self, states):
+    def restore_translation_states(self, states) -> int:
         """Take back confirmations: (bubble id, state, language, text) for lines still confirmed with that text."""
+        restored = 0
         with self.transaction():
             for bubble_id, state, language, text in states:
-                self._connection.execute("""UPDATE bubbles SET translation_state=?, translation_language=?
+                cursor = self._connection.execute("""UPDATE bubbles SET translation_state=?, translation_language=?
                     WHERE id=? AND translation_state='confirmed' AND translation=?""",
                     (state, language, bubble_id, text))
+                restored += cursor.rowcount
+        return restored
 
     def rename_page(self, page_id: int, name: str):
         if not isinstance(name, str) or not name.strip():
@@ -1100,19 +1378,23 @@ class Project:
             self._connection.execute("DELETE FROM pages WHERE id=?", (page_id,))
             return snapshot
 
+    def snapshot_regions(self, page_id: int, ids: list[int], *, version_id: int | None = None) -> dict:
+        """Capture complete rows and cascading child tables for regions without deleting them."""
+        version = self.active_version(page_id) if version_id is None else version_id
+        rows = []
+        for ident in ids:
+            row = self._connection.execute(
+                "SELECT * FROM bubbles WHERE page_id=? AND version_id=? AND id=?",
+                (page_id, version, ident)).fetchone()
+            if row is None:
+                raise KeyError(f"当前版本找不到对白 {ident}。")
+            rows.append(dict(row))
+        return self._snapshot("bubbles", rows)
+
     def delete_regions(self, page_id: int, ids: list[int]) -> dict:
         """Capture original IDs, ink and all cascading records together for undo."""
         with self.transaction():
-            version = self.active_version(page_id)
-            rows = []
-            for ident in ids:
-                row = self._connection.execute(
-                    "SELECT * FROM bubbles WHERE page_id=? AND version_id=? AND id=?",
-                    (page_id, version, ident)).fetchone()
-                if row is None:
-                    raise KeyError(f"当前版本找不到对白 {ident}。")
-                rows.append(dict(row))
-            snapshot = self._snapshot("bubbles", rows)
+            snapshot = self.snapshot_regions(page_id, ids)
             for ident in ids:
                 self.delete_bubble(ident)
             return snapshot
@@ -1142,6 +1424,20 @@ class Project:
                    for row in snapshot["rows"]["bubbles"]):
                 raise ValueError("撤销记录与当前页面版本不一致。")
             self._restore_snapshot(snapshot)
+            for row in snapshot["rows"]["bubbles"]:
+                self.note_review_revision(row["id"])
+
+    def restore_reading_positions(self, page_id: int, order: list[int], *, version_id: int | None = None):
+        """Restore exact reading_position sequence for existing bubbles on a page version."""
+        ver = self.active_version(page_id) if version_id is None else version_id
+        with self.transaction():
+            present = {r[0] for r in self._connection.execute(
+                "SELECT id FROM bubbles WHERE page_id=? AND version_id=?", (page_id, ver))}
+            ordered = [bid for bid in order if bid in present]
+            remaining = [bid for bid in sorted(present) if bid not in set(ordered)]
+            self._connection.executemany(
+                "UPDATE bubbles SET reading_position=? WHERE id=?",
+                enumerate(ordered + remaining, 1))
 
     def _restore_snapshot(self, snapshot):
         with self.transaction():
@@ -1163,10 +1459,19 @@ class Project:
         return row["image"]
 
     def bubbles(self, page_id: int) -> list[Bubble]:
-        return [_bubble_from_row(row) for row in self._connection.execute(
+        rows = self._connection.execute(
             "SELECT * FROM bubbles WHERE page_id=? AND version_id=? ORDER BY reading_position,id",
             (page_id, self.active_version(page_id))
-        )]
+        ).fetchall()
+        result = [_bubble_from_row(row) for row in rows]
+        if result:
+            ids = [b.id for b in result]
+            marks = ",".join("?" * len(ids))
+            revs = {r[0]: r[1] for r in self._connection.execute(
+                f"SELECT bubble_id, revision FROM review_revisions WHERE bubble_id IN ({marks})", ids)}
+            for bid in ids:
+                self._seen_review_revs[bid] = revs.get(bid, 0)
+        return result
 
     def add_bubble(self, page_id: int, points: list[tuple[float, float]]) -> Bubble:
         points = _polygon(points)
@@ -1175,14 +1480,23 @@ class Project:
         except KeyError as exc:
             raise sqlite3.IntegrityError("找不到气泡所属页面。") from exc
         bubble = Bubble(0, page_id, points, version_id=version)
-        cursor = self._connection.execute("""
-            INSERT INTO bubbles(page_id, points, source, translation, speaker, listener,
-                                font_family, font_size, version_id, reading_position)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(reading_position),0)+1
-            FROM bubbles WHERE page_id=? AND version_id=?
-            """, (page_id, json.dumps(bubble.points), bubble.source, bubble.translation,
-                  bubble.speaker, bubble.listener, bubble.font_family, bubble.font_size, version, page_id, version))
-        bubble.id = cursor.lastrowid
+        with self.transaction():
+            cursor = self._connection.execute("""
+                INSERT INTO bubbles(page_id, points, source, translation, speaker, listener,
+                                    font_family, font_size, version_id, reading_position)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(reading_position),0)+1
+                FROM bubbles WHERE page_id=? AND version_id=?
+                """, (page_id, json.dumps(bubble.points), bubble.source, bubble.translation,
+                      bubble.speaker, bubble.listener, bubble.font_family, bubble.font_size, version, page_id, version))
+            bubble.id = cursor.lastrowid
+            self._seen_review_revs[bubble.id] = 0
+            row = self._connection.execute(
+                "SELECT status FROM page_scan_states WHERE page_id=? AND version_id=?",
+                (page_id, version)).fetchone()
+            if row is not None and row["status"] == "no_dialogue":
+                self._connection.execute(
+                    "UPDATE page_scan_states SET status='done', error='' WHERE page_id=? AND version_id=?",
+                    (page_id, version))
         return bubble
 
     def set_reading_order(self, page_id: int, ids: list[int]):
@@ -1215,7 +1529,7 @@ class Project:
                     raise ValueError("保存的对白不属于当前区域。")
                 self._check_active_bubble(expected)
             saved = self._connection.execute("""
-                SELECT font_family,font_size,font_bold,font_source,font_base_size,translation,emphasis,emphasis_source,
+                SELECT points,font_family,font_size,font_bold,font_source,font_base_size,translation,emphasis,emphasis_source,
                        source,speaker,listener,translation_language FROM bubbles
                 WHERE id=? AND page_id=? AND version_id=?""", identity).fetchone()
             if saved is None:
@@ -1223,7 +1537,7 @@ class Project:
             font_source, base = saved["font_source"], saved["font_base_size"]
             if preserve_translation_state:
                 font_source, base = bubble.font_source, bubble.font_base_size
-            elif bubble.font_source == "manual" or appearance != tuple(saved[:3]):
+            elif bubble.font_source == "manual" or appearance != (saved["font_family"], saved["font_size"], saved["font_bold"]):
                 font_source, base = "manual", None
             if preserve_translation_state:
                 ranges = validate_ranges(bubble.translation, bubble.emphasis)
@@ -1232,6 +1546,7 @@ class Project:
                 before = saved["translation"]
                 ranges = _retain_emphasis(before, bubble.translation, validate_ranges(before, json.loads(saved["emphasis"])))
                 emphasis_source = saved["emphasis_source"]
+            points_json = json.dumps(points)
             row = self._connection.execute("""
                 UPDATE bubbles SET points=?, source=?, translation=?, speaker=?, listener=?,
                                    font_family=?, font_size=?, font_bold=?, font_source=?, font_base_size=?,
@@ -1241,9 +1556,11 @@ class Project:
                                    translation_language=CASE WHEN ?='empty' THEN '' ELSE COALESCE(?,translation_language) END
                 WHERE id=? AND page_id=? AND version_id=?
                 RETURNING translation_state,translation_language
-                """, (json.dumps(points), bubble.source, bubble.translation, bubble.speaker,
+                """, (points_json, bubble.source, bubble.translation, bubble.speaker,
                       bubble.listener, *appearance, font_source, base, json.dumps(ranges), emphasis_source, bubble.source_origin, *masks,
                       state, bubble.translation, manual_state, manual_state, language, *identity)).fetchone()
+            if not preserve_translation_state and points_json != saved["points"]:
+                self.set_shape_manual(bubble.id, True)
             bubble.translation_state, bubble.translation_language = row
             bubble.font_source, bubble.font_base_size = font_source, base
             bubble.emphasis, bubble.emphasis_source = ranges, emphasis_source

@@ -5,7 +5,7 @@ from dataclasses import replace
 from PySide6.QtCore import QBuffer, QIODevice
 
 
-def store_prepared_page(project, page_id, prepared):
+def store_prepared_page(project, page_id, prepared, *, expected_version=None):
     image, crop, scale = prepared.image, prepared.crop, prepared.scale
     if image.isNull() or scale < 1 or image.size() != crop.size() * scale:
         raise ValueError("处理后的尺寸与裁边范围不一致。")
@@ -21,13 +21,18 @@ def store_prepared_page(project, page_id, prepared):
                    crop.y() <= y <= crop.y() + crop.height() for x, y in points)
 
     with project.transaction():
+        old_version = project.active_version(page_id)
+        if expected_version is not None and old_version != expected_version:
+            raise ValueError("页面版本已在其他地方改变，请重新打开裁边与超分。")
+        old_scan_status, _ = project.scan_state(page_id, old_version)
         old_regions = project.bubbles(page_id)
         old_effects = project.sound_effects(page_id)
         layer_visible = project.sound_effect_layer_visible(page_id)
-        project.add_version(page_id, bytes(buffer.data()))
+        new_version = project.add_version(page_id, bytes(buffer.data()))
         if not layer_visible:
             project.set_sound_effect_layer_visible(page_id, False)
         copied = 0
+        bubble_map = {}
         for region in old_regions:
             if not inside(region.points):
                 continue
@@ -39,8 +44,10 @@ def store_prepared_page(project, page_id, prepared):
                 erase_points=transform(region.erase_points) if region.erase_points else None,
                 layout_points=transform(region.layout_points) if region.layout_points else None)
             project.update_bubble(transformed, preserve_translation_state=True)
+            project.link_bubble_lineage(region.id, transformed.id)
             project.copy_translation_variants(region, transformed)
             project.copy_pending_role(region.id, transformed.id)
+            project.copy_source_check(region, transformed)
             if region.gen_mode:
                 # Cropping translates a fully enclosed bubble without changing its ink.
                 # Upscaling changes the glyph dimensions; keep the source version intact.
@@ -51,7 +58,16 @@ def store_prepared_page(project, page_id, prepared):
             advice = project.get_translation_advice(region)
             if advice is not None:
                 project.set_translation_advice(transformed, advice, base_font_size=min(1000, advice["base_font_size"] * scale))
+            bubble_map[region.id] = transformed.id
             copied += 1
+        project.copy_review_metadata(bubble_map)
+        if copied == 0:
+            new_status = "needs_rescan" if (old_scan_status != "unscanned" or scale > 1) else "unscanned"
+        elif old_scan_status in ("failed", "cancelled", "needs_rescan"):
+            new_status = "needs_rescan"
+        else:
+            new_status = "done"
+        project.set_scan_state(page_id, new_status, version_id=new_version)
         for effect in old_effects:
             if (effect.x + effect.width <= crop.x() or effect.x >= crop.x() + crop.width()
                     or effect.y + effect.height <= crop.y() or effect.y >= crop.y() + crop.height()):

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 
 from canvas import BubblePreviewCanvas
+from review_data import check_bubble_secret_constraint
 from storage import Project
 from variant_fit import preview_bubble
 
@@ -57,7 +58,7 @@ class ReaderEditDialog(QDialog):
     def draft(self):
         source = self.source.toPlainText()
         return replace(self.original, source=source, translation=self.translation.toPlainText(),
-                       speaker=self.speaker.text(), listener=self.listener.text(),
+                       speaker=self.speaker.text().strip(), listener=self.listener.text().strip(),
                        source_origin="manual" if source != self.original.source else self.original.source_origin)
 
     def update_preview(self):
@@ -76,9 +77,12 @@ class ReaderEditDialog(QDialog):
 
     def save(self):
         try:
+            draft = self.draft()
             project = Project.open(self.project.path)
             try:
-                project.update_bubble(self.draft(), expected=self.original)
+                with project.transaction():
+                    check_bubble_secret_constraint(project, self.original.id, draft.translation)
+                    project.update_bubble(draft, expected=self.original)
             finally:
                 project.close()
         except Exception as exc:

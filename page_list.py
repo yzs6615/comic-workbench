@@ -29,8 +29,17 @@ def page_caption(state: dict | None) -> tuple[str, str, float, float]:
     """(caption, colour key, translated share, final share) for a page's progress."""
     if not state:
         return "", "faint", 0.0, 0.0
+    scan_status = state.get("scan_status", "done" if state["scanned"] else "unscanned")
+    if scan_status == "failed":
+        return "识别失败", "doubt", 0.0, 0.0
+    if scan_status == "scanning":
+        return "识别中…", "accent", 0.0, 0.0
     regions = state["regions"]
     if not regions:
+        if scan_status == "needs_rescan":
+            return "待重识", "accent", 0.0, 0.0
+        if scan_status == "cancelled":
+            return "已中止", "muted", 0.0, 0.0
         return ("无对白" if state["scanned"] else "未找对白"), "faint", 0.0, 0.0
     translated, final = state["translated"] / regions, state["final"] / regions
     if state.get("doubts"):
@@ -74,6 +83,7 @@ class ThumbnailCache(QObject):
         self.images: dict[tuple, QPixmap] = {}
         self.waiting: list[tuple] = []
         self.pending: set[tuple] = set()
+        self._retries: dict[tuple, int] = {}
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.carrier = _Carrier(self)
@@ -90,6 +100,7 @@ class ThumbnailCache(QObject):
         self.images.clear()
         self.waiting.clear()
         self.pending.clear()
+        self._retries.clear()
 
     def get(self, page_id: int, version: int) -> QPixmap | None:
         key = (self.generation, page_id, version)
@@ -108,8 +119,19 @@ class ThumbnailCache(QObject):
             key = self.waiting.pop(0)
             try:
                 data = self.read(key[1])
+            except KeyError:
+                continue                # page was deleted; keep pending so we do not loop
             except Exception:
-                continue                # a page that went away; leave it pending so it is not asked again
+                # Transient SQLite lock or IO error: retry a few times instead of abandoning blank forever.
+                self.pending.discard(key)
+                count = self._retries.get(key, 0) + 1
+                if count <= 3 and key[0] == self.generation:
+                    self._retries[key] = count
+                    self.pending.add(key)
+                    self.waiting.append(key)
+                    QTimer.singleShot(250, self, self.read_some)
+                continue
+            self._retries.pop(key, None)
             self.pool.start(_Decode(key, data, THUMB * 2, self.carrier))
         if self.waiting:
             self.timer.start()
@@ -126,8 +148,10 @@ class ThumbnailCache(QObject):
     def shutdown(self):
         self.timer.stop()
         self.waiting.clear()
+        self.pending.clear()
+        self._retries.clear()
         self.pool.clear()
-        self.pool.waitForDone(3000)
+        self.pool.waitForDone()
 
 
 class PageDelegate(QStyledItemDelegate):

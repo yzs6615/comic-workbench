@@ -11,7 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog
 
 from app import Workbench
-from storage import Project
+from storage import Project, SCHEMA_VERSION
 from test_region_tools import png
 
 BOX = [(20, 20), (120, 20), (120, 120), (20, 120)]
@@ -68,7 +68,7 @@ class PageStoreTests(unittest.TestCase):
         db.close()
         self.project = Project.open(self.path)
         self.assertEqual([x.id for x in self.project.pages()], self.ids)
-        self.assertEqual(self.project._connection.execute("PRAGMA user_version").fetchone()[0], 13)
+        self.assertEqual(self.project._connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
 
 
 class PageWindowTests(unittest.TestCase):

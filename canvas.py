@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import ceil, hypot, isfinite
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
     QTextOption,
@@ -377,26 +377,43 @@ def _paint_page_layer(result, pos, overlay, protect):
         destination()[keep] = original
 
 
-def render_page(image: QImage, bubbles: list[Bubble], sound_effects=()) -> QImage:
-    """Composite the dialogue first and visible sound effects above it."""
+def render_page_layers(image: QImage, bubbles: list[Bubble], sound_effects=()) -> tuple[QImage, QImage]:
+    """Return (composite, independent_lettering_overlay) sharing identical rendered glyphs.
+
+    The overlay is rendered on a pure transparent canvas so layered PSD export preserves
+    the untouched original artwork and composites identically over opaque, semi-transparent,
+    and transparent originals without double-blending alpha.
+    """
     if image.isNull():
-        return QImage(image)
+        return QImage(image), QImage()
+    overlay = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    if overlay.isNull():
+        raise MemoryError("可用于绘制嵌字图层的内存不足。")
+    overlay.setDevicePixelRatio(1)
+    overlay.fill(Qt.GlobalColor.transparent)
     effects = _sound_effect_overlay(sound_effects, image.rect())
     if effects is None and not any(b.translation.strip() for b in bubbles):
-        return QImage(image)
+        return QImage(image), overlay
     register_fonts()
+    with QPainter(overlay) as painter:
+        for bubble in bubbles:
+            path = _outline(bubble.points)
+            layer = _render_overlay(bubble, path, image.rect(), _mask_paths(bubble, path), image)
+            if layer:
+                position, bubble_layer, _ = layer
+                painter.drawImage(position, bubble_layer)
+        if effects:
+            painter.drawImage(*effects)
     result = image.convertToFormat(QImage.Format.Format_ARGB32)
     result.setDevicePixelRatio(1)
-    protected_page = any(b.gen_mode in ("local", "generated") for b in bubbles)
-    for bubble in bubbles:
-        path = _outline(bubble.points)
-        layer = _render_overlay(bubble, path, result.rect(), _mask_paths(bubble, path), image)
-        if layer:
-            position, overlay, _ = layer
-            _paint_page_layer(result, position, overlay, protected_page)
-    if effects:
-        _paint_page_layer(result, *effects, protect=protected_page)
-    return result
+    protect = image.hasAlphaChannel() or any(b.gen_mode in ("local", "generated") for b in bubbles)
+    _paint_page_layer(result, QPoint(0, 0), overlay, protect)
+    return result, overlay
+
+
+def render_page(image: QImage, bubbles: list[Bubble], sound_effects=()) -> QImage:
+    """Composite the dialogue first and visible sound effects above it."""
+    return render_page_layers(image, bubbles, sound_effects)[0]
 
 
 @dataclass

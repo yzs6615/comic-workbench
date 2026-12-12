@@ -85,35 +85,84 @@ def _current_regions(project, primary):
     return current
 
 
-def split_region(project, region, parts):
+def split_region_with_undo(project, region, parts):
+    """Split one dialogue region into two and return (primary_id, undo_entry)."""
     if len(parts) != 2:
         raise ValueError("拆分需要两个新的对白区域。")
     with project.transaction():
-        order = list(_current_regions(project, region))
+        current = _current_regions(project, region)
+        order = list(current)
         _validate_part(region, [], parts[0])
         _validate_part(region, parts[:1], parts[1])
+        version = project.active_version(region.page_id)
+        before_snapshot = project.snapshot_regions(region.page_id, [region.id], version_id=version)
         project.update_bubble(replace(region, points=parts[0], erase_points=None, layout_points=None))
         second = project.add_bubble(region.page_id, parts[1])
+        project.set_shape_manual(second.id, True)
         if region.gen_mode:
             project.set_generated_lettering(second, None, model=region.gen_model, note="拆分后使用本地嵌字。")
-        order.insert(order.index(region.id) + 1, second.id)
-        project.set_reading_order(region.page_id, order)
-    return region.id
+        new_order = list(order)
+        new_order.insert(new_order.index(region.id) + 1, second.id)
+        project.set_reading_order(region.page_id, new_order)
+        after_ids = [region.id, second.id]
+        after_snapshot = project.snapshot_regions(region.page_id, after_ids, version_id=version)
+        undo_entry = {
+            "kind": "group_edit",
+            "page": region.page_id,
+            "version": version,
+            "label": "拆分对白",
+            "before_snapshot": before_snapshot,
+            "before_order": order,
+            "before_selected": region.id,
+            "after_ids": after_ids,
+            "after_snapshot": after_snapshot,
+            "after_order": new_order,
+            "after_selected": region.id,
+        }
+    return region.id, undo_entry
 
 
-def merge_regions(project, region, other_id):
+def split_region(project, region, parts):
+    return split_region_with_undo(project, region, parts)[0]
+
+
+def merge_regions_with_undo(project, region, other_id):
+    """Merge two dialogue regions into one and return (primary_id, undo_entry)."""
     with project.transaction():
         current = _current_regions(project, region)
         if other_id not in current:
             raise ValueError("第二条对白已改变或不在当前页面版本，请重新选择。")
         other = current[other_id]
+        order = list(current)
+        version = project.active_version(region.page_id)
+        before_snapshot = project.snapshot_regions(region.page_id, [region.id, other.id], version_id=version)
         merged = _merged_bubble(region, other)
         project.merge_variant_texts(region, other, merged, _merged_bubble)
+        project.set_shape_manual(region.id, True)
         if region.gen_mode or other.gen_mode:
             project.set_generated_lettering(merged, None, model=region.gen_model or other.gen_model,
                                             note="合并后使用本地嵌字。")
         project.delete_bubble(other_id)
-    return region.id
+        new_order = [b.id for b in project.bubbles(region.page_id)]
+        after_snapshot = project.snapshot_regions(region.page_id, [region.id], version_id=version)
+        undo_entry = {
+            "kind": "group_edit",
+            "page": region.page_id,
+            "version": version,
+            "label": "合并对白",
+            "before_snapshot": before_snapshot,
+            "before_order": order,
+            "before_selected": region.id,
+            "after_ids": [region.id],
+            "after_snapshot": after_snapshot,
+            "after_order": new_order,
+            "after_selected": region.id,
+        }
+    return region.id, undo_entry
+
+
+def merge_regions(project, region, other_id):
+    return merge_regions_with_undo(project, region, other_id)[0]
 
 
 def _dialog(parent, title, image, regions, description):

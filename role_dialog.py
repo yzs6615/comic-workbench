@@ -18,18 +18,27 @@ class _Signals(QObject):
 
 
 class _VisionJob(QRunnable):
-    def __init__(self, config, request):
+    def __init__(self, config, request, signals):
         super().__init__()
         self.config, self.request = config, request
-        self.signals = _Signals()
+        self.signals = signals
+        self.cancelled = False
 
     def run(self):
         try:
             answers = request_roles(self.config, self.request)
         except Exception as exc:
-            self.signals.done.emit(None, str(exc))
+            if not self.cancelled:
+                try:
+                    self.signals.done.emit(None, str(exc))
+                except RuntimeError:
+                    pass
         else:
-            self.signals.done.emit(answers, "")
+            if not self.cancelled:
+                try:
+                    self.signals.done.emit(answers, "")
+                except RuntimeError:
+                    pass
 
 
 class _PageView(QGraphicsView):
@@ -415,8 +424,9 @@ class RoleDialog(QDialog):
         if config is None:
             return
         self.model_config = config
-        self._task = _VisionJob(config, self.request)
-        self._task.signals.done.connect(self.receive)
+        signals = _Signals(self)
+        signals.done.connect(self.receive)
+        self._task = _VisionJob(config, self.request, signals)
         for control in (self.api, self.workbuddy, self.anchor, self.undo_anchor):
             control.setEnabled(False)
         self.anchor.setChecked(False)
@@ -454,4 +464,7 @@ class RoleDialog(QDialog):
 
     def done(self, result):
         self._closed = True
+        if self._task is not None:
+            self._task.cancelled = True
+            self._task = None
         super().done(result)

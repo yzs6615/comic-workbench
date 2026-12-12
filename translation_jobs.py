@@ -117,8 +117,8 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
                 if plan.scope == "roles":
                     target = plan.targets[key]
                     for role in ("speaker", "listener"):
-                        assigned = getattr(target, role)
-                        if reply.details[key][role] != assigned:
+                        assigned = getattr(target, role).strip()
+                        if reply.details[key][role].strip() != assigned:
                             raise ValueError("模型回复与该句已确认的说话人或听话人不符，请重试。")
                 lettering = reply.details[key]["lettering"]
                 draft = replace(plan.targets[key], translation=reply.texts[key], translation_language=plan.language,

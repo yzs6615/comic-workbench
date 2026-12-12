@@ -97,10 +97,17 @@ class Pane(QFrame):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.render)
 
-    def load(self, line, title, original=False):
+    def load(self, line, title, original=False, *, snapshot=None, bubbles=None):
         self.timer.stop()
-        self.bubbles = self.project.bubbles(line.page_id)
-        self.bubble = next(b for b in self.bubbles if b.id == line.id)
+        if bubbles is not None:
+            self.bubbles = list(bubbles)
+        else:
+            self.bubbles = self.project.bubbles(line.page_id)
+        if snapshot is not None:
+            self.bubble = snapshot
+            self.bubbles = [snapshot if b.id == snapshot.id else b for b in self.bubbles]
+        else:
+            self.bubble = next(b for b in self.bubbles if b.id == line.id)
         self.original = original
         b = self.bubble
         self.heading.setText(f"{title}   ·   {line.location}")
@@ -214,7 +221,15 @@ class ReviewDialog(QDialog):
         memory.addWidget(self.wording, 3)
         workspace.addLayout(memory)
         self.message = label()
-        workspace.addWidget(self.message)
+        msg_row = QHBoxLayout()
+        msg_row.addWidget(self.message, 1)
+        self.reload_button = button("重新载入最新", lambda: self.reload_current(keep_draft=False))
+        self.reload_button.hide()
+        self.keep_draft_button = button("保留当前草稿", lambda: self.reload_current(keep_draft=True))
+        self.keep_draft_button.hide()
+        msg_row.addWidget(self.reload_button)
+        msg_row.addWidget(self.keep_draft_button)
+        workspace.addLayout(msg_row)
         footer = QHBoxLayout()
         footer.addWidget(button("关闭", self.reject))
         footer.addWidget(button("回画布定位", self.locate))
@@ -305,11 +320,17 @@ class ReviewDialog(QDialog):
 
     def load(self, ident):
         self.current = ident
+        self.reload_button.hide()
+        self.keep_draft_button.hide()
         line = self.lines[ident]
+        self._anchor_bubbles = self.project.bubbles(line.page_id)
+        self._anchor_snapshot = next(b for b in self._anchor_bubbles if b.id == ident)
+        self._baseline_rule = self.rules.get(ident)
+        self._baseline_pair = self.pairs.get(ident)
         text = "   ·   ".join(self.issues[ident]) or "未发现明显问题，可核对原图并润色译文。"
         self.reason.setText(text)
         self.reason.setToolTip(text)
-        reveal, secret = self.pairs.get(ident, (None, ""))
+        reveal, secret = self._baseline_pair or (None, "")
         self.hidden_link = reveal is not None and reveal not in self.lines
         with QSignalBlocker(self.partner):
             self.partner.clear()
@@ -322,9 +343,9 @@ class ReviewDialog(QDialog):
                 excerpt = " ".join((other.target or other.source).split())[:24]
                 self.partner.addItem(f"{other.location}   {excerpt}", other.id)
             self.partner.setCurrentIndex(max(0, self.partner.findData(reveal)))
-        self.load_pair()
+        self.load_pair(preserve_anchor=True)
         self.secret.setText(secret)
-        rule = self.rules.get(ident)
+        rule = self._baseline_rule
         self.scope.setCurrentIndex((1 if rule.by_role else 2) if rule else 0)
         self.change_scope()
         self.phrase.setText(rule.phrase if rule else "")
@@ -342,12 +363,18 @@ class ReviewDialog(QDialog):
         self.baseline = self.state()
         self.guidance()
 
-    def load_pair(self):
+    def load_pair(self, *, preserve_anchor=True):
         line = self.lines[self.current]
         self.second = self.partner.currentData()
         self.secret.setEnabled(bool(self.second))
-        self.left.load(line, "铺垫" if self.second else "原图", not self.second)
-        self.right.load(self.lines[self.second] if self.second else line, "揭晓" if self.second else "译图")
+        anchor_snap = self._anchor_snapshot if preserve_anchor else None
+        anchor_bubbles = self._anchor_bubbles if preserve_anchor else None
+        if self.second:
+            self.left.load(line, "铺垫", False, snapshot=anchor_snap, bubbles=anchor_bubbles)
+            self.right.load(self.lines[self.second], "揭晓")
+        else:
+            self.left.load(line, "原图", True, snapshot=anchor_snap, bubbles=anchor_bubbles)
+            self.right.load(line, "译图", False, snapshot=anchor_snap, bubbles=anchor_bubbles)
 
     @property
     def main(self):
@@ -360,7 +387,7 @@ class ReviewDialog(QDialog):
                     self.partner.setCurrentIndex(self.partner.findData(self.second))
                 return
         draft = self.main.editor.toPlainText()
-        self.load_pair()
+        self.load_pair(preserve_anchor=True)
         self.main.editor.setPlainText(draft)
         self.guidance()
 
@@ -376,8 +403,12 @@ class ReviewDialog(QDialog):
     def guidance(self):
         draft = self.main.editor.toPlainText()
         secret = self.secret.text().strip()
+        partner_pair = self.pairs.get(self.second) if self.second else None
+        partner_secret = partner_pair[1] if partner_pair else ""
         if self.second and secret and secret in draft:
             text = "铺垫提前出现谜底，请改写左侧译文。"
+        elif self.second and partner_secret and partner_secret in self.right.editor.toPlainText():
+            text = f"右侧对白是另一组关联的铺垫，提前出现谜底「{partner_secret}」，请改写右侧译文。"
         elif self.second:
             text = "左侧保留悬念，右侧揭晓谜底。两句一起保存，记忆范围只针对左句。"
         elif self.scope.currentIndex():
@@ -422,6 +453,42 @@ class ReviewDialog(QDialog):
         if self.list.count():
             self.list.setCurrentRow((self.list.currentRow() + 1) % self.list.count())
 
+    def reload_current(self, *, keep_draft: bool = False):
+        """Refresh latest DB state after a concurrent edit, optionally keeping unsaved text."""
+        saved_main = self.main.editor.toPlainText()
+        saved_right = self.right.editor.toPlainText() if self.second else None
+        saved_second = self.second
+        saved_secret = self.secret.text()
+        saved_scope = self.scope.currentIndex()
+        saved_phrase = self.phrase.text()
+        saved_wording = self.wording.text()
+        self.pairs, self.rules = settings(self.project)
+        metadata = self.project.translation_metadata()
+        glossary = metadata["glossary"]
+        ref_lang = metadata.get("reference_language", "")
+        pages = {self.lines[k].page_id: self.lines[k].page for k in (self.current, self.second) if k and k in self.lines}
+        for page_id, number in pages.items():
+            for line in scan_lines(self.project, page_id, number, glossary, reference_language=ref_lang):
+                self.lines[line.id] = line
+        self.collect()
+        self.load(self.current)
+        if keep_draft:
+            if saved_second and self.partner.findData(saved_second) >= 0:
+                with QSignalBlocker(self.partner):
+                    self.partner.setCurrentIndex(self.partner.findData(saved_second))
+                self.load_pair(preserve_anchor=True)
+            self.main.editor.setPlainText(saved_main)
+            if self.second and saved_right is not None:
+                self.right.editor.setPlainText(saved_right)
+            self.secret.setText(saved_secret)
+            self.scope.setCurrentIndex(saved_scope)
+            self.phrase.setText(saved_phrase)
+            self.wording.setText(saved_wording)
+            self.message.setText("已同步最新基准并保留当前草稿，核对无误后可重新保存。")
+        else:
+            self.filter_list()
+            self.message.setText("已载入最新内容。")
+
     def save(self):
         mode = self.scope.currentIndex()
         rule = Rule(self.phrase.text().strip(), self.wording.text().strip(), mode == 1) if mode else None
@@ -431,17 +498,26 @@ class ReviewDialog(QDialog):
         try:
             save_review(self.project, self.main.bubble, self.main.editor.toPlainText(), rule,
                         partner=partner, other_text=self.right.editor.toPlainText(), secret=self.secret.text(),
-                        preserve_link=self.hidden_link and self.partner.currentIndex() == 0, confirm=True)
+                        preserve_link=self.hidden_link and self.partner.currentIndex() == 0, confirm=True,
+                        expected_rule=self._baseline_rule, expected_pair=self._baseline_pair)
             self.saved = True
             self.pairs, self.rules = settings(self.project)
-            glossary = self.project.translation_metadata()["glossary"]
+            metadata = self.project.translation_metadata()
+            glossary = metadata["glossary"]
+            ref_lang = metadata.get("reference_language", "")
             pages = {self.lines[k].page_id: self.lines[k].page for k in (self.current, self.second) if k}
             for page_id, number in pages.items():
-                for line in scan_lines(self.project, page_id, number, glossary):
+                for line in scan_lines(self.project, page_id, number, glossary, reference_language=ref_lang):
                     self.lines[line.id] = line
         except Exception as exc:
-            self.message.setText(str(exc))
+            text = str(exc)
+            self.message.setText(text)
+            if any(word in text for word in ("变化", "变更", "刷新", "重新载入")):
+                self.reload_button.show()
+                self.keep_draft_button.show()
             return
+        self.reload_button.hide()
+        self.keep_draft_button.hide()
         self.current = following or self.current
         self.collect()
         self.load(self.current)

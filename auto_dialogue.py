@@ -1843,7 +1843,9 @@ def read_region(finder: DialogueFinder, image: np.ndarray, points) -> str:
         return ""
     text, _vertical, confidence = finder.read_group(image, inside)
     if finder.manga_reader([text]) is not None:
-        text, _vertical, _confidence = finder.read_group(image, inside, "manga", (text, confidence))
+        text, _vertical, _confidence = finder.read_group(
+            image, inside, default_vertical=_vertical, reader="manga", checked=(text, confidence)
+        )
     return text
 
 

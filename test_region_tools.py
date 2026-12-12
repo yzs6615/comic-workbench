@@ -161,22 +161,38 @@ class RegionToolsWindowTest(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_refind_replaces_only_untouched_automatic_regions(self):
+        from auto_dialogue import FoundDialogue
         w = self.window
         project = w.project
         third = project.add_bubble(self.page, [(20, 150), (120, 150), (120, 250), (20, 250)])
         project.update_bubble(replace(third, source="翻訳済み", source_origin="ocr"))
         project.set_translation(project.bubbles(self.page)[2], "已译", "machine", "zh-Hans")
         w.show_page(w.pages_list.currentItem())
-        asked = []
+        started = []
+
+        def fake_start(self_job):
+            started.append(self_job)
+
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
                 patch("app.missing_models", return_value=[]), \
-                patch.object(Workbench, "find_dialogue", lambda self, ids=None: asked.append(ids)):
+                patch("app.AutoDialogueJob.start", fake_start):
             w.refind_dialogue([self.page])
-        # Only the untranslated machine-read region goes; typed and translated ones stay.
-        self.assertEqual([b.source for b in project.bubbles(self.page)], ["はい", "翻訳済み"])
-        self.assertEqual(asked, [[self.page]])
+        # Before OCR delivers a replacement, the untouched OCR bubble must NOT be deleted.
+        self.assertEqual([b.source for b in project.bubbles(self.page)], ["大丈夫", "はい", "翻訳済み"])
+        self.assertEqual(len(started), 1)
+        job = started[0]
+        # Deliver new OCR result for the page: replaces ONLY untouched "大丈夫", preserving manual & translated.
+        new_found = [FoundDialogue([(22, 22), (118, 22), (118, 118), (22, 118)], "新识别", True, 0.95, True)]
+        job.completed_page_ids.append(self.page)
+        w.store_found_dialogue(job.token, self.page, 0, new_found)
+        w.finish_auto_dialogue(job.token)
+        self.assertEqual([b.source for b in project.bubbles(self.page)], ["はい", "翻訳済み", "新识别"])
+        # Single atomic undo restores "大丈夫" and removes "新识别".
         w.undo_region_edit()
         self.assertEqual([b.source for b in project.bubbles(self.page)], ["大丈夫", "はい", "翻訳済み"])
+        # Redo reapplies the replacement cleanly.
+        w.redo_region_edit()
+        self.assertEqual([b.source for b in project.bubbles(self.page)], ["はい", "翻訳済み", "新识别"])
         self.assertEqual(self.errors, [])
 
     def test_cut_mode_keeps_cutting_and_delete_mode_removes_what_is_clicked(self):

@@ -21,18 +21,27 @@ class _ReplySignals(QObject):
 
 
 class _ShortRequest(QRunnable):
-    def __init__(self, config, messages):
+    def __init__(self, config, messages, signals):
         super().__init__()
         self.config, self.messages = config, messages
-        self.signals = _ReplySignals()
+        self.signals = signals
+        self.cancelled = False
 
     def run(self):
         try:
             reply = get_short(self.config, self.messages)
         except Exception as exc:
-            self.signals.arrived.emit("", str(exc))
+            if not self.cancelled:
+                try:
+                    self.signals.arrived.emit("", str(exc))
+                except RuntimeError:
+                    pass
         else:
-            self.signals.arrived.emit(reply, "")
+            if not self.cancelled:
+                try:
+                    self.signals.arrived.emit(reply, "")
+                except RuntimeError:
+                    pass
 
 
 def _workbuddy(parent, messages):
@@ -287,8 +296,9 @@ class VariantDialog(QDialog):
         if config is None:
             return
         self.config = config
-        self._task = _ShortRequest(config, messages)
-        self._task.signals.arrived.connect(self.receive_candidate)
+        signals = _ReplySignals(self)
+        signals.arrived.connect(self.receive_candidate)
+        self._task = _ShortRequest(config, messages, signals)
         self.status.setText("正在生成精简候选…")
         self.update_buttons()
         QThreadPool.globalInstance().start(self._task)
@@ -328,5 +338,8 @@ class VariantDialog(QDialog):
 
     def done(self, result):
         self._closed = True
+        if self._task is not None:
+            self._task.cancelled = True
+            self._task = None
         self.timer.stop()
         super().done(result)

@@ -10,7 +10,7 @@ from zipfile import ZIP_STORED, ZipFile
 from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QPainter
 
-from canvas import render_effect_layer, render_page
+from canvas import render_effect_layer, render_page, render_page_layers
 from page_import import natural_order
 from storage import Project
 
@@ -71,11 +71,13 @@ def export_page(project: Project, page_id: int, target: Path) -> None:
 
 
 def _write_image(project, page_id, temporary, extension):
-    image = _render(project, page_id)
     if extension == ".psd":
         from export_formats import write_psd
-        write_psd(temporary, _source_image(project, page_id), image)
+        source = _source_image(project, page_id)
+        image, overlay = render_page_layers(source, project.bubbles(page_id), _page_effects(project, page_id))
+        write_psd(temporary, source, image, overlay=overlay)
         return
+    image = _render(project, page_id)
     jpeg = extension in (".jpg", ".jpeg")
     if jpeg and image.hasAlphaChannel():
         background = QImage(image.size(), QImage.Format.Format_RGB32)

@@ -1,45 +1,10 @@
 """Chapter guidance. Only explicit actions may submit translations or export files."""
 import sqlite3
-from dataclasses import dataclass
-from PySide6.QtCore import QDateTime, Qt, QTimer
+from PySide6.QtCore import QDateTime, QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from auto_dialogue import missing_models
 from exports import export_folder
-
-
-@dataclass(frozen=True)
-class Task:
-    title: str
-    detail: str
-    button: str
-    action: str
-
-
-def next_task(n, *, running=False, models=True, blank=0, draft=False):
-    remaining = n["pages"] - n["scanned"]
-    missing = n["regions"] - n["translated"]
-    review = n["translated"] - n["final"]
-    if running:
-        return Task("正在本机识别对白", "逐页圈出气泡并读取原文。完成后可翻译整章。", "停止识别", "stop")
-    if not n["pages"]:
-        return Task("先加入漫画原图", "图片会按文件名排序并保存到工程。下一步，识别对白。", "导入漫画", "add")
-    if remaining:
-        if not models:
-            return Task("还缺少本地识别模型", "可先用 Windows 识别本页，或按 N 手动画框并填写原文。", "识别本页", "windows")
-        return Task(f"还有 {remaining} 页待识别", "自动圈出气泡并读取原文，已有对白的页面会跳过。", "自动找对白", "scan")
-    if not n["regions"]:
-        return Task("未找到对白", "检查有无漏识别。按 N 可以手动画框，无字章节可直接导出。", "选择导出格式", "export")
-    if blank and blank == missing:
-        return Task(f"{blank} 处缺少原文", "先定位空白气泡，填写原文或识别选区，再翻译。", "定位空白气泡", "source")
-    if missing:
-        return Task(f"还有 {missing} 句待翻译", "确认语言和翻译方式后开始。自动嵌字，保留人工译文。", "翻译整章", "translate")
-    if n["doubts"]:
-        return Task(f"{n['doubts']} 处原文存疑", "对照画面核实识别结果，再校对译文和排版。", "核对原文", "doubt")
-    if review:
-        if draft:
-            return Task(f"还剩 {review} 句待定稿", "对照原文修改译文。按 Ctrl + Enter 定稿并跳到下一句。", "定稿并继续", "confirm")
-        return Task(f"{review} 句机器稿待校对", "检查用词、角色和气泡排版。逐句定稿后即可导出。", "定位待校对句", "review")
-    return Task("全章译文已定稿", "可先做整章检查，或选择图片、电子书和可编辑格式。", "选择导出格式", "export")
+from workflow_service import PendingContinuation, Task, compute_workflow_state, next_task
 
 
 class Guide(QFrame):
@@ -62,6 +27,7 @@ class Guide(QFrame):
         self.chain.toggled.connect(window.home.chain.setChecked)
         window.home.chain.toggled.connect(self.chain.setChecked)
         self.chain.toggled.connect(lambda on: on and window.auto_import_action.setChecked(True))
+        self.chain.toggled.connect(lambda on: not on and window.cancel_continuation())
         window.auto_import_action.toggled.connect(lambda on: not on and self.chain.setChecked(False))
         row.addWidget(self.chain)
         self.check = QPushButton("整章检查")
@@ -102,7 +68,60 @@ class Guide(QFrame):
         """)
 
 
+class _ModalWatcher(QObject):
+    """Wakes pending auto-continuation when an active modal dialog closes, with zero polling."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self._installed = False
+
+    def arm(self):
+        app = QApplication.instance()
+        if app is not None and not self._installed:
+            app.installEventFilter(self)
+            self._installed = True
+
+    def disarm(self):
+        app = QApplication.instance()
+        if app is not None and self._installed:
+            app.removeEventFilter(self)
+            self._installed = False
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.Close, QEvent.Type.WindowDeactivate):
+            if isinstance(obj, QObject) and obj is not self.owner:
+                QTimer.singleShot(0, self.owner, self.owner.resume_pending_continuation)
+        return False
+
+
 class ChapterWorkflow:
+    def _continuation(self) -> PendingContinuation:
+        if not hasattr(self, "_pending_continuation"):
+            self._pending_continuation = PendingContinuation()
+        return self._pending_continuation
+
+    def _modal_watcher(self) -> _ModalWatcher:
+        if not hasattr(self, "_continuation_watcher"):
+            self._continuation_watcher = _ModalWatcher(self)
+        return self._continuation_watcher
+
+    def cancel_continuation(self, reason: str = ""):
+        self._continuation().cancel(reason)
+        self._modal_watcher().disarm()
+
+    def workflow_snapshot(self):
+        if self.project is None:
+            return None
+        return compute_workflow_state(
+            self.project,
+            running=bool(self.auto_job),
+            models_available=not missing_models(),
+            selected_bubble=self.current_region(),
+            last_output=getattr(self, "last_output", None),
+            output_revision=getattr(self, "output_revision", None),
+        )
+
     def fit_header(self, width):
         compact = width < 1170
         if self.palette_button.property("compact") != compact:
@@ -123,21 +142,17 @@ class ChapterWorkflow:
         elif self.auto_job:
             self.statusBar().showMessage("识别结束后即可检查全章。")
 
-    def chapter_task(self, n):
-        if (not self.auto_job and self.last_output and self.last_output.is_dir()
-                and self.output_revision == self.project.edit_revision() and n["pages"]
-                and n["final"] == n["regions"] and not n["doubts"] and n["scanned"] == n["pages"]):
-            return Task(f"已导出全章 {n['pages']} 页", "打开文件夹查看成品。要换格式，请按 Ctrl + Alt + E。", "打开文件夹", "open")
-        blank = len(self.project.empty_sources()) if n["regions"] > n["translated"] else 0
-        selected = self.current_region()
-        return next_task(n, running=bool(self.auto_job),
-                         models=n["scanned"] >= n["pages"] or not missing_models(), blank=blank,
-                         draft=bool(selected and selected.translation.strip() and selected.translation_state == "machine"))
+    def chapter_task(self, n=None):
+        snap = self.workflow_snapshot()
+        return snap.task if snap is not None else next_task({"pages": 0, "scanned": 0, "regions": 0, "translated": 0, "final": 0, "doubts": 0})
 
     def run_next(self):
         if not self.project or self.job:
             return
-        task = self.chapter_task(self.project.progress())
+        if hasattr(self, "flow_timer") and self.flow_timer.isActive():
+            self.flow_timer.stop()
+            self.update_flow()
+        task = self.chapter_task()
         if task.action != self.guide.action or (task.action == "confirm" and self.selected_id != self.guide.draft_id):
             self.update_flow()
             return
@@ -153,18 +168,41 @@ class ChapterWorkflow:
              "doubt": self.next_source_check}[task.action]()
 
     def continue_workflow(self, expected):
-        """Never queue an action across a project switch, active dialog, or interrupted job."""
-        project = self.project
-        def advance():
-            if (not self.guide.chain.isChecked() or project is not self.project or not self.adds_to_current()
-                    or not self.isVisible() or self.auto_job or self.job or QApplication.activeModalWidget()):
-                return
-            task = self.chapter_task(project.progress())
-            if expected == "translate" and task.action == "translate":
-                self.translate_dialog()
-            elif expected == "check" and task.action in ("doubt", "review", "confirm", "export"):
-                self.review_chapter()
-        QTimer.singleShot(0, self, advance)
+        """Queue auto-continuation; waits safely for modal dialogs and clears on cancel/switch."""
+        if not self.guide.chain.isChecked() or self.project is None:
+            self.cancel_continuation()
+            return
+        self._continuation().schedule(expected, self.project.path)
+        QTimer.singleShot(0, self, self.resume_pending_continuation)
+
+    def resume_pending_continuation(self):
+        cont = self._continuation()
+        decision = cont.evaluate(
+            enabled=bool(hasattr(self, "guide") and self.guide.chain.isChecked()),
+            project_path=self.project.path if self.project is not None else None,
+            in_editor=self.adds_to_current(),
+            visible=self.isVisible(),
+            busy=bool(self.auto_job or self.job),
+            modal_active=bool(QApplication.activeModalWidget()),
+        )
+        if decision in ("none", "cancel"):
+            self._modal_watcher().disarm()
+            return
+        if decision == "wait_busy":
+            self._modal_watcher().disarm()
+            return
+        if decision == "wait_modal":
+            self._modal_watcher().arm()
+            return
+        self._modal_watcher().disarm()
+        expected = cont.consume()
+        if not expected or self.project is None:
+            return
+        task = self.chapter_task()
+        if expected == "translate" and task.action == "translate":
+            self.translate_dialog()
+        elif expected == "check" and task.action in ("doubt", "review", "confirm", "export"):
+            self.review_chapter()
 
     def schedule_flow(self):
         if hasattr(self, "flow_timer"):
@@ -178,22 +216,17 @@ class ChapterWorkflow:
             steps[0].set_progress("拖进图片或文件夹", "next", 0, "导入漫画图片（Ctrl+I），也可以直接拖进窗口")
             return
         try:
-            n = self.project.progress()
-            self.pages_list.set_states(self.project.page_overview())
+            snap = self.workflow_snapshot()
+            self.pages_list.set_states(self.project.page_overview(include_scan_status=True))
         except sqlite3.ProgrammingError:      # the project was closed meanwhile
             return
+        n = snap.progress
+        self._last_flow_revision = snap.revision
         self.guide.draft_id = self.selected_id
-        self.guide.show_task(self.chapter_task(n), bool(n["pages"]))
+        self.guide.show_task(snap.task, bool(n["pages"]))
         pages, regions = n["pages"], n["regions"]
-        done = [pages > 0,
-                pages > 0 and n["scanned"] >= pages,
-                regions > 0 and n["translated"] >= regions,
-                regions > 0 and n["final"] >= regions and n["doubts"] == 0,
-                False]
-        if pages and done[1] and regions == 0:      # pages without any dialogue need no translation
-            done[2] = done[3] = True
-        done[4] = self.guide.action == "open"
-        upcoming = next((i for i, d in enumerate(done) if not d), None)
+        done = list(snap.steps_done)
+        upcoming = snap.current_step_index
         state = lambda i: "done" if done[i] else "next" if i == upcoming else "todo"
         folder = export_folder(self.project.path)
         exported = ""
@@ -201,7 +234,9 @@ class ChapterWorkflow:
             exported = "上次 " + QDateTime.fromSecsSinceEpoch(int(folder.stat().st_mtime)).toString("M月d日 HH:mm")
         steps[0].set_progress(f"{pages} 页" if pages else "拖进图片或文件夹", state(0), 1.0 if pages else 0,
                               "点按导入更多图片（Ctrl+I）；▾ 里有导入文件夹、粘贴截图")
-        steps[1].set_progress(f"{n['scanned']}/{pages} 页" if not done[1] else f"共 {regions} 处",
+        failed = snap.scan_summary["failed"]
+        scan_caption = f"{failed} 页失败" if failed else (f"{n['scanned']}/{pages} 页" if not done[1] else f"共 {regions} 处")
+        steps[1].set_progress(scan_caption,
                               state(1), n["scanned"] / pages if pages else 0,
                               "点按为还没找过的页面自动找对白；▾ 里可重新找、只找本页")
         steps[2].set_progress(f"{n['translated']}/{regions} 处" if regions else "等待对白", state(2),

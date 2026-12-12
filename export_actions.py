@@ -33,6 +33,8 @@ class ExportActions:
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
 
+        started_revision = self.project.edit_revision()
+
         def perform(project, progress):
             if extension in PAGE_FORMATS:
                 written = export_pages(project, target, progress, extension=extension)
@@ -45,7 +47,7 @@ class ExportActions:
         def done(result):
             folder, message = result
             self.last_output = folder
-            self.output_revision = self.project.edit_revision()
+            self.output_revision = started_revision
             self.statusBar().showMessage(message)
             self.statusBar().offer("打开文件夹", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
             self.schedule_flow()
