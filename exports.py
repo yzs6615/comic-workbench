@@ -1,0 +1,219 @@
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from zipfile import ZIP_STORED, ZipFile
+
+from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtGui import QImage, QPainter
+
+from canvas import render_effect_layer, render_page
+from page_import import natural_order
+from storage import Project
+
+
+def _check_target(project: Project, target: Path, extensions: tuple[str, ...]) -> None:
+    source = Path(project.path)
+    if target.resolve() == source.resolve() or (target.exists() and target.samefile(source)):
+        raise ValueError("不能将导出文件写到工程文件上。")
+    if target.suffix.lower() not in extensions:
+        raise ValueError(f"请使用以下扩展名之一：{', '.join(extensions)}")
+
+
+@contextmanager
+def _temporary_output(target: Path):
+    # Keep both paths on the same filesystem so the final replacement is atomic.
+    with NamedTemporaryFile(dir=target.parent, prefix=".comic-export-", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        yield temporary
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _source_image(project, page_id):
+    source = QImage.fromData(project.image_bytes(page_id))
+    if source.isNull():
+        raise ValueError("无法读取工程内的原图。")
+    return source
+
+
+def _page_effects(project, page_id):
+    return project.sound_effects(page_id) if project.sound_effect_layer_visible(page_id) else ()
+
+
+def _render(project: Project, page_id: int) -> QImage:
+    return render_page(_source_image(project, page_id), project.bubbles(page_id), _page_effects(project, page_id))
+
+
+def export_effect_layer(project: Project, page_id: int, target: Path) -> None:
+    """Export visible sound effects on a page-sized transparent canvas."""
+    target = Path(target)
+    _check_target(project, target, (".png",))
+    with project.transaction():
+        size = _source_image(project, page_id).size()
+        image = render_effect_layer(size, _page_effects(project, page_id))
+    with _temporary_output(target) as temporary:
+        if not image.save(str(temporary), "PNG"):
+            raise OSError("写入拟声词图层失败，请检查目标目录和可用空间。")
+
+
+def export_page(project: Project, page_id: int, target: Path) -> None:
+    """Render a page at the resolution of the active version."""
+    target = Path(target)
+    _check_target(project, target, (".png", ".jpg", ".jpeg", ".webp", ".psd"))
+    with _temporary_output(target) as temporary, project.transaction():
+        _write_image(project, page_id, temporary, target.suffix.lower())
+
+
+def _write_image(project, page_id, temporary, extension):
+    image = _render(project, page_id)
+    if extension == ".psd":
+        from export_formats import write_psd
+        write_psd(temporary, _source_image(project, page_id), image)
+        return
+    jpeg = extension in (".jpg", ".jpeg")
+    if jpeg and image.hasAlphaChannel():
+        background = QImage(image.size(), QImage.Format.Format_RGB32)
+        background.fill(Qt.GlobalColor.white)
+        with QPainter(background) as painter:
+            painter.drawImage(0, 0, image)
+        image = background
+    codec = "JPEG" if jpeg else extension[1:].upper()
+    if not image.save(str(temporary), codec, 95 if jpeg else 100 if codec == "WEBP" else -1):
+        raise OSError("写入图片失败，请检查目标目录和可用空间。")
+
+
+def export_chapter(project: Project, target: Path, progress=None) -> None:
+    """Export one chapter file in the project's reading order."""
+    target = Path(target)
+    _check_target(project, target, (".cbz", ".pdf", ".epub", ".json", ".txt"))
+    with _temporary_output(target) as temporary, project.transaction():
+        pages = project.pages()
+        if not pages:
+            raise ValueError("工程内没有可以导出的页面。")
+        def render(number, page):
+            if progress:
+                progress(f"正在导出 {number}/{len(pages)}　{page.name}")
+            return _render(project, page.id)
+        if target.suffix.lower() != ".cbz":
+            from export_formats import write_chapter
+            write_chapter(project, pages, temporary, target.suffix.lower(), render)
+            return
+        digits = max(4, len(str(len(pages))))
+        with ZipFile(temporary, "w", compression=ZIP_STORED) as archive:
+            for number, page in enumerate(pages, start=1):
+                try:
+                    image = render(number, page)
+                    buffer = QBuffer()
+                    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, "PNG"):
+                        raise OSError("无法编码为 PNG。")
+                    archive.writestr(f"{number:0{digits}d}.png", bytes(buffer.data()))
+                except (ValueError, OSError) as error:
+                    raise OSError(f"导出第 {number} 页「{page.name}」失败：{error}") from error
+
+
+def export_folder(project_path) -> Path:
+    """Where the chapter goes by default: a folder beside the project, named after it."""
+    path = Path(project_path)
+    return path.parent / f"{path.stem} 导出"
+
+
+def page_file_names(names: list[str]) -> list[str]:
+    """PNG names for the pages in reading order.
+
+    The pages keep their own names while those already sort into reading order; otherwise each name
+    gets its page number in front, so a file browser still shows them in order.
+    """
+    stems = [Path(name).stem or f"{i}" for i, name in enumerate(names, 1)]
+    if len(set(s.casefold() for s in stems)) == len(stems) and sorted(stems, key=natural_order) == stems:
+        return [f"{stem}.png" for stem in stems]
+    digits = max(2, len(str(len(stems))))
+    return [f"{i:0{digits}d} {stem}.png" for i, stem in enumerate(stems, 1)]
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _output_set(project, folder, extension):
+    # Only replace files known to be our own unchanged output. Keep old exports
+    # without a manifest and manually edited artwork apart from the fresh set.
+    for index in range(100):
+        candidate = folder if not index else folder / (f"最新 {extension[1:].upper()}" + (f" {index}" if index > 1 else ""))
+        manifest = candidate.with_name(f".{candidate.name}{extension}.comic-export.json")
+        if candidate.is_symlink() or manifest.is_symlink():
+            continue
+        files = {}
+        if manifest.exists():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                if data["project"] != str(project.path.resolve()):
+                    continue
+                files = data["files"]
+                if not isinstance(files, dict):
+                    continue
+            except (ValueError, TypeError, KeyError):
+                continue
+        candidate.mkdir(parents=True, exist_ok=True)
+        existing = [p for p in candidate.iterdir() if p.suffix.lower() == extension]
+        if all(not p.is_symlink() and p.is_file() and p.name in files and _digest(p) == files[p.name]
+               for p in existing):
+            for path in existing:
+                _check_target(project, path, (extension,))
+            return candidate, manifest, existing
+    raise OSError("导出目录已有多份手动修改的图片，请另选目录。")
+
+
+def _publish(staging, folder, names, manifest, existing):
+    # Nothing in the current set is touched until every page encoded successfully.
+    backup = staging / "previous"
+    backup.mkdir()
+    moved, published = [], []
+    try:
+        for path in existing:
+            os.replace(path, backup / path.name)
+            moved.append(path)
+        for name in names:
+            target = folder / name
+            os.replace(staging / name, target)
+            published.append(target)
+        os.replace(staging / "manifest", manifest)
+    except OSError:
+        for target in published:
+            target.unlink(missing_ok=True)
+        for path in moved:
+            os.replace(backup / path.name, path)
+        raise
+    return published
+
+
+def export_pages(project: Project, folder: Path, progress=None, *, extension=".png") -> list[Path]:
+    """Stage a whole image set, then replace the previous set for this format."""
+    if extension not in (".png", ".jpg", ".webp", ".psd"):
+        raise ValueError("不支持该图片格式。")
+    with project.transaction():
+        pages = project.pages()
+        if not pages:
+            raise ValueError("工程内没有可以导出的页面。")
+        names = [Path(name).with_suffix(extension).name for name in page_file_names([p.name for p in pages])]
+        folder, manifest, existing = _output_set(project, Path(folder), extension)
+        with TemporaryDirectory(dir=folder, prefix=".comic-export-") as stage:
+            staging = Path(stage)
+            files = {}
+            for number, (page, name) in enumerate(zip(pages, names), start=1):
+                if progress:
+                    progress(f"正在导出 {number}/{len(pages)}　{page.name}")
+                _check_target(project, folder / name, (extension,))
+                try:
+                    _write_image(project, page.id, staging / name, extension)
+                    files[name] = _digest(staging / name)
+                except (ValueError, OSError) as error:
+                    raise OSError(f"导出第 {number} 页「{page.name}」失败：{error}") from error
+            data = dict(project=str(project.path.resolve()), files=files)
+            (staging / "manifest").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            return _publish(staging, folder, names, manifest, existing)
