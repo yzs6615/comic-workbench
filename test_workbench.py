@@ -11,6 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from app import Workbench
+from shiboken6 import isValid
 
 
 class WindowWorkflowTest(unittest.TestCase):
@@ -26,7 +27,7 @@ class WindowWorkflowTest(unittest.TestCase):
             root = Path(directory)
             project_path = root / "第一章.comicproj"
             window = Workbench()
-            self.addCleanup(window.close)
+            self.addCleanup(lambda: isValid(window) and window.close())
             errors = []
             window.error = errors.append
             window.show()

@@ -5,7 +5,6 @@ import sys
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic
 
 from PySide6.QtCore import (
     QBuffer, QDateTime, QEvent, QIODevice, QObject, QPointF, QRectF, QSettings, QSize, QStandardPaths, Qt, QThread,
@@ -21,14 +20,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QProgressBar, QListWidgetItem, QMainWindow, QMenu, QInputDialog,
     QMessageBox, QPushButton, QPlainTextEdit, QSizePolicy, QSpinBox, QSplitter,
-    QStackedWidget, QStatusBar, QTextEdit, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QStackedWidget, QStatusBar, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from auto_dialogue import box_overlap, missing_models, polygon_box
 from drop_ui import DropOverlay, EmptyCanvas
 from canvas import STATUS_HINTS, STATUS_LABELS, STATUS_ORDER, ComicCanvas, reshape_points
 from emphasis_editor import EmphasisMenu
-from exports import export_chapter, export_effect_layer, export_folder, export_page, export_pages
 from home_view import HomeView, load_recent_projects, remember_recent_project
 from sound_effect_dialog import SoundEffectControls
 from lettering_fonts import FONT_MENU, project_family, qt_family, register_fonts
@@ -36,6 +34,9 @@ from page_edits import store_prepared_page
 from page_import import free_project_path, natural_order, read_drop
 from region_list import RegionList
 from flow_bar import FlowBar
+from workflow import ChapterWorkflow, Guide
+from translation_actions import TranslationActions
+from export_actions import ExportActions
 from fold_section import FoldSection
 from page_list import NAME_ROLE, PageList
 from zoom_control import CornerFrame, ZoomControl
@@ -330,9 +331,10 @@ class AutoDialogueJob(QThread):
             self.completed.emit(self.token)
 
 
-class Workbench(QMainWindow):
+class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow):
     def __init__(self, *, library_path=None, theme=None):
         super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.library_path = library_path
         self.theme_name = "night" if theme == "night" else ("day" if theme == "day" else saved_theme())
         self.project = None
@@ -378,7 +380,8 @@ class Workbench(QMainWindow):
         self.palette = CommandPalette(self, self.palette_extra)
         self.drag_left = QTimer(self, singleShot=True, interval=80)
         self.drag_left.timeout.connect(self.end_drag)
-        QApplication.instance().installEventFilter(DropCatcher(self))
+        self.drop_catcher = DropCatcher(self)
+        QApplication.instance().installEventFilter(self.drop_catcher)
         self.apply_theme(self.theme_name, persist=False)
         self.update_actions()
 
@@ -523,8 +526,9 @@ class Workbench(QMainWindow):
         if persist:
             QSettings("ComicWorkbench", "Workbench").setValue("ui/theme", mode)
         app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(load_stylesheet(mode))
+        stylesheet = load_stylesheet(mode)
+        if app is not None and app.styleSheet() != stylesheet:
+            app.setStyleSheet(stylesheet)
         icon = build_app_icon(mode)
         self.setWindowIcon(icon)
         if hasattr(self, "home"):
@@ -533,6 +537,7 @@ class Workbench(QMainWindow):
             self.app_menu_button.setIcon(icon)
         if hasattr(self, "flow_bar"):
             self.flow_bar.set_theme(mode)
+            self.guide.set_theme(mode)
             self.palette_button.setIcon(search_icon("#A8949E" if mode == "night" else "#9A8B7E"))
         if hasattr(self, "drop_overlay"):
             self.drop_overlay.set_theme(mode)
@@ -576,7 +581,7 @@ class Workbench(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        topbar_frame = QFrame()
+        topbar_frame = ToolRow()
         topbar_frame.setObjectName("editorTopBar")
         toolbar = QHBoxLayout(topbar_frame)
         toolbar.setContentsMargins(12, 7, 14, 7)
@@ -636,6 +641,7 @@ class Workbench(QMainWindow):
         self.review_button.activated.connect(self.next_review)
 
         export_menu = QMenu(self)
+        export_menu.addAction(self.formats_export)
         export_menu.addAction(self.chapter_export)
         export_menu.addAction("整章漫画包（CBZ）· 存到导出文件夹", self.export_book_here)
         export_menu.addAction(self.open_export_action)
@@ -667,7 +673,10 @@ class Workbench(QMainWindow):
         self.editor_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.editor_theme_btn.clicked.connect(self.toggle_theme)
         toolbar.addWidget(self.editor_theme_btn)
+        topbar_frame.resized.connect(lambda: self.fit_header(topbar_frame.width()))
         root.addWidget(topbar_frame)
+        self.guide = Guide(self)
+        root.addWidget(self.guide)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setHandleWidth(1)
@@ -703,7 +712,7 @@ class Workbench(QMainWindow):
         canvas_bar.setObjectName("canvasBar")
         # Its own width never squeezes the side panels; the status chips shrink to dots instead.
         canvas_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        canvas_bar.setMinimumWidth(600)
+        canvas_bar.setMinimumWidth(310)
         canvas_bar.resized.connect(self.fit_status_chips)
         self.canvas_bar = canvas_bar
         top = QHBoxLayout(canvas_bar)
@@ -766,6 +775,15 @@ class Workbench(QMainWindow):
         self.tint_button.setChecked(QSettings("ComicWorkbench", "Workbench").value("ui/tint", True, type=bool))
         self.tint_button.toggled.connect(self.set_tint)
         top.addWidget(self.tint_button)
+        self.more_tools = QToolButton()
+        self.more_tools.setText("更多")
+        self.more_tools.setProperty("chrome", "headerMenu")
+        self.more_tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more_tools.setToolTip("页面处理、拟声词图层与着色")
+        menu = QMenu(self.more_tools)
+        menu.aboutToShow.connect(self.fill_more_tools)
+        self.more_tools.setMenu(menu)
+        top.addWidget(self.more_tools)
         cv.addWidget(canvas_bar)
 
         canvas_frame = CornerFrame()
@@ -825,7 +843,8 @@ class Workbench(QMainWindow):
         region_tools.setSpacing(8)
         region_tools.addWidget(create_button("识别选区…", lambda: self.start_ocr(True)), 1)
         self.shape_button = QToolButton()
-        self.shape_button.setText("编辑区域 ▾")
+        self.shape_button.setText("编辑区域")
+        self.shape_button.setProperty("chrome", "headerMenu")
         self.shape_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.shape_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         shape_menu = QMenu(self.shape_button)
@@ -926,7 +945,8 @@ class Workbench(QMainWindow):
         font_lbl.setProperty("role", "fieldLabel")
         font_heading.addWidget(font_lbl, 1)
         font_picker = QToolButton()
-        font_picker.setText("内置字体 ▾")
+        font_picker.setText("内置字体")
+        font_picker.setProperty("chrome", "headerMenu")
         font_picker.setProperty("subtle", True)
         font_picker.setCursor(Qt.CursorShape.PointingHandCursor)
         font_picker.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -994,7 +1014,16 @@ class Workbench(QMainWindow):
         self.inspector_stack = PageStack()
         self.inspector_stack.setObjectName("inspectorStack")
         self.inspector_stack.addWidget(self.make_inspector_empty())
-        self.inspector_stack.addWidget(self.fields)
+        self.field_scroll = QScrollArea()
+        self.field_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.field_scroll.setWidgetResizable(True)
+        self.field_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.field_scroll.setWidget(self.fields)
+        self.fields.setAutoFillBackground(False)
+        self.field_scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
+        self.field_scroll.viewport().setAutoFillBackground(False)
+        self.field_scroll.setMinimumHeight(220)
+        self.inspector_stack.addWidget(self.field_scroll)
         self.inspector_split = InspectorSplit(Qt.Orientation.Vertical)
         self.inspector_split.setObjectName("inspectorSplit")
         self.inspector_split.setChildrenCollapsible(False)
@@ -1004,7 +1033,7 @@ class Workbench(QMainWindow):
         self.inspector_split.setStretchFactor(1, 1)
         self.inspector_split.splitterMoved.connect(self.remember_list_height)
         self.inspector_split.resized.connect(self.share_inspector)
-        self.list_height = 230          # the dialogue list's share while a line is being edited
+        self.list_height = None          # the dialogue list's share while a line is being edited
         self.inspector_editing = None
         form.addWidget(self.inspector_split, 1)
         split.addWidget(right)
@@ -1029,7 +1058,7 @@ class Workbench(QMainWindow):
         if total <= 0 or self.inspector_editing is None:
             return
         if self.inspector_editing:
-            top = self.list_height
+            top = self.list_height if self.list_height is not None else max(62, min(190, total - 480))
         else:
             top = total - self.inspector_stack.minimumSizeHint().height()
         self.inspector_split.setSizes([max(0, top), max(0, total - top)])
@@ -1089,6 +1118,7 @@ class Workbench(QMainWindow):
         self.paste_action = add("粘贴截图或图片为新页", "Ctrl+V", self.paste_pages)
         self.reveal_action = add("在文件夹中显示工程", None, self.show_project_folder)
         self.file_menu.addSeparator()
+        self.formats_export = add("选择导出格式…", "Ctrl+Alt+E", self.choose_export)
         self.chapter_export = add("导出整章图片 · 存到导出文件夹", "Ctrl+Shift+E", self.export_all)
         self.page_export = add("导出当前页…", "Ctrl+E", self.export_current)
         self.book_export = add("整章漫画包（CBZ）· 另存到…", None, self.export_book)
@@ -1102,6 +1132,8 @@ class Workbench(QMainWindow):
         self.translation_menu.addAction("查看翻译记录…", self.view_translation_history)
 
         self.review_menu = QMenu("校对", self)
+        self.review_menu.addAction("整章校对与跨页回改…", self.review_chapter)
+        self.review_menu.addSeparator()
         self.role_review_action = self.review_menu.addAction("看图校对说话人与听话人…", self.review_roles)
         self.role_retry_action = self.review_menu.addAction("重译本页已改角色的对白…", self.retry_role_translations)
         self.size_review_action = self.review_menu.addAction("字太小 · 检查整章…", self.review_text_sizes)
@@ -1111,9 +1143,9 @@ class Workbench(QMainWindow):
 
         self.file_menu.addSeparator()
         self.appearance_menu = self.file_menu.addMenu("外观主题")
-        self.day_theme_action = QAction("白昼 · 高能增长", self, checkable=True)
+        self.day_theme_action = QAction("白昼 · 暖纸", self, checkable=True)
         self.day_theme_action.triggered.connect(lambda: self.apply_theme("day", persist=True))
-        self.night_theme_action = QAction("夜间 · 声波霓虹", self, checkable=True)
+        self.night_theme_action = QAction("夜间 · 暮色", self, checkable=True)
         self.night_theme_action.triggered.connect(lambda: self.apply_theme("night", persist=True))
         self.appearance_menu.addAction(self.day_theme_action)
         self.appearance_menu.addAction(self.night_theme_action)
@@ -1127,6 +1159,7 @@ class Workbench(QMainWindow):
 
     def update_actions(self):
         has_page = self.page_id is not None
+        self.more_tools.setEnabled(has_page)
         self.reveal_action.setEnabled(self.project is not None)
         for control in (*self.mode_buttons.values(), self.tint_button):
             control.setEnabled(has_page)
@@ -1136,7 +1169,7 @@ class Workbench(QMainWindow):
         self.import_button.setEnabled(True)
         for control in (self.find_button, self.translate_button, self.review_button, self.draw_button,
                         self.sound_effects_button, self.export_button, self.process_button,
-                        self.page_export, self.book_export, self.chapter_export):
+                        self.page_export, self.book_export, self.chapter_export, self.formats_export):
             control.setEnabled(has_page)
         self.open_export_action.setEnabled(self.project is not None)
         self.schedule_flow()
@@ -1225,16 +1258,19 @@ class Workbench(QMainWindow):
             self.finish_role_input()
             self.project.close()
         self.project = project
+        self.last_output = None
         self.undo_stack = []
         remember_recent_project(project.path)
         self.home.set_recent(load_recent_projects())
         self.project_title.setText(self.project_title.fontMetrics().elidedText(
             project.path.stem, Qt.TextElideMode.ElideMiddle, 250))
         self.project_title.setToolTip(str(project.path))
+        self.fit_header(self.width())
         self.setWindowTitle(f"{project.path.stem} · 漫译工作台")
         self.stack.setCurrentWidget(self.editor)
         self.pages_list.thumbnails.reset(project.image_bytes)
         self.reload_pages()
+        self.update_flow()
 
     def reload_pages(self, select_id=None):
         pages = self.project.pages()
@@ -1275,7 +1311,7 @@ class Workbench(QMainWindow):
         self.sound_effects_button.reload()
         self.refresh_regions(None)
         self.update_actions()
-        self.statusBar().showMessage("拖动鼠标圈选对白区域" if item else "先导入一张漫画或一组页面")
+        self.statusBar().showMessage("单击气泡编辑  ·  N 圈选新对白  ·  Ctrl + K 搜索功能" if item else "先导入一张漫画或一组页面")
         if item and self.mode != "normal":
             self.canvas.set_mode(self.mode)
             self.statusBar().showMessage(self.mode_message())
@@ -1532,101 +1568,6 @@ class Workbench(QMainWindow):
 
     # -- the steps in the header
 
-    def schedule_flow(self):
-        if hasattr(self, "flow_timer"):
-            self.flow_timer.start()
-
-    def update_flow(self):
-        steps = self.flow_bar.steps
-        if self.project is None:
-            for step, caption in zip(steps, ("拖进图片或文件夹", "", "", "", "")):
-                step.set_progress(caption, "todo")
-            steps[0].set_progress("拖进图片或文件夹", "next", 0, "导入漫画图片（Ctrl+I），也可以直接拖进窗口")
-            return
-        try:
-            n = self.project.progress()
-            self.pages_list.set_states(self.project.page_overview())
-        except sqlite3.ProgrammingError:      # the project was closed meanwhile
-            return
-        pages, regions = n["pages"], n["regions"]
-        done = [pages > 0,
-                pages > 0 and n["scanned"] >= pages,
-                regions > 0 and n["translated"] >= regions,
-                regions > 0 and n["final"] >= regions and n["doubts"] == 0,
-                False]
-        if pages and done[1] and regions == 0:      # pages without any dialogue need no translation
-            done[2] = done[3] = True
-        upcoming = next((i for i, d in enumerate(done) if not d), None)
-        state = lambda i: "done" if done[i] else "next" if i == upcoming else "todo"
-        folder = export_folder(self.project.path)
-        exported = ""
-        if folder.is_dir() and any(folder.iterdir()):
-            exported = "上次 " + QDateTime.fromSecsSinceEpoch(int(folder.stat().st_mtime)).toString("M月d日 HH:mm")
-        steps[0].set_progress(f"{pages} 页" if pages else "拖进图片或文件夹", state(0), 1.0 if pages else 0,
-                              "点按导入更多图片（Ctrl+I）；▾ 里有导入文件夹、粘贴截图")
-        steps[1].set_progress(f"{n['scanned']}/{pages} 页" if not done[1] else f"共 {regions} 处",
-                              state(1), n["scanned"] / pages if pages else 0,
-                              "点按为还没找过的页面自动找对白；▾ 里可重新找、只找本页")
-        steps[2].set_progress(f"{n['translated']}/{regions} 处" if regions else "等待对白", state(2),
-                              n["translated"] / regions if regions else 0,
-                              "点按翻译对白；▾ 里有章节资料、翻译记录")
-        review = f"{n['final']}/{regions} 定稿" if regions else "等待译文"
-        if n["doubts"]:
-            review = f"{n['doubts']} 处疑点 · " + review
-        steps[3].set_progress(review, state(3), n["final"] / regions if regions else 0,
-                              "点按跳到下一处要看的对白：先原文疑点，再机器草稿")
-        steps[4].set_progress(exported or "整章存为图片", "next" if upcoming == 4 else "todo", 0,
-                              f"点按把整章存为图片，放在工程旁的「{folder.name}」文件夹（Ctrl+Shift+E）")
-        self.flow_bar.update()
-
-    def flow_find(self):
-        if self.project is None:
-            return
-        ids = self.project.unscanned_pages()
-        if ids:
-            self.find_dialogue(ids)
-        else:
-            self.statusBar().showMessage("每一页都已找过对白。要重新找，请用「找对白 ▾」里的「重新找对白」。")
-            self.find_button.show_menu()
-
-    def next_review(self):
-        """Go to the next dialogue that wants a look: open doubts first, then machine drafts."""
-        if self.project is None:
-            return
-        if self.project.source_check_places():
-            self.next_source_check()
-            return
-        places = self.project.review_places()
-        if not places:
-            left = self.project.progress()
-            missing = left["regions"] - left["translated"]
-            self.statusBar().showMessage(f"还有 {missing} 处没有译文，先翻译再校对。" if missing
-                                         else "整章的译文都已定稿。")
-            return
-        self.jump_to_next(places, "待校对的机器草稿")
-
-    def jump_to_next(self, places, label):
-        """Select the first of places (page id, bubble id) after the selected dialogue, wrapping round."""
-        order = {page.id: i for i, page in enumerate(self.project.pages())}
-        here = (order.get(self.page_id, -1),
-                next((i for i, r in enumerate(self.regions) if r.id == self.selected_id), -1))
-        ranked = []
-        for page_id, bubble_id in places:
-            bubbles = [b.id for b in self.project.bubbles(page_id)]
-            ranked.append(((order[page_id], bubbles.index(bubble_id)), page_id, bubble_id))
-        ranked.sort()
-        _, page_id, bubble_id = next((r for r in ranked if r[0] > here), ranked[0])
-        for i in range(self.pages_list.count()):
-            item = self.pages_list.item(i)
-            if item.data(USER_ROLE) == page_id:
-                if self.pages_list.currentItem() is item:
-                    self.show_page(item)
-                else:
-                    self.pages_list.setCurrentItem(item)
-                break
-        self.select_region(bubble_id)
-        self.statusBar().showMessage(f"{label} {[r[2] for r in ranked].index(bubble_id) + 1}/{len(ranked)}")
-
     # -- Ctrl+K
 
     def palette_commands(self) -> list[Command]:
@@ -1684,43 +1625,6 @@ class Workbench(QMainWindow):
     def open_palette(self):
         self.palette.set_theme(self.theme_name)
         self.palette.open(self.palette_commands())
-
-    # -- export into the folder beside the project
-
-    def export_all(self):
-        if self.project is None or self.page_id is None:
-            return
-        folder = export_folder(self.project.path)
-        def done(written):
-            self.statusBar().showMessage(f"已导出 {len(written)} 页到「{folder.name}」。")
-            self.statusBar().offer("打开文件夹", self.open_export_folder)
-            self.schedule_flow()
-        self.run_job("正在导出整章…", lambda project, progress: export_pages(project, folder, progress), done)
-
-    def export_book_here(self):
-        if self.project is None or self.page_id is None:
-            return
-        folder = export_folder(self.project.path)
-        target = folder / f"{self.project.path.stem}.cbz"
-        def perform(project, progress):
-            folder.mkdir(parents=True, exist_ok=True)
-            progress("正在打包整章…")
-            export_chapter(project, target)
-            return target
-        def done(out):
-            self.statusBar().showMessage(f"已导出到「{folder.name}」：{out.name}")
-            self.statusBar().offer("打开文件夹", self.open_export_folder)
-            self.schedule_flow()
-        self.run_job("正在打包整章…", perform, done)
-
-    def open_export_folder(self):
-        if self.project is None:
-            return
-        folder = export_folder(self.project.path)
-        if not folder.is_dir():
-            self.statusBar().showMessage(f"还没有导出过。导出后会放在工程旁的「{folder.name}」文件夹。")
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     # -- pages: order, names, removal
 
@@ -2042,7 +1946,14 @@ class Workbench(QMainWindow):
 
     def fit_status_chips(self):
         """Chips say "机器草稿 7" while the row has room, else just a coloured dot and the number."""
-        chips = [(key, chip) for key, chip in self.status_chips.items() if not chip.isHidden()]
+        narrow = self.canvas_bar.width() < 600
+        for control in (self.sound_effects_button, self.process_button, self.tint_button):
+            control.setVisible(not narrow)
+        self.more_tools.setVisible(narrow)
+        counts = self.canvas.status_counts()
+        chips = [(key, chip) for key, chip in self.status_chips.items() if counts[key]]
+        for _, chip in chips:
+            chip.show()
         for key, chip in chips:
             chip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             chip.setIcon(self.status_dot(key))
@@ -2053,6 +1964,27 @@ class Workbench(QMainWindow):
             for key, chip in chips:
                 chip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
                 chip.setIcon(self.status_badge(key, chip.text().rsplit(" ", 1)[-1]))
+
+        if compact:
+            layout.invalidate()
+            if layout.sizeHint().width() > self.canvas_bar.width():
+                for _, chip in chips:
+                    chip.hide()
+
+    def fill_more_tools(self):
+        menu = self.more_tools.menu()
+        menu.clear()
+        for label, control in (("页面处理", self.process_button), ("拟声词图层", self.sound_effects_button)):
+            submenu = control.menu()
+            submenu.setTitle(label)
+            menu.addMenu(submenu)
+        tint = menu.addAction("区域着色")
+        tint.setCheckable(True)
+        tint.setChecked(self.tint_button.isChecked())
+        tint.triggered.connect(self.tint_button.setChecked)
+        for key, ids in self.canvas.status_counts().items():
+            if ids:
+                menu.addAction(f"{STATUS_LABELS[key]} · {len(ids)}", lambda checked=False, k=key: self.jump_to_status(k))
 
     def status_badge(self, key, count):
         """A dot and a number drawn as one icon, for a chip with no room for its words."""
@@ -2298,6 +2230,7 @@ class Workbench(QMainWindow):
         try:
             region = next((r for r in self.regions if r.id == region_id), None)
             self.selected_id = region.id if region else None
+            self.schedule_flow()
             self.region_list.setCurrentIndex(self.region_list.findData(self.selected_id) if region else 0)
             self.canvas.select_bubble(self.selected_id)
             self.fields.setEnabled(region is not None)
@@ -2478,230 +2411,6 @@ class Workbench(QMainWindow):
         self.advice_button.setToolTip("查看这句的模型回复，选择要采纳的字段。" if has_advice
                                      else "这句当前没有对应的角色与字体建议。")
 
-    def show_translation_advice(self):
-        from translation_advice_dialog import review_advice
-        region = next((r for r in self.regions if r.id == self.selected_id), None)
-        if not region:
-            return
-        try:
-            advice = self.project.get_translation_advice(region)
-            if not advice:
-                return
-            edited = review_advice(self, region, advice)
-            if edited is None or edited == region:
-                return
-            self.project.apply_translation_advice(region, edited, advice)
-        except Exception as exc:
-            self.error(exc)
-        finally:
-            self.regions = self.project.bubbles(self.page_id)
-            self.canvas.set_bubbles(self.regions)
-            self.refresh_regions(region.id)
-
-    def edit_notes(self):
-        from translation_notes_dialog import edit_chapter_notes
-        if edit_chapter_notes(self, self.project):
-            self.statusBar().showMessage("本章资料已保存。")
-
-    def confirm_translation(self):
-        from translation_notes_dialog import language_combo, language_value
-        from PySide6.QtWidgets import QDialog, QDialogButtonBox
-        region = next((r for r in self.regions if r.id == self.selected_id), None)
-        if not region or not region.translation.strip():
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("确认译文")
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("确认后，这句可作为同语言翻译的用词参考。"))
-        language = language_combo(region.translation_language or "zh-Hans")
-        layout.addWidget(language)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            try:
-                self.project.set_translation(region, region.translation, "confirmed", language_value(language))
-                self.regions = self.project.bubbles(self.page_id)
-                self.refresh_regions(region.id)
-            except ValueError as exc:
-                self.error(exc)
-
-    def open_selected_variants(self):
-        bubble = next((b for b in self.regions if b.id == self.selected_id), None)
-        if bubble and bubble.translation.strip():
-            self.show_variants(bubble, self)
-
-    def show_variants(self, bubble, parent):
-        from variant_dialog import VariantDialog
-        try:
-            dialog = VariantDialog(parent, self.project, bubble, model_config=self.model_config)
-            try:
-                dialog.exec()
-            finally:
-                dialog.deleteLater()
-        except (ValueError, KeyError) as exc:
-            self.error(exc)
-        self.show_page(self.pages_list.currentItem())
-        self.select_region(bubble.id)
-
-    def review_text_sizes(self):
-        from size_review import SizeReviewDialog
-        from variant_fit import scan_chapter
-        if self.page_id is None:
-            return
-        def show(rows):
-            dialog = SizeReviewDialog(self, rows, self.review_size_row)
-            try:
-                dialog.exec()
-            finally:
-                dialog.deleteLater()
-        self.run_job("正在检查全章实际字号…", scan_chapter, show)
-
-    def review_size_row(self, row, parent):
-        from variant_fit import scan_page
-        for i in range(self.pages_list.count()):
-            item = self.pages_list.item(i)
-            if item.data(USER_ROLE) != row.page_id:
-                continue
-            if self.pages_list.currentItem() == item:
-                self.show_page(item)
-            else:
-                self.pages_list.setCurrentItem(item)
-            bubble = next((b for b in self.regions if b.id == row.bubble_id and b.version_id == row.version_id), None)
-            if bubble and bubble.translation.strip():
-                self.select_region(bubble.id)
-                self.show_variants(bubble, parent)
-            with self.project.transaction():
-                return scan_page(self.project, row.page_id, i + 1)
-        return []
-
-    def view_translation_history(self):
-        from translation_dialog import show_history
-        show_history(self, self.project.translation_runs())
-
-    def fallback_ink(self):
-        region = next((r for r in self.regions if r.id == self.selected_id), None)
-        if region is None or region.gen_mode != "generated":
-            return
-        try:
-            self.project.set_generated_lettering(region, None, model=region.gen_model, note="已手动切换为本地嵌字。")
-        except (ValueError, KeyError) as exc:
-            self.error(exc)
-        self.regions = self.project.bubbles(self.page_id)
-        self.canvas.set_bubbles(self.regions)
-        self.refresh_regions(region.id)
-
-    def review_roles(self):
-        from role_changes import confirm_roles, pending_roles
-        from role_dialog import RoleDialog
-
-        self.finish_role_input()
-        if self.page_id is None or not self.project.bubbles(self.page_id):
-            self.statusBar().showMessage("请先圈选或识别本页的对白。")
-            return
-        try:
-            dialog = RoleDialog(self.project, self.page_id, self, model_config=self.role_model_config)
-            try:
-                accepted = dialog.exec() == QDialog.DialogCode.Accepted
-                self.role_model_config = dialog.model_config
-                if not accepted:
-                    return
-                changed = confirm_roles(self.project, dialog.originals.values(), dialog.changes)
-            finally:
-                dialog.deleteLater()
-            selected = self.selected_id
-            self.regions = self.project.bubbles(self.page_id)
-            self.canvas.set_bubbles(self.regions)
-            self.refresh_regions(selected)
-            ids = {b.id for b in changed}
-            affected = [b for b in pending_roles(self.project, self.page_id) if b.id in ids]
-            self.statusBar().showMessage(f"已更新 {len(changed)} 处角色，{len(affected)} 处可重译。")
-            if affected:
-                self.open_translation(affected)
-        except Exception as exc:
-            self.error(exc)
-
-    def retry_role_translations(self):
-        from role_changes import pending_roles
-        self.finish_role_input()
-        if self.page_id is None:
-            return
-        affected = pending_roles(self.project, self.page_id)
-        if affected:
-            self.open_translation(affected)
-        else:
-            self.statusBar().showMessage("本页没有因角色变更而等待重译的对白。")
-
-    def translate_dialog(self):
-        self.finish_role_input()
-        self.open_translation(scope="chapter")
-
-    def open_translation(self, affected=None, *, scope=None, quick=False):
-        from generative_jobs import run_ink
-        from translation_dialog import TranslationDialog
-        from translation_jobs import run_translation
-        from translation_provider import ModelConfig
-        from workbuddy_exchange import collect_workbuddy_replies
-        if self.page_id is None:
-            self.statusBar().showMessage("请先导入漫画，并填写或识别原文。")
-            return
-        dialog = TranslationDialog(self, self.project, self.page_id, self.selected_id,
-                                   self.model_config, self.image_config, affected=affected, scope=scope)
-        if quick and dialog.compact:
-            dialog.submit()             # one click: the remembered settings are complete
-        if not dialog.result() and not dialog.exec():
-            return
-        started = monotonic()
-        replies = None
-        config = dialog.config
-        plan = dialog.plan
-        ink_targets, image_config = dialog.ink_targets, dialog.image_config
-        if plan.targets and dialog.channel.currentData() == "workbuddy":
-            replies = collect_workbuddy_replies(self, dialog.plan)
-            if replies is None:
-                return
-            config = ModelConfig("", "WorkBuddy 桌面")
-        elif plan.targets:
-            self.model_config = config
-        if image_config is not None:
-            self.image_config = image_config
-        selected = self.selected_id
-        def perform(project, progress):
-            record = None
-            if plan.targets:
-                record = run_translation(project, plan, config, progress, desktop_replies=replies, started=started)
-            ink_result = None
-            if ink_targets and (record is None or record["status"] == "success"):
-                ink_result = run_ink(project, ink_targets, plan, image_config, progress)
-            return record, ink_result
-
-        def finished(result):
-            record, ink_result = result
-            self.show_page(self.pages_list.currentItem())
-            self.select_region(selected)
-            detail = ""
-            if record:
-                detail = (f'已保存 {record["completed_count"]}/{record["target_count"]} 处译文，'
-                          f'自动排字 {record["lettered_count"]} 处，跳过翻译 {record["skipped_count"]} 处。')
-            if record and record["manual_font_count"]:
-                detail += f' 保留人工排字 {record["manual_font_count"]} 处。'
-            if record and record["uncovered_font_count"]:
-                detail += f' 所选字体缺字或不可用 {record["uncovered_font_count"]} 处，可打开建议校对。'
-            if record and record.get("source_check_count"):
-                detail += (f' 模型标出原文疑点 {record["source_check_count"]} 处，'
-                           '可在「校对 → 下一处原文疑点」逐条确认。')
-            if ink_result:
-                detail += (f'生成字层 {ink_result["generated"]} 处，本地嵌字 {ink_result["local"]} 处，'
-                           f'跳过 {ink_result["skipped"]} 处。')
-            self.statusBar().showMessage(detail)
-            if record and record["error"]:
-                self.error(f'{detail}\n{record["error"]}')
-            elif ink_result and ink_result["errors"]:
-                self.error(detail + "\n" + "\n".join(ink_result["errors"]))
-        message = "准备定向重译…" if affected is not None else ("准备生成式嵌字…" if image_config else "准备翻译…")
-        self.run_job(message, perform, finished)
-
     def delete_region(self, *_args, confirm=True):
         region_id = self.selected_id
         if region_id is None:
@@ -2848,6 +2557,7 @@ class Workbench(QMainWindow):
         self.auto_found = 0
         job = AutoDialogueJob(self.auto_token, self.project.path, ids, self)
         self.auto_job = job
+        self.schedule_flow()
         job.pageFound.connect(self.store_found_dialogue)
         job.progressed.connect(self.show_auto_progress)
         job.completed.connect(self.finish_auto_dialogue)
@@ -2953,6 +2663,7 @@ class Workbench(QMainWindow):
         if job is None or token != job.token:
             return
         self.auto_job = None
+        self.schedule_flow()
         self.statusBar().hide_progress()
         if job.error:
             self.statusBar().showMessage("自动找对白未完成")
@@ -2969,6 +2680,8 @@ class Workbench(QMainWindow):
         if self.auto_pending and self.project is not None:
             pending, self.auto_pending = self.auto_pending, []
             self.find_dialogue(pending)
+        elif not job.cancelled and not job.failed_pages:
+            self.continue_workflow("translate")
 
     def import_paths(self, paths):
         self.import_pages(self.pages_from(paths))
@@ -2994,56 +2707,6 @@ class Workbench(QMainWindow):
             if added and self.auto_import_action.isChecked() and not missing_models():
                 self.find_dialogue(added)
         self.run_job("正在导入图片…", perform, imported)
-
-    def export_current(self):
-        if self.page_id is None:
-            return
-        stem = Path(next(p.name for p in self.project.pages() if p.id == self.page_id)).stem
-        name, fmt = QFileDialog.getSaveFileName(self, "导出当前页", stem + "-译文.png",
-                                                "PNG 图片 (*.png);;JPEG 图片 (*.jpg *.jpeg)",
-                                                options=QFileDialog.Option.DontConfirmOverwrite)
-        if name:
-            path = Path(name)
-            if not path.suffix:
-                path = path.with_suffix(".jpg" if fmt.startswith("JPEG") else ".png")
-            self.start_export(path, self.page_id)
-
-    def export_sound_effects(self):
-        if self.page_id is None:
-            return
-        stem = Path(next(p.name for p in self.project.pages() if p.id == self.page_id)).stem
-        name, _ = QFileDialog.getSaveFileName(self, "导出透明拟声词图层", stem + "-拟声词.png", "PNG 图片 (*.png)",
-                                              options=QFileDialog.Option.DontConfirmOverwrite)
-        if name:
-            path = Path(name)
-            self.start_export(path if path.suffix else path.with_suffix(".png"), self.page_id, effects_only=True)
-
-    def export_book(self):
-        if self.page_id is None:
-            return
-        name, _ = QFileDialog.getSaveFileName(self, "导出整章漫画包", self.project.path.stem + ".cbz",
-                                              "漫画阅读包 (*.cbz)", options=QFileDialog.Option.DontConfirmOverwrite)
-        if name:
-            path = Path(name)
-            self.start_export(path if path.suffix else path.with_suffix(".cbz"), None)
-
-    def start_export(self, path, page_id, *, effects_only=False):
-        # Confirm the real destination after supplying a missing extension.
-        if path.exists():
-            answer = QMessageBox.question(self, "替换导出文件", f"「{path.name}」已经存在，要替换它吗？",
-                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                          QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        def perform(project, _progress):
-            if page_id is None:
-                export_chapter(project, path)
-            elif effects_only:
-                export_effect_layer(project, page_id, path)
-            else:
-                export_page(project, page_id, path)
-            return path
-        self.run_job("正在导出…", perform, lambda out: self.statusBar().showMessage(f"已导出到 {out}"))
 
     def run_job(self, message, operation, on_success):
         if self.job is not None:
@@ -3079,6 +2742,7 @@ class Workbench(QMainWindow):
             return
         if hasattr(self, "flow_timer"):
             self.flow_timer.stop()
+        QApplication.instance().removeEventFilter(self.drop_catcher)
         self.pages_list.thumbnails.shutdown()
         if self.project:
             self.finish_role_input()

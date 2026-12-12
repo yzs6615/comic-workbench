@@ -97,7 +97,7 @@ class SoundEffectControls(QToolButton):
         self.effects = []
         self.version = None
         self.layer_visible = True
-        self.setText("拟声词图层 ▾")
+        self.setText("拟声词图层")
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self)
         menu.aboutToShow.connect(self.populate)
@@ -115,7 +115,7 @@ class SoundEffectControls(QToolButton):
                 self.layer_visible = window.project.sound_effect_layer_visible(window.page_id)
         self.preview(self.effects)
         suffix = " · 已隐藏" if not self.layer_visible else f" · {len(self.effects)}" if self.effects else ""
-        self.setText(f"拟声词图层{suffix} ▾")
+        self.setText(f"拟声词图层{suffix}")
 
     def preview(self, effects):
         self.window.canvas.set_sound_effects(effects if self.layer_visible else ())

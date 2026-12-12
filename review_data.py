@@ -67,6 +67,8 @@ def scan_lines(project, page_id, number, glossary):
             issues.append((0, "原文缺失"))
         if not b.translation.strip():
             issues.append((0, "漏译"))
+        if b.translation_state == "machine" and b.translation.strip():
+            issues.append((4, "机器稿待定稿"))
         size = sizes.get(b.id)
         if size and size.needs_review(16, 80):
             issues.append((1, "排不下" if not size.fit.complete else f"字小 {size.fit.pixels} px"))
@@ -156,7 +158,7 @@ def scan_review(project, progress, library_path):
     return lines, suggestions, note
 
 
-def save_review(project, original, target, rule, *, partner=None, other_text="", secret=""):
+def save_review(project, original, target, rule, *, partner=None, other_text="", secret="", preserve_link=False, confirm=False):
     """Commit a linked edit and its opt-in settings together, including stale-write checks."""
     if rule:
         rule.check(original, target)
@@ -171,7 +173,9 @@ def save_review(project, original, target, rule, *, partner=None, other_text="",
             if bubble is None:
                 continue
             project._check_active_bubble(bubble)
-            if text != bubble.translation:
+            if confirm and bubble is original and text.strip() and bubble.translation_state == "machine" and text == bubble.translation:
+                project.set_translation(bubble, text, "confirmed", bubble.translation_language)
+            elif text != bubble.translation:
                 project.update_bubble(replace(bubble, translation=text), expected=bubble)
         db.execute("""CREATE TABLE IF NOT EXISTS review_rules (
             line INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
@@ -183,7 +187,8 @@ def save_review(project, original, target, rule, *, partner=None, other_text="",
             anchor INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
             reveal INTEGER NOT NULL, secret TEXT NOT NULL)""")
         db.execute("DELETE FROM review_rules WHERE line=?", (original.id,))
-        db.execute("DELETE FROM review_pairs WHERE anchor=?", (original.id,))
+        if not preserve_link or partner:
+            db.execute("DELETE FROM review_pairs WHERE anchor=?", (original.id,))
         if rule:
             db.execute("INSERT INTO review_rules VALUES (?,?,?,?,?,?,?)",
                        (original.id, rule.phrase, rule.wording, rule.by_role, original.speaker,

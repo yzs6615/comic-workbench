@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
 
@@ -128,7 +129,10 @@ def page_file_names(names: list[str]) -> list[str]:
     The pages keep their own names while those already sort into reading order; otherwise each name
     gets its page number in front, so a file browser still shows them in order.
     """
-    stems = [Path(name).stem or f"{i}" for i, name in enumerate(names, 1)]
+    stems = []
+    for i, name in enumerate(names, 1):
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(name).stem).strip(" .") or str(i)
+        stems.append("_" + stem if Path(stem).is_reserved() else stem)
     if len(set(s.casefold() for s in stems)) == len(stems) and sorted(stems, key=natural_order) == stems:
         return [f"{stem}.png" for stem in stems]
     digits = max(2, len(str(len(stems))))
@@ -140,19 +144,20 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _output_set(project, folder, extension):
+def _output_set(project, folder, extension, owner):
     # Only replace files known to be our own unchanged output. Keep old exports
     # without a manifest and manually edited artwork apart from the fresh set.
     for index in range(100):
         candidate = folder if not index else folder / (f"最新 {extension[1:].upper()}" + (f" {index}" if index > 1 else ""))
         manifest = candidate.with_name(f".{candidate.name}{extension}.comic-export.json")
-        if candidate.is_symlink() or manifest.is_symlink():
+        if (candidate.is_symlink() or manifest.is_symlink()
+                or candidate.is_junction() or (manifest.exists() and not manifest.is_file())):
             continue
         files = {}
         if manifest.exists():
             try:
                 data = json.loads(manifest.read_text(encoding="utf-8"))
-                if data["project"] != str(project.path.resolve()):
+                if data["project"] != owner:
                     continue
                 files = data["files"]
                 if not isinstance(files, dict):
@@ -165,12 +170,15 @@ def _output_set(project, folder, extension):
                for p in existing):
             for path in existing:
                 _check_target(project, path, (extension,))
-            return candidate, manifest, existing
+            return candidate, manifest, {p: p.stat() for p in existing}
     raise OSError("导出目录已有多份手动修改的图片，请另选目录。")
 
 
 def _publish(staging, folder, names, manifest, existing):
     # Nothing in the current set is touched until every page encoded successfully.
+    if (any(path.stat() != before for path, before in existing.items())
+            or any(p.exists() and p not in existing for p in (folder / name for name in names))):
+        raise OSError("导出期间文件夹内容有变化，为保留修改，请重试。")
     backup = staging / "previous"
     backup.mkdir()
     moved, published = [], []
@@ -201,7 +209,11 @@ def export_pages(project: Project, folder: Path, progress=None, *, extension=".p
         if not pages:
             raise ValueError("工程内没有可以导出的页面。")
         names = [Path(name).with_suffix(extension).name for name in page_file_names([p.name for p in pages])]
-        folder, manifest, existing = _output_set(project, Path(folder), extension)
+        folder = Path(folder).absolute()
+        if not folder.name:
+            folder = folder / (project.path.stem + " 导出")
+        owner = hashlib.sha256(os.fsencode(project.path.resolve())).hexdigest()
+        folder, manifest, existing = _output_set(project, folder, extension, owner)
         with TemporaryDirectory(dir=folder, prefix=".comic-export-") as stage:
             staging = Path(stage)
             files = {}
@@ -214,6 +226,6 @@ def export_pages(project: Project, folder: Path, progress=None, *, extension=".p
                     files[name] = _digest(staging / name)
                 except (ValueError, OSError) as error:
                     raise OSError(f"导出第 {number} 页「{page.name}」失败：{error}") from error
-            data = dict(project=str(project.path.resolve()), files=files)
+            data = dict(project=owner, files=files)
             (staging / "manifest").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             return _publish(staging, folder, names, manifest, existing)

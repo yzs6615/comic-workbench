@@ -1,7 +1,7 @@
 from dataclasses import dataclass, replace
 from collections import defaultdict
 from datetime import datetime, timezone
-from time import monotonic
+from time import perf_counter
 
 from font_catalog import resolve_model_font
 from storage import Bubble
@@ -81,7 +81,7 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
     """Save each complete batch independently; a failed batch may be retried from the editor."""
     if not plan.targets:
         raise ValueError("范围内没有可翻译的原文。")
-    start = monotonic() if started is None else started
+    start = perf_counter() if started is None else started
     record = dict(created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   tier=plan.tier, scope=plan.scope, model=config.model, target_language=plan.language,
                   target_count=len(plan.targets), skipped_count=plan.skipped, completed_count=0,
@@ -157,6 +157,6 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
     except Exception as exc:
         record["status"] = "partial" if record["completed_count"] else "failed"
         record["error"] = str(exc)
-    record["elapsed_ms"] = round((monotonic() - start) * 1000)
+    record["elapsed_ms"] = round((perf_counter() - start) * 1000)
     project.record_translation_run(record)
     return record

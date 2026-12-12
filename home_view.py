@@ -17,7 +17,7 @@ from PySide6.QtGui import (
     QPainterPath, QPainterPathStroker, QPen, QPixmap, QPolygonF, QRadialGradient, QTransform,
 )
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton,
+    QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -747,8 +747,8 @@ class HomeView(QWidget):
         left.addWidget(self.headline)
         left.addSpacing(18)
 
-        body_text = QLabel("导入漫画、识别对白，结合整章上下文翻译，\n"
-                           "在原页完成角色嵌字、拟声词替换与双语阅读。")
+        body_text = QLabel("导入图片或拖入整个文件夹，自动建好章节工程。\n"
+                           "从识别对白到翻译、校对和导出，每一步都有提示。")
         body_text.setObjectName("homeBody")
         body_text.setWordWrap(True)
         left.addWidget(body_text)
@@ -774,7 +774,7 @@ class HomeView(QWidget):
         hint_row = QHBoxLayout()
         hint_row.setContentsMargins(2, 0, 0, 0)
         hint_row.setSpacing(4)
-        hint = QLabel("图片、整个文件夹都能直接拖进窗口，截图按 Ctrl+V 粘贴。")
+        hint = QLabel("截图按 Ctrl + V 粘贴，工程自动保存。")
         hint.setObjectName("homeHint")
         hint_row.addWidget(hint)
         blank_button = QPushButton("新建空工程")
@@ -785,7 +785,11 @@ class HomeView(QWidget):
         hint_row.addWidget(blank_button)
         hint_row.addStretch(1)
         left.addLayout(hint_row)
-        left.addSpacing(32)
+        left.addSpacing(10)
+        self.chain = QCheckBox("自动接续    识别后打开翻译设置，译完自动检查")
+        self.chain.setToolTip("本次使用有效。发送前由你确认，导出时可选择格式。")
+        left.addWidget(self.chain)
+        left.addSpacing(16)
 
         self.recent = RecentPanel()
         self.recent.openRequested.connect(self.recentRequested)

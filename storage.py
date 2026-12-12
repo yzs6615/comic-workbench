@@ -1002,6 +1002,18 @@ class Project:
             WHERE b.source LIKE ? ESCAPE '\\' OR b.translation LIKE ? ESCAPE '\\'
             ORDER BY p.position, p.id, b.reading_position, b.id LIMIT ?""", (pattern, pattern, limit))]
 
+    def edit_revision(self):
+        """Local writes plus commits from other connections, valid for this session only."""
+        return self._connection.total_changes, self._connection.execute("PRAGMA data_version").fetchone()[0]
+
+    def empty_sources(self):
+        """Untranslated regions that cannot yet be sent for translation."""
+        return [(row[0], row[1]) for row in self._connection.execute("""
+            SELECT b.page_id, b.id FROM bubbles b
+            JOIN pages p ON p.id=b.page_id AND b.version_id=p.active_version
+            WHERE trim(b.translation)='' AND trim(b.source)=''
+            ORDER BY p.position, p.id, b.reading_position, b.id""")]
+
     def progress(self) -> dict:
         """How far the chapter has come, for the steps in the window's header."""
         db = self._connection

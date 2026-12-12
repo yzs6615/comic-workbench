@@ -38,7 +38,7 @@ class EmphasisMenu(QToolButton):
             marks.append(mark)
         self.editor.setExtraSelections(marks)
         count = f" · {len(spans)}" if spans else ""
-        self.setText(f"句内强调{count} ▾")
+        self.setText(f"句内强调{count}")
         self.setEnabled(bool(region and region.translation.strip()))
 
     def selection(self):
