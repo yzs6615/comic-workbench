@@ -155,6 +155,16 @@ class LibraryStore:
         with self._write():
             return [self._insert_chapter(book_id, path, path.stem) for path in paths]
 
+    def register_series(self, title, paths):
+        """Creating the shelf entry and registering ALL chapter files is one write."""
+        paths = [_project_path(path) for path in paths]
+        with self._write():
+            row = self._db.execute("SELECT id FROM books WHERE title=? ORDER BY id LIMIT 1", (title,)).fetchone()
+            book_id = row[0] if row else self._db.execute("INSERT INTO books(title) VALUES (?)", (title,)).lastrowid
+            for path in paths:
+                self._insert_chapter(book_id, path, path.stem)
+            return book_id
+
     def relink_chapter(self, chapter_id, path):
         path = _project_path(path)
         key = os.path.normcase(str(path))

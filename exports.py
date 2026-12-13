@@ -90,7 +90,7 @@ def _write_image(project, page_id, temporary, extension):
         raise OSError("写入图片失败，请检查目标目录和可用空间。")
 
 
-def export_chapter(project: Project, target: Path, progress=None) -> None:
+def export_chapter(project: Project, target: Path, progress=None, *, epub_direction="auto") -> None:
     """Export one chapter file in the project's reading order."""
     target = Path(target)
     _check_target(project, target, (".cbz", ".pdf", ".epub", ".json", ".txt"))
@@ -104,7 +104,7 @@ def export_chapter(project: Project, target: Path, progress=None) -> None:
             return _render(project, page.id)
         if target.suffix.lower() != ".cbz":
             from export_formats import write_chapter
-            write_chapter(project, pages, temporary, target.suffix.lower(), render)
+            write_chapter(project, pages, temporary, target.suffix.lower(), render, epub_direction=epub_direction)
             return
         digits = max(4, len(str(len(pages))))
         with ZipFile(temporary, "w", compression=ZIP_STORED) as archive:

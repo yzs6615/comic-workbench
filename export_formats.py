@@ -73,7 +73,7 @@ def _infer_script_language(texts: list[str]) -> str:
     joined = "\n".join(t for t in texts if t and t.strip())
     if not joined:
         return ""
-    if _KANA_RE.search(joined):
+    if _KANA_RE.search(joined) and not (set(_KANA_RE.findall(joined)) == {"の"} and _HAN_RE.search(joined)):
         return "ja"
     if _HANGUL_RE.search(joined):
         return "ko"
@@ -102,7 +102,7 @@ def detect_epub_metadata(project, pages) -> tuple[list[str], str]:
                 sources.append(bubble.source)
             if bubble.translation.strip():
                 translations.append(bubble.translation)
-                tag = normalize_bcp47(bubble.translation_language)
+                tag = normalize_bcp47(bubble.translation_language) or _infer_script_language([bubble.translation])
                 if tag:
                     lang_counts[tag] += 1
                     if bubble.translation_state in ("confirmed", "manual"):
@@ -121,24 +121,27 @@ def detect_epub_metadata(project, pages) -> tuple[list[str], str]:
 
     primary = languages[0]
     src_joined = "\n".join(sources)
-    if _KANA_RE.search(src_joined):
+    if _infer_script_language(sources) == "ja":
         direction = "rtl"
     elif primary.split("-", 1)[0] in ("ar", "he", "fa", "ur"):
         direction = "rtl"
-    elif not src_joined or _HAN_RE.search(src_joined):
+    elif not src_joined:
         direction = "rtl"
     else:
         direction = "ltr"
     return languages, direction
 
 
-def write_chapter(project, pages, target, extension, render):
+def write_chapter(project, pages, target, extension, render, *, epub_direction="auto"):
     title = project.path.stem
     if extension == ".pdf":
         _pdf(target, title, pages, render)
     elif extension == ".epub":
         languages, direction = detect_epub_metadata(project, pages)
-        _epub(target, title, pages, render, languages=languages, direction=direction)
+        if epub_direction not in ("auto", "rtl", "ltr"):
+            raise ValueError("阅读方向必须为 auto、rtl 或 ltr。")
+        _epub(target, title, pages, render, languages=languages,
+              direction=direction if epub_direction == "auto" else epub_direction)
     elif extension == ".txt":
         with target.open("w", encoding="utf-8-sig") as stream:
             for index, page in enumerate(pages, 1):
@@ -154,6 +157,7 @@ def write_chapter(project, pages, target, extension, render):
             for bubble in project.bubbles(page.id):
                 # Pixel caches belong in the project, not the text interchange file.
                 item = asdict(bubble)
+                item.pop("review_revision", None)
                 item.pop("generated_ink")
                 item["variants"] = asdict(project.translation_variants(bubble))
                 bubbles.append(item)

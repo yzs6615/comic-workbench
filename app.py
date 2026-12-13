@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QBuffer, QDateTime, QEvent, QIODevice, QObject, QPointF, QRectF, QSettings, QSize, QStandardPaths, Qt, QThread,
-    QTimer, QUrl, Signal,
+    QSignalBlocker, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QAction, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence,
@@ -35,7 +35,7 @@ from import_service import import_pages_into_project, import_series
 from sound_effect_dialog import SoundEffectControls
 from lettering_fonts import FONT_MENU, project_family, qt_family, register_fonts
 from page_edits import store_prepared_page
-from page_import import free_project_path, inspect_folder, natural_order, project_name, read_drop
+from page_import import free_project_path, natural_order, project_name, read_drop
 from region_list import RegionList
 from review_data import secret_violations
 from flow_bar import FlowBar
@@ -297,6 +297,7 @@ class FileJob(QThread):
 class AutoDialogueJob(QThread):
     """Finds dialogue page by page; the window commits each page's results atomically."""
 
+    pageStarted = Signal(int, int, int)
     pageFound = Signal(int, int, int, object)
     pageFailed = Signal(int, int, int, str)
     progressed = Signal(int, int, int)
@@ -320,35 +321,35 @@ class AutoDialogueJob(QThread):
         from auto_dialogue import image_to_bgr, shared_finder
         try:
             finder = shared_finder()
-            project = Project.open(self.project_path, readonly=True)
-            try:
-                for index, page_id in enumerate(self.page_ids, 1):
+            for index, page_id in enumerate(self.page_ids, 1):
+                if self.cancelled:
+                    break
+                version = self.expected_versions.get(page_id)
+                try:
+                    with closing(Project.open(self.project_path, readonly=True)) as project, project.transaction():
+                        active_ver = project.active_version(page_id)
+                        if version is not None and active_ver != version:
+                            self.done_pages = index
+                            self.progressed.emit(self.token, index, len(self.page_ids))
+                            continue
+                        version = active_ver
+                        self.pageStarted.emit(self.token, page_id, version)
+                        data = project.image_bytes(page_id)
+                        replace_ids = self.replace_ids_by_page.get(page_id, set()) if self.mode == "refind" else set()
+                        skip = [polygon_box(b.points) for b in project.bubbles(page_id) if b.id not in replace_ids]
+                    # Release the SQLite handle before decoding or running slow inference.
                     if self.cancelled:
                         break
-                    version = self.expected_versions.get(page_id)
-                    try:
-                        with project.transaction():
-                            active_ver = project.active_version(page_id)
-                            if version is not None and active_ver != version:
-                                self.done_pages = index
-                                self.progressed.emit(self.token, index, len(self.page_ids))
-                                continue
-                            version = active_ver
-                            image = image_to_bgr(project.image_bytes(page_id))
-                            replace_ids = self.replace_ids_by_page.get(page_id, set()) if self.mode == "refind" else set()
-                            skip = [polygon_box(b.points) for b in project.bubbles(page_id) if b.id not in replace_ids]
-                        found = finder.find(image, skip)
-                    except Exception as exc:
-                        if not self.cancelled and version is not None:
-                            self.pageFailed.emit(self.token, page_id, version, str(exc) or type(exc).__name__)
-                    else:
-                        if not self.cancelled:
-                            self.completed_page_ids.append(page_id)
-                            self.pageFound.emit(self.token, page_id, version, found)
-                    self.done_pages = index
-                    self.progressed.emit(self.token, index, len(self.page_ids))
-            finally:
-                project.close()
+                    found = finder.find(image_to_bgr(data), skip)
+                except Exception as exc:
+                    if not self.cancelled and version is not None:
+                        self.pageFailed.emit(self.token, page_id, version, str(exc) or type(exc).__name__)
+                else:
+                    if not self.cancelled:
+                        self.completed_page_ids.append(page_id)
+                        self.pageFound.emit(self.token, page_id, version, found)
+                self.done_pages = index
+                self.progressed.emit(self.token, index, len(self.page_ids))
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
         finally:
@@ -452,12 +453,14 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             return None
         files = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()]
         drop = read_drop(files) if files else None
-        return drop if drop is not None and drop.usable else None
+        return drop if drop is not None and (drop.usable or drop.candidates) else None
 
     def drop_message(self, drop) -> tuple[str, str]:
         if drop.project is not None:
             detail = "当前工程已自动保存，可以随时从开始页回来。" if self.project else "打开这个工程继续编辑。"
             return f"松开打开「{drop.project.stem}」", detail
+        if drop.candidates or any(ch.candidates for ch in drop.chapters):
+            return "松开选择原图文件夹", "检测到多个候选目录。确认所有章节的原图后再开始导入。"
         if drop.chapters:
             total = sum(len(ch.images) for ch in drop.chapters)
             return (f"松开导入作品「{drop.series_name}」共 {len(drop.chapters)} 章（{total} 页）",
@@ -505,12 +508,31 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.open_path(drop.project)
         elif drop.chapters:
             self.import_series_chapters(drop.chapters, drop.series_name)
+        elif drop.candidates:
+            selected = self.choose_raw_source(drop.name, drop.candidates)
+            if selected:
+                src, imgs = selected
+                self.bring_in(self.pages_from(list(dict.fromkeys(drop.images + imgs))), project_name(src))
         elif drop.images:
             self.bring_in(self.pages_from(drop.images), drop.name)
+
+    def choose_raw_source(self, name, candidates):
+        labels = [f"{src.name}（{len(imgs)} 页）" for src, imgs in candidates]
+        choice, ok = QInputDialog.getItem(self, "选择原图文件夹", f"请选择「{name}」的原图目录。取消将中止本次导入。",
+                                          labels, 0, False)
+        return candidates[labels.index(choice)] if ok and choice in labels else None
 
     def import_series_chapters(self, chapters, series_name):
         if not chapters or self.job is not None:
             return
+        chapters = list(chapters)
+        for i, ch in enumerate(chapters):
+            if ch.candidates:
+                selected = self.choose_raw_source(ch.name, ch.candidates)
+                if selected is None:
+                    return
+                src, imgs = selected
+                chapters[i] = replace(ch, source=src, images=imgs, candidates=[])
         self.cancel_continuation()
         projects_root = self.project_home()
         lib_path = self.library_store_path()
@@ -523,7 +545,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
                 self.open_path(result.project_paths[0])
             self.statusBar().showMessage(
                 f"已导入「{result.series_name}」共 {len(result.project_paths)} 章（{result.total_pages} 页），"
-                "每章已独立建立工程并加入作品书架。"
+                f"已加入作品书架，复用已有章节 {result.reused} 章。"
             )
 
         self.run_job(f"正在批量导入「{series_name}」共 {len(chapters)} 章…", perform, done, require_project=False)
@@ -558,19 +580,9 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         folder = QFileDialog.getExistingDirectory(self, "导入整个文件夹的页面", "")
         if not folder:
             return
-        info = inspect_folder(Path(folder))
-        if info.images:
-            self.bring_in(self.pages_from(info.images), project_name(info.source))
-            return
-        if info.chapters:
-            self.import_series_chapters(info.chapters, info.series_name)
-            return
-        if info.candidates:
-            labels = [f"{src.name}（{len(imgs)} 页）" for src, imgs in info.candidates]
-            choice, ok = QInputDialog.getItem(self, "选择原图文件夹", "检测到多个候选图片文件夹，请选择要导入的一项：", labels, 0, False)
-            if ok and choice in labels:
-                src, imgs = info.candidates[labels.index(choice)]
-                self.bring_in(self.pages_from(imgs), project_name(src))
+        drop = read_drop([Path(folder)])
+        if drop.usable or drop.candidates:
+            self.take_drop(drop)
             return
         QMessageBox.information(self, "没有找到页面", "这个文件夹里没有可用的漫画原图或章节目录。\n"
                                 "请选择包含页面图片的文件夹，例如 original 或「原图」，或包含多章的作品目录。")
@@ -583,7 +595,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         mime = clipboard.mimeData()
         files = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()] if mime.hasUrls() else []
         drop = read_drop(files) if files else None
-        if drop is not None and drop.usable:
+        if drop is not None and (drop.usable or drop.candidates):
             self.take_drop(drop)
             return
         image = clipboard.image()
@@ -715,6 +727,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         find_menu.addAction("自动找对白 · 整章", lambda: self.find_dialogue(None))
         find_menu.addAction("重新找对白 · 本页", lambda: self.refind_dialogue([self.page_id]))
         find_menu.addAction("重新找对白 · 整章", lambda: self.refind_dialogue(None))
+        find_menu.addAction("本页已人工核对，标记识别完成", self.mark_page_checked)
         find_menu.addSeparator()
         find_menu.addAction("Windows 文字识别 · 本页（逐条确认）…", lambda: self.start_ocr(False))
         self.find_button.set_menu(find_menu)
@@ -1266,6 +1279,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.schedule_flow()
 
     def error(self, exc):
+        self.cancel_continuation(str(exc))
         QMessageBox.warning(self, "操作未完成", str(exc))
 
     def new_project(self):
@@ -1352,9 +1366,12 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
 
     def use_project(self, project):
         self.cancel_continuation()
-        if not self.stop_auto_dialogue(wait=True) and self.auto_job is not None:
-            self.auto_job.wait()
-            self.finish_auto_dialogue(self.auto_job.token)
+        if self.auto_job is not None:
+            # The worker uses its own read-only connection. End its UI batch now,
+            # rejecting late signals by token. Keep it parented until QThread.finished.
+            previous = self.auto_job
+            self.stop_auto_dialogue()
+            self.finish_auto_dialogue(previous.token)
         self.auto_pending = []
         self.pages_list.thumbnails.reset(None)
         if self.project:
@@ -1970,13 +1987,17 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
     def _apply_history(self, *, reverse: bool):
         if self.project is None or self.job is not None:
             return
+        if self.auto_job is not None:
+            self.statusBar().showMessage("正在找对白，请先停止或等待识别结束，再撤销或重做。")
+            return
         if reverse and not self.undo_manager.can_undo:
             self.statusBar().showMessage("没有可撤销的修改。")
             return
         if not reverse and not self.undo_manager.can_redo:
             self.statusBar().showMessage("没有可重做的修改。")
             return
-        self.finish_role_input()
+        if not self.finish_role_input():
+            return
         try:
             outcome = self.undo_manager.undo(self.project) if reverse else self.undo_manager.redo(self.project)
         except Exception as exc:
@@ -2009,7 +2030,13 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.schedule_flow()
         prefix = "已切回操作时的页面版本，" if outcome.switched_version else ""
         verb = "已撤销" if reverse else "已重做"
-        self.statusBar().showMessage(f"{prefix}{verb}：{outcome.label}")
+        if outcome.skipped_pages:
+            count = len(outcome.affected_pages)
+            result = f"{verb} {count} 页" if count else "未改动任何页面"
+            self.statusBar().showMessage(
+                f"{prefix}{result}，跳过 {len(outcome.skipped_pages)} 页（已有后续编辑或页面已移除）。")
+        else:
+            self.statusBar().showMessage(f"{prefix}{verb}：{outcome.label}")
 
     def undo_region_edit(self):
         """Undo the last logical edit (region, split/merge, page op, or full-chapter OCR batch)."""
@@ -2446,7 +2473,22 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
                          source_origin="manual" if old.source != self.source.toPlainText() else old.source_origin,
                          speaker=self.speaker.text().strip(), listener=self.listener.text().strip(), **font_changes)
         try:
-            self.project.update_bubble(region, expected=old)
+            with self.project.transaction():
+                if region.translation != old.translation:
+                    violations = secret_violations(self.project, {region.id: region.translation})
+                    if violations:
+                        # Reject this edit before it reaches storage, including pasted text.
+                        cursor = self.translation.textCursor()
+                        position = cursor.position()
+                        with QSignalBlocker(self.translation):
+                            self.translation.setPlainText(old.translation)
+                            cursor = self.translation.textCursor()
+                            cursor.setPosition(min(position, self.translation.document().characterCount() - 1))
+                            self.translation.setTextCursor(cursor)
+                        self.statusBar().showMessage(
+                            f"未保存这次修改。铺垫句出现了谜底「{violations[0][1]}」，请改写译文或调整整章校对中的检查词。")
+                        return False
+                self.project.update_bubble(region, expected=old)
         except Exception as exc:
             try:
                 self.regions = self.project.bubbles(self.page_id)
@@ -2477,11 +2519,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         if (old.speaker, old.listener) != (region.speaker, region.listener):
             self.update_fold_summaries(region)
         self.schedule_flow()
-        violations = secret_violations(self.project, {region.id: region.translation})
-        if violations:
-            self.statusBar().showMessage(f"已自动保存（注意：铺垫句出现了谜底「{violations[0][1]}」，请在整章校对中核对）")
-        else:
-            self.statusBar().showMessage("已自动保存")
+        self.statusBar().showMessage("已自动保存")
         return True
 
     def choose_bundled_font(self, action):
@@ -2723,10 +2761,11 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         )
         self.auto_job = job
         self.schedule_flow()
+        job.pageStarted.connect(self.show_scanning_page)
         job.pageFound.connect(self.store_found_dialogue)
         job.pageFailed.connect(self.handle_auto_page_failed)
         job.progressed.connect(self.show_auto_progress)
-        job.completed.connect(self.finish_auto_dialogue)
+        job.finished.connect(self._scan_worker_finished)
         job.finished.connect(job.deleteLater)
         self.statusBar().show_progress(f"正在载入识别模型…　共 {len(ids)} 页", 0, len(ids))
         job.start()
@@ -2770,8 +2809,31 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             expected_versions=plan.expected_versions,
         )
 
+    def _scan_worker_finished(self):
+        self.finish_auto_dialogue(self.sender().token)
+        if getattr(self, "_close_after_ocr", False):
+            QTimer.singleShot(0, self, self.close)
+
+    def mark_page_checked(self):
+        if self.page_id is None or self.auto_job or self.job:
+            return
+        try:
+            self.project.mark_scanned(self.page_id)
+        except Exception as exc:
+            self.error(exc)
+            return
+        self.update_flow()
+        self.statusBar().showMessage("本页已标记为人工核对完成。")
+
+    def show_scanning_page(self, token, page_id, version):
+        if self.auto_job is not None and self.auto_job.token == token and not self.auto_job.cancelled:
+            self.project.scanning_page = (page_id, version)
+            self.schedule_flow()
+
     def show_auto_progress(self, token, done, total):
         if token == self.auto_token and self.auto_job is not None:
+            self.project.scanning_page = None
+            self.schedule_flow()
             self.statusBar().show_progress(f"自动找对白　{done}/{total} 页　已找到 {self.auto_found} 处", done, total)
 
     def handle_auto_page_failed(self, token, page_id, version, error_text):
@@ -2789,11 +2851,21 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         if (token != self.auto_token or self.auto_job is None or self.project is None
                 or self.project.path != self.auto_job.project_path):
             return
+        candidates = self.auto_replace_ids.get(page_id)
+        if self.page_id == page_id and self.selected_id is not None:
+            # Flush names while their original optimistic write baseline is still
+            # available. A vertex drag has no committed outline until mouse-up.
+            if not self.finish_role_input():
+                self.auto_failed += 1
+                self.schedule_flow()
+                return
+            if candidates and self.canvas.is_busy():
+                candidates = [bid for bid in candidates if bid != self.selected_id]
         try:
             result = commit_found_dialogue(
                 self.project, page_id, version, found,
                 mode=self.auto_mode,
-                candidate_replace_ids=self.auto_replace_ids.get(page_id),
+                candidate_replace_ids=candidates,
             )
         except Exception as exc:
             self.auto_failed += 1
@@ -2820,7 +2892,8 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         if self.project is None or page_id != self.page_id:
             return
         if self.canvas.is_busy():
-            QTimer.singleShot(400, lambda: self.refresh_page_regions(page_id))
+            project = self.project
+            QTimer.singleShot(400, self, lambda: self.project is project and self.refresh_page_regions(page_id))
             return
         self.regions = self.project.bubbles(page_id)
         self.canvas.set_bubbles(self.regions)
@@ -2833,10 +2906,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.cancel_continuation()
         job.cancelled = True
         self.auto_pending = []
-        if wait:
-            if not job.wait(20000):
-                self.statusBar().showMessage("自动找对白仍在停止当前页，请稍候…")
-                return False
+        if wait and not job.isRunning():
             self.finish_auto_dialogue(job.token)
             return True
         self.statusBar().show_progress("正在停止，当前页完成后结束…", job.done_pages, len(job.page_ids))
@@ -2847,6 +2917,8 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         if job is None or token != job.token:
             return
         self.auto_job = None
+        if self.project is not None:
+            self.project.scanning_page = None
         batch_id, self.auto_batch_id = self.auto_batch_id, None
         mode = self.auto_mode
         expected_versions = self.auto_expected_versions
@@ -2960,10 +3032,15 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             event.ignore()
             return
         self.cancel_continuation()
-        if not self.stop_auto_dialogue(wait=True):
-            self.statusBar().showMessage("自动找对白正在收尾，完成后即可关闭。")
+        if not self.stop_auto_dialogue(wait=True) or any(
+                worker.isRunning() for worker in self.findChildren(AutoDialogueJob)):
+            self._close_after_ocr = True
+            self.stack.setEnabled(False)
+            self.statusBar().showMessage("正在停止识别，当前页结束后自动关闭。")
             event.ignore()
             return
+        self._close_after_ocr = False
+        self.stack.setEnabled(True)
         if self.project is not None:
             if not self.finish_role_input():
                 event.ignore()

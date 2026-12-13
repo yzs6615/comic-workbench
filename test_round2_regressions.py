@@ -123,6 +123,11 @@ class Round2P0Tests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        from test_flow_tools import FakeSettings
+        self.enterContext(patch.object(FakeSettings, "store", {}))
+        self.enterContext(patch("app.QSettings", FakeSettings))
+        self.enterContext(patch("app.remember_recent_project"))
+        self.enterContext(patch("app.load_recent_projects", return_value=[]))
 
     def test_01_merge_and_split_atomic_undo_redo_with_full_metadata(self):
         project = Project.create(self.root / "p1.comicproj")
@@ -385,6 +390,11 @@ class Round2P1P2Tests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        from test_flow_tools import FakeSettings
+        self.enterContext(patch.object(FakeSettings, "store", {}))
+        self.enterContext(patch("app.QSettings", FakeSettings))
+        self.enterContext(patch("app.remember_recent_project"))
+        self.enterContext(patch("app.load_recent_projects", return_value=[]))
 
     def test_07_folder_and_series_import_filters_noise_and_separates_chapters(self):
         series = self.root / "测试作品" / "manga"
@@ -435,11 +445,19 @@ class Round2P1P2Tests(unittest.TestCase):
         self.assertEqual(info.images, [])
         self.assertEqual(len(info.candidates), 2)
 
-    @unittest.skipUnless(Path(r"D:\社长与酒与星星\manga").is_dir(), "需要 D 盘真实漫画素材")
-    def test_07b_real_manga_all_26_chapters_538_pages(self):
-        root = Path(r"D:\社长与酒与星星\manga")
+    def test_07b_all_26_chapters_538_pages(self):
+        # Same scale and directory shapes without requiring an author's local archive.
+        root = self.root / "合成测试作品" / "manga"
+        counts = [20,22,20,20,21] + [21] * 15 + [20] * 6
+        for chapter, count in zip([*range(38,61),63,64,66], counts, strict=True):
+            folder = root / f"chapter_{chapter:03d}"
+            raw = folder / "original"
+            raw.mkdir(parents=True)
+            (folder / "original_contact.jpg").touch()
+            for i in range(count):
+                (raw / f"{i+1:03d}.png").touch()
         series_name, chapters = discover_chapters(root)
-        self.assertEqual(series_name, "社长与酒与星星")
+        self.assertEqual(series_name, "合成测试作品")
         self.assertEqual(len(chapters), 26)
         self.assertEqual(sum(len(c.images) for c in chapters), 538)
         for ch in ("chapter_041", "chapter_042", "chapter_043", "chapter_059", "chapter_060"):

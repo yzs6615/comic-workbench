@@ -22,10 +22,10 @@ class ExportActions:
             return
         dialog = ExportDialog(self.project, self)
         if dialog.exec():
-            self.export_to(dialog.target, dialog.extension)
+            self.export_to(dialog.target, dialog.extension, epub_direction=dialog.direction.currentData())
         dialog.deleteLater()
 
-    def export_to(self, target, extension):
+    def export_to(self, target, extension, *, epub_direction="auto"):
         from export_dialog import PAGE_FORMATS
         if extension not in PAGE_FORMATS and target.exists():
             if QMessageBox.question(self, "替换导出文件", f"「{target.name}」已经存在，要替换它吗？",
@@ -41,7 +41,7 @@ class ExportActions:
                 folder = written[0].parent
                 return folder, f"已导出 {len(written)} 页到「{folder.name}」。"
             target.parent.mkdir(parents=True, exist_ok=True)
-            export_chapter(project, target, progress)
+            export_chapter(project, target, progress, epub_direction=epub_direction)
             return target.parent, f"已导出到「{target.parent.name}」：{target.name}"
 
         def done(result):

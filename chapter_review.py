@@ -454,15 +454,31 @@ class ReviewDialog(QDialog):
             self.list.setCurrentRow((self.list.currentRow() + 1) % self.list.count())
 
     def reload_current(self, *, keep_draft: bool = False):
-        """Refresh latest DB state after a concurrent edit, optionally keeping unsaved text."""
+        """Rebase only local edits. Unchanged fields must come from the latest snapshot."""
         saved_main = self.main.editor.toPlainText()
         saved_right = self.right.editor.toPlainText() if self.second else None
+        main_changed = saved_main != self.main.bubble.translation
+        right_changed = self.second is not None and saved_right != self.right.bubble.translation
         saved_second = self.second
         saved_secret = self.secret.text()
         saved_scope = self.scope.currentIndex()
         saved_phrase = self.phrase.text()
         saved_wording = self.wording.text()
-        self.pairs, self.rules = settings(self.project)
+        pair_changed = self.state()[:2] != self.baseline[:2] or saved_secret != self.baseline[4]
+        rule_changed = self.state()[5:] != self.baseline[5:]
+        active = {bid for _, bid, _ in self.project.line_order()}
+        if self.current not in active or (saved_second and saved_second not in active):
+            self.message.setText("对白已删除或已切换页面版本。请先复制需要的草稿，再重新打开整章校对。")
+            return
+        pairs, rules = settings(self.project)
+        remote_pair = pairs.get(self.current)
+        remote_rule = rules.get(self.current)
+        pair_conflict = remote_pair != self._baseline_pair
+        rule_conflict = remote_rule != self._baseline_rule
+        if keep_draft and right_changed and pair_conflict and (not remote_pair or remote_pair[0] != saved_second):
+            self.message.setText("关联对象已变更。请先复制右侧草稿，再重新载入，避免写入另一句。")
+            return
+        self.pairs, self.rules = pairs, rules
         metadata = self.project.translation_metadata()
         glossary = metadata["glossary"]
         ref_lang = metadata.get("reference_language", "")
@@ -473,18 +489,24 @@ class ReviewDialog(QDialog):
         self.collect()
         self.load(self.current)
         if keep_draft:
-            if saved_second and self.partner.findData(saved_second) >= 0:
+            if pair_changed and not pair_conflict:
+                index = self.partner.findData(saved_second) if saved_second else int(self.hidden_link)
                 with QSignalBlocker(self.partner):
-                    self.partner.setCurrentIndex(self.partner.findData(saved_second))
+                    self.partner.setCurrentIndex(max(0, index))
                 self.load_pair(preserve_anchor=True)
-            self.main.editor.setPlainText(saved_main)
-            if self.second and saved_right is not None:
+                self.secret.setText(saved_secret)
+            if main_changed:
+                self.main.editor.setPlainText(saved_main)
+            if right_changed and self.second == saved_second:
                 self.right.editor.setPlainText(saved_right)
-            self.secret.setText(saved_secret)
-            self.scope.setCurrentIndex(saved_scope)
-            self.phrase.setText(saved_phrase)
-            self.wording.setText(saved_wording)
-            self.message.setText("已同步最新基准并保留当前草稿，核对无误后可重新保存。")
+            if rule_changed and not rule_conflict:
+                self.scope.setCurrentIndex(saved_scope)
+                self.phrase.setText(saved_phrase)
+                self.wording.setText(saved_wording)
+            if pair_conflict or rule_conflict:
+                self.message.setText("已保留修改过的译文。关联和记忆规则有变更，已采用最新设置，请核对后保存。")
+            else:
+                self.message.setText("已同步最新基准并保留当前草稿，核对无误后可重新保存。")
         else:
             self.filter_list()
             self.message.setText("已载入最新内容。")

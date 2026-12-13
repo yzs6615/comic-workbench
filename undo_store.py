@@ -25,6 +25,7 @@ class UndoOutcome:
     switched_version: bool = False
     reload_pages: bool = False
     affected_pages: tuple[int, ...] = ()
+    skipped_pages: tuple[int, ...] = ()
 
 
 def _pack(value) -> bytes:
@@ -92,11 +93,11 @@ class UndoManager:
 
     @property
     def can_undo(self) -> bool:
-        return bool(self._undo_ids)
+        return bool(self._undo_ids) and not self._open_batches
 
     @property
     def can_redo(self) -> bool:
-        return bool(self._redo_ids)
+        return bool(self._redo_ids) and not self._open_batches
 
     @property
     def undo_count(self) -> int:
@@ -119,9 +120,11 @@ class UndoManager:
             self._redo_ids.clear()
 
     def _prune_old(self):
-        if len(self._undo_ids) > self.max_steps:
-            overflow = self._undo_ids[:-self.max_steps]
-            self._undo_ids = self._undo_ids[-self.max_steps:]
+        # Do not evict a running OCR batch when the user edits other pages.
+        count = len(self._undo_ids) - self.max_steps
+        if count > 0:
+            overflow = [step for step in self._undo_ids if step not in self._open_batches][:count]
+            self._undo_ids = [step for step in self._undo_ids if step not in overflow]
             self._delete_step_rows(overflow)
 
     def push(self, entry: dict) -> int:
@@ -155,18 +158,18 @@ class UndoManager:
         """Attach one committed page delta to an open batch and push batch onto undo stack on first item."""
         info = self._open_batches.get(batch_id)
         if info is None or self._db is None:
-            return
+            raise ValueError("识别批次已结束，不能添加新的撤销记录。")
+        seq = info["seq"]
+        self._db.execute(
+            "INSERT INTO batch_items(step_id, seq, payload) VALUES (?,?,?)",
+            (batch_id, seq, _pack(item)),
+        )
+        info["seq"] += 1
         if not info["committed"]:
             self._clear_redo()
             self._undo_ids.append(batch_id)
             self._prune_old()
             info["committed"] = True
-        seq = info["seq"]
-        info["seq"] = seq + 1
-        self._db.execute(
-            "INSERT INTO batch_items(step_id, seq, payload) VALUES (?,?,?)",
-            (batch_id, seq, _pack(item)),
-        )
 
     def update_batch_label(self, batch_id: int, label: str):
         info = self._open_batches.get(batch_id)
@@ -197,7 +200,7 @@ class UndoManager:
         self._db.execute("UPDATE steps SET payload=? WHERE id=?", (_pack(data), step_id))
 
     def undo(self, project) -> UndoOutcome | None:
-        if not self._undo_ids or self._db is None:
+        if not self.can_undo or self._db is None:
             return None
         step_id = self._undo_ids[-1]
         kind, label, entry = self._load_step(step_id)
@@ -208,11 +211,14 @@ class UndoManager:
             self._delete_step_rows([step_id])
             raise
         self._undo_ids.pop()
-        self._redo_ids.append(step_id)
+        if outcome.skipped_pages and not outcome.affected_pages:
+            self._delete_step_rows([step_id])
+        else:
+            self._redo_ids.append(step_id)
         return outcome
 
     def redo(self, project) -> UndoOutcome | None:
-        if not self._redo_ids or self._db is None:
+        if not self.can_redo or self._db is None:
             return None
         step_id = self._redo_ids[-1]
         kind, label, entry = self._load_step(step_id)
@@ -223,7 +229,10 @@ class UndoManager:
             self._delete_step_rows([step_id])
             raise
         self._redo_ids.pop()
-        self._undo_ids.append(step_id)
+        if outcome.skipped_pages and not outcome.affected_pages:
+            self._delete_step_rows([step_id])
+        else:
+            self._undo_ids.append(step_id)
         return outcome
 
     def _apply(self, project, step_id: int, kind: str, label: str, entry: dict, *, reverse: bool) -> UndoOutcome:
@@ -395,61 +404,56 @@ class UndoManager:
             f"SELECT seq FROM batch_items WHERE step_id=? ORDER BY seq {order_sql}", (step_id,))]
         if not seqs:
             raise ValueError("批量撤销记录为空。")
-        existing_pages = {p.id for p in project.pages()}
-        affected = []
-        last_page = None
+        affected, skipped, skipped_seqs = [], [], []
         switched_any = False
-        pending_updates: list[tuple[int, bytes]] = []
         with project.transaction():
+            existing_pages = {p.id for p in project.pages()}
             for seq in seqs:
                 blob = self._db.execute(
                     "SELECT payload FROM batch_items WHERE step_id=? AND seq=?", (step_id, seq)).fetchone()[0]
                 item = _unpack(blob)
-                page_id = item["page"]
-                version = item["version"]
-                if page_id not in existing_pages:
-                    raise StaleUndoError("批量操作涉及的部分页面已不存在，无法撤销。")
-                if version not in project.versions(page_id):
-                    raise StaleUndoError("批量操作涉及的页面版本已不存在，无法撤销。")
-                if project.active_version(page_id) != version:
+                page_id, version = item["page"], item["version"]
+                if page_id not in existing_pages or version not in project.versions(page_id):
+                    skipped.append(page_id)
+                    skipped_seqs.append((step_id, seq))
+                    continue
+
+                previous = project.active_version(page_id)
+                if version != previous:
                     project.use_version(page_id, version)
-                    switched_any = True
-                current_ids = {b.id for b in project.bubbles(page_id)}
-                if reverse:
-                    present_added = [bid for bid in item.get("added_ids", []) if bid in current_ids]
-                    item["added_snapshot"] = (
-                        project.snapshot_regions(page_id, present_added, version_id=version)
-                        if present_added else None
-                    )
-                    for bid in present_added:
-                        project.delete_bubble(bid)
-                    removed_snap = item.get("removed_snapshot")
-                    if removed_snap and removed_snap["rows"]["bubbles"]:
-                        project.restore_regions(page_id, removed_snap)
-                    if item.get("before_order"):
-                        project.restore_reading_positions(page_id, item["before_order"], version_id=version)
-                    if item.get("before_scan") is not None:
-                        st, err = item["before_scan"]
-                        project.set_scan_state(page_id, st, version_id=version, error=err)
-                    pending_updates.append((seq, _pack(item)))
-                else:
-                    removed_snap = item.get("removed_snapshot")
-                    if removed_snap and removed_snap["rows"]["bubbles"]:
-                        to_del = [r["id"] for r in removed_snap["rows"]["bubbles"] if r["id"] in current_ids]
-                        if to_del:
-                            item["removed_snapshot"] = project.delete_regions(page_id, to_del)
-                    added_snap = item.get("added_snapshot")
-                    if added_snap and added_snap["rows"]["bubbles"]:
-                        project.restore_regions(page_id, added_snap)
-                    if item.get("after_order"):
-                        project.restore_reading_positions(page_id, item["after_order"], version_id=version)
-                    if item.get("after_scan") is not None:
-                        st, err = item["after_scan"]
-                        project.set_scan_state(page_id, st, version_id=version, error=err)
-                    pending_updates.append((seq, _pack(item)))
+                current = project.bubbles(page_id)
+                expected_order = item["after_order" if reverse else "before_order"]
+                remove = item["added_snapshot" if reverse else "removed_snapshot"]
+                restore = item["removed_snapshot" if reverse else "added_snapshot"]
+                ids = [r["id"] for r in remove["rows"]["bubbles"]] if remove else []
+                # Text, advice, shape and role changes do not necessarily create
+                # history steps. Incoming links can also live on another page.
+                if ([b.id for b in current] != expected_order
+                        or (ids and project.snapshot_regions(page_id, ids) != remove)
+                        or any(not project.is_bubble_replaceable(b) for b in current if b.id in ids)):
+                    if version != previous:
+                        project.use_version(page_id, previous)
+                    skipped.append(page_id)
+                    skipped_seqs.append((step_id, seq))
+                    continue
+
+                for bid in ids:
+                    project.delete_bubble(bid)
+                if restore:
+                    # OCR never renumbers untouched rows. Restoring the original
+                    # reading_position values preserves gaps across undo/redo.
+                    project.restore_regions(page_id, restore)
+                scan = item.get("before_scan" if reverse else "after_scan")
+                if scan is not None:
+                    st, err = scan
+                    project.set_scan_state(page_id, st, version_id=version, error=err)
                 affected.append(page_id)
-                last_page = page_id
-        for seq, blob in pending_updates:
-            self._db.execute("UPDATE batch_items SET payload=? WHERE step_id=? AND seq=?", (blob, step_id, seq))
-        return UndoOutcome("batch_regions", label, last_page, None,
-                           switched_version=switched_any, affected_pages=tuple(dict.fromkeys(affected)))
+                switched_any |= version != previous
+
+        # Only invert pages which actually changed. A deleted page or a later
+        # manual edit must not invalidate the rest of a chapter's history.
+        if skipped_seqs:
+            self._db.executemany("DELETE FROM batch_items WHERE step_id=? AND seq=?", skipped_seqs)
+        return UndoOutcome("batch_regions", label, affected[-1] if affected else None,
+                           switched_version=switched_any, reload_pages=bool(skipped),
+                           affected_pages=tuple(dict.fromkeys(affected)), skipped_pages=tuple(skipped))

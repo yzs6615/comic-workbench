@@ -21,6 +21,14 @@ class WindowWorkflowTest(unittest.TestCase):
             QTest.qWait(10)
         self.assertIsNone(window.job, "后台文件操作未结束")
 
+    def close_and_wait(self, window):
+        window.close()
+        until = time.monotonic() + 30
+        while isValid(window) and window.isVisible() and time.monotonic() < until:
+            QApplication.processEvents()
+            time.sleep(.01)
+        self.assertTrue(not isValid(window) or not window.isVisible(), "识别停止后窗口应自动关闭")
+
     def test_manual_edit_reopen_and_export(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as directory:
@@ -79,11 +87,11 @@ class WindowWorkflowTest(unittest.TestCase):
             window.pages_list.setCurrentRow(0)
             window.region_list.setCurrentIndex(1)
             self.assertEqual(window.translation.toPlainText(), "别过来！")
-            window.close()
+            self.close_and_wait(window)
             for path in paths:
                 path.unlink()
             reopened = Workbench()
-            self.addCleanup(reopened.close)
+            self.addCleanup(lambda: isValid(reopened) and reopened.close())
             reopened.error = errors.append
             reopened.show()
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(project_path), "")):
@@ -106,4 +114,4 @@ class WindowWorkflowTest(unittest.TestCase):
                 self.assertEqual(QImage.fromData(archive.read("0001.png")).pixelColor(30, 30), QColor("white"))
                 self.assertEqual(QImage.fromData(archive.read("0002.png")).pixelColor(30, 30), QColor("#dbdbdb"))
             self.assertEqual(errors, [])
-            reopened.close()
+            self.close_and_wait(reopened)

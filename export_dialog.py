@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QVBoxLayout)
 
 from exports import export_folder
@@ -69,6 +69,11 @@ class ExportDialog(QDialog):
         self.description.setMinimumHeight(42)
         self.description.setAlignment(Qt.AlignmentFlag.AlignTop)
         body.addWidget(self.description)
+        self.direction = QComboBox()
+        self.direction.addItem("翻页方向 · 根据原文自动判断", "auto")
+        self.direction.addItem("从右向左翻页", "rtl")
+        self.direction.addItem("从左向右翻页", "ltr")
+        body.addWidget(self.direction)
         destination = QHBoxLayout()
         destination.addWidget(QLabel("保存到"))
         self.path_label = QLabel()
@@ -108,6 +113,7 @@ class ExportDialog(QDialog):
         selected = self.group.checkedButton()
         self.extension = selected.property("extension")
         self.description.setText(selected.toolTip())
+        self.direction.setVisible(self.extension == ".epub")
         if self.extension in PAGE_FORMATS:
             self.target = self.folder / selected.text() if self.extension != ".png" else self.folder
             self.summary.setText(f"每页一份   ·   {self.page_count} 个文件")

@@ -2,11 +2,10 @@
 
 import json
 import math
-import os
 import re
-import shutil
+import tempfile
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import count
 from pathlib import Path
@@ -126,6 +125,9 @@ class Bubble:
     gen_mode: str = ""
     gen_model: str = ""
     gen_note: str = ""
+    # A review edit belongs to the snapshot the caller opened. Ordinary canvas
+    # comparisons intentionally ignore independent changes to review metadata.
+    review_revision: int = field(default=0, repr=False, compare=False)
 
 
 def _validate_ink_png(ink: bytes):
@@ -234,7 +236,7 @@ class Project:
         self._connection = connection
         self._savepoints = count()
         self._tx_depth = 0
-        self._seen_review_revs: dict[int, int] = {}
+        self.scanning_page = None  # transient: no stranded scanning state after a crash
 
     @staticmethod
     def _connect(path: Path, *, readonly=False) -> sqlite3.Connection:
@@ -304,7 +306,6 @@ class Project:
     def open(cls, path: str | Path, *, readonly=False) -> "Project":
         path = Path(path).expanduser().resolve(strict=True)
         db = cls._connect(path, readonly=readonly)
-        backup_path = None
         try:
             if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
                 raise ValueError("这个文件不是漫画工作台工程。")
@@ -329,16 +330,23 @@ class Project:
                         source.close()
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA foreign_keys = ON")
-                else:
-                    backup_path = path.with_name(f".{path.name}.v{version}.bak")
-                    try:
-                        shutil.copy2(path, backup_path)
-                    except OSError:
-                        backup_path.unlink(missing_ok=True)
-                        backup_path = None
                 # Recheck under a write lock in case a second window has already migrated.
                 db.execute("BEGIN IMMEDIATE")
                 current_version = db.execute("PRAGMA user_version").fetchone()[0]
+                if current_version < SCHEMA_VERSION and not readonly:
+                    # BEGIN IMMEDIATE excludes concurrent writers. A second connection
+                    # reads the pre-upgrade snapshot, including committed WAL pages.
+                    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.v{current_version}.",
+                                                     suffix=".bak", delete=False) as handle:
+                        backup = Path(handle.name)
+                    try:
+                        with closing(cls._connect(path, readonly=True)) as source, closing(sqlite3.connect(backup)) as dest:
+                            source.backup(dest)
+                            if dest.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                                raise ValueError("旧版工程备份未通过完整性检查，已取消升级。")
+                    except BaseException:
+                        backup.unlink(missing_ok=True)
+                        raise
                 project = cls(path, db)
                 if current_version == 1:
                     project._add_versions_and_regions()
@@ -366,33 +374,24 @@ class Project:
                     project._add_page_positions()
                 if 1 <= current_version <= 13:
                     project._add_v14_tables()
+                    # Pre-v14 files did not record hand-drawn outlines or manual order.
+                    # Never treat ambiguous old OCR geometry as replaceable.
+                    db.execute("""INSERT OR IGNORE INTO bubble_lineage(bubble_id,logical_id,shape_manual)
+                                  SELECT id,id,1 FROM bubbles WHERE source_origin='ocr'""")
                 if current_version < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 db.commit()
-                if backup_path is not None:
-                    backup_path.unlink(missing_ok=True)
-                    backup_path = None
             if readonly:
                 db.execute("PRAGMA query_only = ON")
         except sqlite3.DatabaseError as exc:
             if db.in_transaction:
                 db.rollback()
             db.close()
-            if backup_path is not None and backup_path.exists():
-                try:
-                    os.replace(backup_path, path)
-                except OSError:
-                    pass
             raise ValueError("无法读取工程：文件格式错误或数据库已损坏。") from exc
         except BaseException:
             if db.in_transaction:
                 db.rollback()
             db.close()
-            if backup_path is not None and backup_path.exists():
-                try:
-                    os.replace(backup_path, path)
-                except OSError:
-                    pass
             raise
         return cls(path, db)
 
@@ -1158,21 +1157,14 @@ class Project:
             "SELECT revision FROM review_revisions WHERE bubble_id=?", (bubble_id,)).fetchone()
         return row[0] if row is not None else 0
 
-    def note_review_revision(self, bubble_id: int) -> int:
-        rev = self.review_revision(bubble_id)
-        self._seen_review_revs[bubble_id] = rev
-        return rev
-
-    def check_review_revision(self, bubble_id: int):
-        if bubble_id in self._seen_review_revs and self.review_revision(bubble_id) != self._seen_review_revs[bubble_id]:
+    def check_review_revision(self, bubble: Bubble):
+        if self.review_revision(bubble.id) != bubble.review_revision:
             raise ValueError("该对白的校对设置已在其他窗口变更，请重新载入后再保存。")
 
     def bump_review_revision(self, bubble_id: int) -> int:
         row = self._connection.execute("""INSERT INTO review_revisions(bubble_id, revision) VALUES (?, 1)
             ON CONFLICT(bubble_id) DO UPDATE SET revision=revision+1 RETURNING revision""", (bubble_id,)).fetchone()
-        rev = row[0]
-        self._seen_review_revs[bubble_id] = rev
-        return rev
+        return row[0]
 
     def scan_state(self, page_id: int, version_id: int | None = None) -> tuple[str, str]:
         """Effective (status, error) for a specific page version."""
@@ -1233,6 +1225,9 @@ class Project:
         counts = {key: 0 for key in SCAN_STATUSES}
         failed_pages = []
         for row in self._effective_page_scan_rows():
+            if self.scanning_page == (row["id"], row["active_version"]):
+                counts["scanning"] += 1
+                continue
             counts[row["status"]] += 1
             if row["status"] == "failed":
                 failed_pages.append((row["id"], row["error"]))
@@ -1313,7 +1308,7 @@ class Project:
                 eff_status = raw[0] if raw is not None else ("done" if row[2] else "unscanned")
                 if eff_status == "unscanned" and row[2]:
                     eff_status = "done"
-                entry["scan_status"] = eff_status
+                entry["scan_status"] = "scanning" if self.scanning_page == (row[0], row[1]) else eff_status
                 entry["scan_error"] = raw[1] if raw is not None else ""
             result[row[0]] = entry
         return result
@@ -1424,8 +1419,6 @@ class Project:
                    for row in snapshot["rows"]["bubbles"]):
                 raise ValueError("撤销记录与当前页面版本不一致。")
             self._restore_snapshot(snapshot)
-            for row in snapshot["rows"]["bubbles"]:
-                self.note_review_revision(row["id"])
 
     def restore_reading_positions(self, page_id: int, order: list[int], *, version_id: int | None = None):
         """Restore exact reading_position sequence for existing bubbles on a page version."""
@@ -1460,18 +1453,12 @@ class Project:
 
     def bubbles(self, page_id: int) -> list[Bubble]:
         rows = self._connection.execute(
-            "SELECT * FROM bubbles WHERE page_id=? AND version_id=? ORDER BY reading_position,id",
+            """SELECT b.*, COALESCE(r.revision, 0) AS review_revision
+               FROM bubbles b LEFT JOIN review_revisions r ON r.bubble_id=b.id
+               WHERE b.page_id=? AND b.version_id=? ORDER BY b.reading_position,b.id""",
             (page_id, self.active_version(page_id))
         ).fetchall()
-        result = [_bubble_from_row(row) for row in rows]
-        if result:
-            ids = [b.id for b in result]
-            marks = ",".join("?" * len(ids))
-            revs = {r[0]: r[1] for r in self._connection.execute(
-                f"SELECT bubble_id, revision FROM review_revisions WHERE bubble_id IN ({marks})", ids)}
-            for bid in ids:
-                self._seen_review_revs[bid] = revs.get(bid, 0)
-        return result
+        return [_bubble_from_row(row) for row in rows]
 
     def add_bubble(self, page_id: int, points: list[tuple[float, float]]) -> Bubble:
         points = _polygon(points)
@@ -1489,7 +1476,6 @@ class Project:
                 """, (page_id, json.dumps(bubble.points), bubble.source, bubble.translation,
                       bubble.speaker, bubble.listener, bubble.font_family, bubble.font_size, version, page_id, version))
             bubble.id = cursor.lastrowid
-            self._seen_review_revs[bubble.id] = 0
             row = self._connection.execute(
                 "SELECT status FROM page_scan_states WHERE page_id=? AND version_id=?",
                 (page_id, version)).fetchone()
@@ -1505,6 +1491,11 @@ class Project:
             if sorted(ids) != sorted(current):
                 raise ValueError("本页对白已变化，请刷新后再排顺序。")
             self._connection.executemany("UPDATE bubbles SET reading_position=? WHERE id=?", enumerate(ids, 1))
+            # Preserve manual geometry/order together: re-detection creates fresh IDs
+            # at the end of the page, so the whole relative ordering matters.
+            if ids != current:
+                for ident in ids:
+                    self.set_shape_manual(ident, True)
 
     def update_bubble(self, bubble: Bubble, *, preserve_translation_state: bool = False, expected: Bubble | None = None):
         points = _polygon(bubble.points)

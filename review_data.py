@@ -116,8 +116,6 @@ def settings(project):
             pairs[r["anchor"]] = _resolved_pair(project, r["reveal"], r["secret"])
     rules = {r["line"]: Rule(r["phrase"], r["wording"], bool(r["by_role"]))
              for r in _rows(project, "review_rules") if r["line"] in active}
-    for bid in active:
-        project.note_review_revision(bid)
     return pairs, rules
 
 
@@ -250,7 +248,7 @@ def save_review(project, original, target, rule, *, partner=None, other_text="",
         for bubble in (original, partner):
             if bubble is not None:
                 project._check_active_bubble(bubble)
-        project.check_review_revision(original.id)
+        project.check_review_revision(original)
         db.execute("""CREATE TABLE IF NOT EXISTS review_rules (
             line INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
             phrase TEXT NOT NULL, wording TEXT NOT NULL, by_role INTEGER NOT NULL,

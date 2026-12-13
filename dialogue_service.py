@@ -111,6 +111,9 @@ def commit_found_dialogue(
                 "version": expected_version,
                 "removed_snapshot": removed_snapshot,
                 "added_ids": added_ids,
+                # Also capture the exact result *before* any later user edits. Never
+                # delete a newly translated region merely because its id still matches.
+                "added_snapshot": project.snapshot_regions(page_id, added_ids) if added_ids else None,
                 "before_order": before_order,
                 "after_order": after_order,
                 "before_scan": before_scan,
