@@ -2,20 +2,25 @@ from bisect import bisect_right
 from dataclasses import dataclass
 import sqlite3
 
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 from PySide6.QtWidgets import (
-    QAbstractScrollArea, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
+    QAbstractScrollArea, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QMenu, QPushButton, QVBoxLayout,
 )
 
-from canvas import _outline, render_page
+from canvas import ComicCanvas, _outline, render_page
 from exports import _page_effects, _source_image
 from lettering_fonts import qt_family, register_fonts
 from storage import Project
 
 
 _READ_ERRORS = (ValueError, OSError, sqlite3.Error)
+_ZOOM = (50, 75, 100, 125, 150, 175, 200, 250, 300)
+_CONTROLS = ("左右方向键翻页，Ctrl 加左右方向键切章。滚轮滚动或翻页，Ctrl 加滚轮缩放，"
+             "放大后按 Shift 加左右方向键横移。Ctrl+0 恢复适合窗口。按住空格或鼠标查看原图，松开恢复。"
+             "按回车选择本页对白。")
+_HINT = "左右键翻页 · 滚轮滚动或翻页\n点气泡改对白 · 按住空格看原图"
 
 
 @dataclass
@@ -40,15 +45,24 @@ def _sizes(project, pages):
 class ReadingArea(QAbstractScrollArea):
     moved = Signal()
     stepRequested = Signal(int)
+    chapterRequested = Signal(int)
+    linesRequested = Signal()
+    zoomChanged = Signal(int)
     editRequested = Signal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet("ReadingArea {border: 2px solid #343638;} ReadingArea:focus {border-color: #DD642E;}")
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setAccessibleName("漫画阅读区")
-        self.setToolTip("点气泡修改对白，按住页面查看原图")
+        self.setToolTip("点气泡改对白。" + _CONTROLS)
+        self.setAccessibleDescription(_CONTROLS)
+        self.zoom = 100
+        self._turned = QElapsedTimer()
+        self._turn_push = 0
+        self._space = False
         self.project = None
         self.pages = []
         self.sizes = []
@@ -85,6 +99,8 @@ class ReadingArea(QAbstractScrollArea):
     def _layout(self, index, offset):
         width = max(1, self.viewport().width())
         height = self.viewport().height()
+        fit_height = self.maximumViewportSize().height()
+        content = width
         self.indices = (list(range(len(self.pages))) if self.mode == "continuous"
                         else [index] if self.pages else [])
         self.rects, self.tops = {}, []
@@ -93,12 +109,18 @@ class ReadingArea(QAbstractScrollArea):
             size = self.sizes[i]
             # A normal page fits on screen. Tall strips stay at reading width.
             w = width
-            if self.mode == "paged" and size.height() <= 2 * size.width() and height > 0:
-                w = min(w, max(1, round(height * size.width() / size.height())))
+            if self.mode == "paged" and size.height() <= 2 * size.width() and fit_height > 0:
+                # Rounding up here can create a one-pixel scrollbar that eats the first page turn.
+                w = min(w, max(1, int(fit_height * size.width() / size.height())))
+            w = max(1, round(w * self.zoom / 100))
+            content = max(content, w)
             h = max(1, round(w * size.height() / size.width()))
-            self.rects[i] = QRectF((width - w) / 2, y, w, h)
+            self.rects[i] = QRectF(max(0, (width - w) / 2), y, w, h)
             self.tops.append(y)
             y += h + 10
+        horizontal = self.horizontalScrollBar()
+        horizontal.setPageStep(width)
+        horizontal.setRange(0, content - width)
         bar = self.verticalScrollBar()
         blocked = bar.blockSignals(True)
         bar.setPageStep(max(1, height))
@@ -116,6 +138,52 @@ class ReadingArea(QAbstractScrollArea):
         if 0 <= index < len(self.pages):
             self._cancel_hold()
             self._layout(index, offset)
+
+    def set_zoom(self, zoom, anchor=None):
+        if not self.indices or zoom == self.zoom:
+            return
+        anchor = anchor if anchor is not None else self.viewport().rect().center()
+        xbar, ybar = self.horizontalScrollBar(), self.verticalScrollBar()
+        y = anchor.y() + ybar.value()
+        index = self.indices[max(0, bisect_right(self.tops, y) - 1)]
+        box = self.rects[index]
+        x_ratio = (anchor.x() + xbar.value() - box.x()) / box.width()
+        y_ratio = (y - box.y()) / box.height()
+        self.zoom = zoom
+        self._layout(*self.position())
+        box = self.rects[index]
+        xbar.setValue(round(box.x() + x_ratio * box.width() - anchor.x()))
+        ybar.setValue(round(box.y() + y_ratio * box.height() - anchor.y()))
+        self.zoomChanged.emit(zoom)
+
+    def _zoom_step(self, delta, anchor=None):
+        self.set_zoom(_ZOOM[max(0, min(len(_ZOOM) - 1, _ZOOM.index(self.zoom) + delta))], anchor)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if not self.indices or not delta:
+            return super().wheelEvent(event)
+        if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self._turn_push = 0
+            self._zoom_step(1 if delta > 0 else -1, event.position())
+            event.accept()
+            return
+        bar = self.verticalScrollBar()
+        edge = bar.minimum() if delta > 0 else bar.maximum()
+        if event.modifiers() or bar.value() != edge:
+            self._turn_push = 0
+            return super().wheelEvent(event)
+        event.accept()
+        if self._turned.isValid() and self._turned.elapsed() < ComicCanvas.TURN_PAUSE_MS:
+            return
+        if self._turn_push * delta < 0:
+            self._turn_push = 0
+        self._turn_push += delta
+        threshold = ComicCanvas.TURN_PAST_END if bar.maximum() else ComicCanvas.TURN_NOTCH
+        if abs(self._turn_push) >= threshold:
+            self._turn_push = 0
+            self._turned.start()
+            self.stepRequested.emit(1 if delta < 0 else -1)
 
     def resizeEvent(self, event):
         index, offset = self.position()
@@ -158,11 +226,11 @@ class ReadingArea(QAbstractScrollArea):
                 del self.layers[index]
             for index in visible:
                 layer = self._load(index)
-                rect = self.rects[index].translated(0, -top)
+                rect = self.rects[index].translated(-self.horizontalScrollBar().value(), -top)
                 if layer.error:
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, layer.error)
                 else:
-                    painter.drawImage(rect, layer.source if self.original or self._held else layer.translated)
+                    painter.drawImage(rect, layer.source if self.original or self._held or self._space else layer.translated)
         finally:
             painter.end()
 
@@ -192,7 +260,7 @@ class ReadingArea(QAbstractScrollArea):
         self._cancel_hold()
         if not click or not self.indices:
             return
-        pos = event.position() + QPointF(0, self.verticalScrollBar().value())
+        pos = event.position() + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
         index = self.indices[max(0, bisect_right(self.tops, pos.y()) - 1)]
         rect = self.rects[index]
         if not rect.contains(pos):
@@ -206,10 +274,45 @@ class ReadingArea(QAbstractScrollArea):
                 break
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            self.stepRequested.emit(-1 if event.key() == Qt.Key.Key_Left else 1)
+        key = event.key()
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if mods == Qt.KeyboardModifier.ShiftModifier and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            bar = self.horizontalScrollBar()
+            bar.setValue(bar.value() + (80 if key == Qt.Key.Key_Right else -80))
+        elif mods == Qt.KeyboardModifier.ControlModifier or (
+                mods == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                and key == Qt.Key.Key_Plus):
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                self.chapterRequested.emit(-1 if key == Qt.Key.Key_Left else 1)
+            elif key == Qt.Key.Key_0:
+                self.set_zoom(100)
+            elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus):
+                self._zoom_step(-1 if key == Qt.Key.Key_Minus else 1)
+            else:
+                return super().keyPressEvent(event)
+        elif not mods and key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            self.stepRequested.emit(-1 if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp) else 1)
+        elif not mods and key == Qt.Key.Key_Space:
+            self._space = True
+            self.viewport().update()
+        elif not mods and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.linesRequested.emit()
         else:
-            super().keyPressEvent(event)
+            return super().keyPressEvent(event)
+        event.accept()
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space = False
+            self.viewport().update()
+            event.accept()
+        else:
+            super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self._space = False
+        self._cancel_hold()
+        super().focusOutEvent(event)
 
 
 class ReaderDialog(QDialog):
@@ -236,16 +339,21 @@ class ReaderDialog(QDialog):
         top.setSpacing(10)
         self.chapter_box = QComboBox()
         self.chapter_box.setAccessibleName("章节目录")
+        self.chapter_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.chapter_box.setMinimumContentsLength(6)
         for chapter in self.chapters:
             self.chapter_box.addItem(chapter.title, chapter.id)
         self.mode_box = QComboBox()
+        self.mode_box.setAccessibleName("阅读方式")
+        self.mode_box.setToolTip("单页翻阅适合普通漫画，连续滚动适合长条漫画。")
         self.mode_box.addItem("单页翻阅", "paged")
         self.mode_box.addItem("连续滚动", "continuous")
         self.original = QCheckBox("看原图")
+        self.original.setToolTip("勾选后一直看原图。只想临时对照，可在阅读区按住空格。")
         self.read_box = QCheckBox("本章已读")
-        for widget in (self.chapter_box, self.mode_box, self.original, self.read_box):
+        top.addWidget(self.chapter_box, 1)
+        for widget in (self.mode_box, self.original, self.read_box):
             top.addWidget(widget)
-        top.addStretch()
         self.bookmark = QPushButton("加书签")
         self.bookmarks = QPushButton("本章书签")
         top.addWidget(self.bookmark)
@@ -255,7 +363,9 @@ class ReaderDialog(QDialog):
         layout.addWidget(self.area, 1)
         footer_bar = QFrame()
         footer_bar.setObjectName("readerFooterBar")
-        footer = QHBoxLayout(footer_bar)
+        for bar in (top_bar, footer_bar):
+            bar.setStyleSheet("QPushButton:focus, QCheckBox:focus {border: 2px solid #D85621;}")
+        self._footer = footer = QGridLayout(footer_bar)
         footer.setContentsMargins(12, 7, 12, 7)
         footer.setSpacing(8)
         self.back = QPushButton("上一页")
@@ -263,18 +373,36 @@ class ReaderDialog(QDialog):
         self.return_button = QPushButton("返回书架")
         self.page_box = QComboBox()
         self.page_box.setAccessibleName("跳到页")
+        self.zoom_box = QComboBox()
+        self.zoom_box.setAccessibleName("阅读缩放")
+        self.zoom_box.setToolTip("在阅读区按 Ctrl 加滚轮缩放，Ctrl+0 恢复适合窗口。")
+        for zoom in _ZOOM:
+            self.zoom_box.addItem("适合窗口" if zoom == 100 else f"{zoom}%", zoom)
+        self.zoom_box.setCurrentIndex(self.zoom_box.findData(100))
+        self.lines = QPushButton("本页对白")
+        self.lines.setToolTip("在阅读区按回车，选择要查看或修改的对白。")
         self.status = QLabel()
-        footer.addWidget(self.back)
-        footer.addWidget(self.page_box)
-        footer.addWidget(self.next)
-        footer.addStretch()
-        footer.addWidget(self.status)
-        footer.addWidget(self.return_button)
+        self.status.setToolTip(_CONTROLS)
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        for i, widget in enumerate((self.back, self.page_box, self.next, self.zoom_box, self.lines)):
+            footer.addWidget(widget, 0, i)
+        footer.setColumnStretch(5, 1)
+        footer.addWidget(self.status, 0, 5)
+        footer.addWidget(self.return_button, 0, 6)
+        self._compact = False
         layout.addWidget(footer_bar)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self._save_timer = QTimer(self, singleShot=True, interval=220)
         self._save_timer.timeout.connect(self._save)
         self.chapter_box.currentIndexChanged.connect(self._chapter_changed)
-        self.page_box.activated.connect(self.area.go_to)
+        self.page_box.activated.connect(self._choose_page)
+        self.zoom_box.activated.connect(self._choose_zoom)
+        self.area.zoomChanged.connect(lambda zoom: self.zoom_box.setCurrentIndex(self.zoom_box.findData(zoom)))
+        self.area.chapterRequested.connect(self.change_chapter)
+        self.area.linesRequested.connect(self._lines_menu)
+        self.lines.clicked.connect(self._lines_menu)
         self.mode_box.activated.connect(self._switch_mode)
         self.original.toggled.connect(self._original)
         self.read_box.clicked.connect(self._mark_read)
@@ -307,6 +435,7 @@ class ReaderDialog(QDialog):
         self.project = None
         self._saved = None
         self.chapter = self.chapters[index] if index >= 0 else None
+        self.chapter_box.setToolTip(f"{self.chapter_box.currentText()}\n自动记住阅读位置。在阅读区按 Ctrl + 左右方向键切换章节。")
         pages, sizes, message = [], [], "这部作品尚未添加章节。"
         progress = None
         if self.chapter:
@@ -342,16 +471,40 @@ class ReaderDialog(QDialog):
             self.area.go_to(*self._initial_position)
             self._initial_position = None
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().width() < 805
+        if self._compact != compact:
+            self._compact = compact
+            self._footer.removeWidget(self.status)
+            if compact:
+                self._footer.addWidget(self.status, 1, 0, 1, 7)
+            else:
+                self._footer.addWidget(self.status, 0, 5)
+            if self.status.text() in (_HINT, _HINT.replace("\n", " · ")):
+                self.status.setText(_HINT.replace("\n", " · ") if compact else _HINT)
+
     def _position_changed(self):
         index, _ = self.area.position()
         has_pages = bool(self.area.pages)
         self._set_index(self.page_box, index if has_pages else -1)
         self.bookmark.setEnabled(has_pages)
         self.bookmarks.setEnabled(has_pages)
-        self.back.setEnabled(has_pages and (index > 0 or self.chapter_box.currentIndex() > 0))
-        self.next.setEnabled(has_pages and (index + 1 < len(self.area.pages)
-                                             or self.chapter_box.currentIndex() + 1 < len(self.chapters)))
-        self.status.setText("点气泡改对白 · 按住页面看原图" if has_pages else "")
+        for widget in (self.page_box, self.zoom_box, self.original, self.mode_box, self.lines):
+            widget.setEnabled(has_pages)
+        chapter = self.chapter_box.currentIndex()
+        prev_chapter = index == 0 and chapter > 0
+        next_chapter = index + 1 >= len(self.area.pages) and chapter + 1 < len(self.chapters)
+        self.back.setEnabled(index > 0 or prev_chapter)
+        self.next.setEnabled(index + 1 < len(self.area.pages) or next_chapter)
+        self.back.setText("上一章" if prev_chapter else "上一页")
+        self.next.setText("下一章" if next_chapter else "下一页")
+        self.back.setToolTip("前往上一章末页" if prev_chapter else "阅读区按左方向键或 Page Up")
+        self.next.setToolTip("前往下一章首页" if next_chapter else "阅读区按右方向键或 Page Down")
+        self.area.setAccessibleName(f"漫画阅读区，第 {index + 1} 页，共 {len(self.area.pages)} 页"
+                                    if has_pages else self.area.message)
+        hint = _HINT.replace("\n", " · ") if self._compact else _HINT
+        self.status.setText(hint if has_pages else "请切换章节或返回书架。")
         if has_pages:
             self._save_timer.start()
 
@@ -370,6 +523,15 @@ class ReaderDialog(QDialog):
         page, offset = self.area.position()
         self.area.mode = self.mode_box.currentData()
         self.area.go_to(page, offset)
+        self.area.setFocus()
+
+    def _choose_page(self, index):
+        self.area.go_to(index)
+        self.area.setFocus()
+
+    def _choose_zoom(self, index):
+        self.area.set_zoom(self.zoom_box.itemData(index))
+        self.area.setFocus()
 
     def _original(self, enabled):
         self.area.original = enabled
@@ -383,15 +545,47 @@ class ReaderDialog(QDialog):
                 self.read_box.setChecked(not checked)
                 self.status.setText(str(exc))
 
+    def change_chapter(self, delta):
+        chapter = self.chapter_box.currentIndex() + delta
+        if 0 <= chapter < len(self.chapters):
+            self.chapter_box.setCurrentIndex(chapter)
+            self.area.go_to(0 if delta > 0 else len(self.area.pages) - 1)
+        else:
+            self.status.setText("已经是第一章。" if delta < 0 else "已经是最后一章。")
+
     def step(self, delta):
         page = self.area.page_index + delta
         if 0 <= page < len(self.area.pages):
             self.area.go_to(page)
         else:
-            chapter = self.chapter_box.currentIndex() + delta
-            if 0 <= chapter < len(self.chapters):
-                self.chapter_box.setCurrentIndex(chapter)
-                self.area.go_to(0 if delta > 0 else len(self.area.pages) - 1)
+            self.change_chapter(delta)
+        self.area.setFocus()
+
+    def _lines_menu(self):
+        if not self.area.pages:
+            return
+        page_id = self.area.pages[self.area.page_index].id
+        try:
+            bubbles = self.project.bubbles(page_id)
+        except _READ_ERRORS as exc:
+            self.status.setText(f"无法读取本页对白，请重新打开章节。{exc}")
+            return
+        if not bubbles:
+            self.status.setText("本页没有对白，请先在编辑器中找对白。")
+            return
+        menu = QMenu()
+        menu.setFont(self.font())
+        menu.setAccessibleName("按阅读顺序选择对白")
+        for number, bubble in enumerate(bubbles, 1):
+            text = bubble.source if self.original.isChecked() else bubble.translation
+            text = " ".join((text or bubble.source or bubble.translation or "空白对白").split())
+            label = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, self.width() // 2)
+            action = menu.addAction(f"{number}   {label.replace('&', '&&')}")
+            action.setData(bubble.id)
+        menu.setActiveAction(menu.actions()[0])
+        action = menu.exec(self.lines.mapToGlobal(self.lines.rect().topLeft()))
+        if action:
+            self._edit(page_id, action.data())
         self.area.setFocus()
 
     def _add_bookmark(self):
@@ -432,6 +626,9 @@ class ReaderDialog(QDialog):
         self.area.go_to(index, offset)
 
     def _edit(self, page_id, bubble_id):
+        if self.edit_bubble is None:
+            self.status.setText("当前为只读模式，请用编辑器打开这一章修改对白。")
+            return
         self._save()
         index, offset = self.area.position()
         anchor = (self.area.pages[index].id, offset, self.area.mode)

@@ -1,10 +1,21 @@
 """Chapter guidance. Only explicit actions may submit translations or export files."""
 import sqlite3
 from PySide6.QtCore import QDateTime, QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
 from PySide6.QtWidgets import QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from auto_dialogue import missing_models
 from exports import export_folder
 from workflow_service import PendingContinuation, Task, compute_workflow_state, next_task
+
+
+class TaskButton(QPushButton):
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return) and not event.modifiers():
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class Guide(QFrame):
@@ -17,6 +28,7 @@ class Guide(QFrame):
         self.title, self.detail = QLabel(), QLabel()
         self.title.setObjectName("taskTitle")
         self.detail.setObjectName("taskDetail")
+        self.detail.setWordWrap(True)
         text = QVBoxLayout()
         text.setSpacing(1)
         text.addWidget(self.title)
@@ -33,7 +45,7 @@ class Guide(QFrame):
         self.check = QPushButton("整章检查")
         self.check.setToolTip("检查漏译、用词和排版，跨页对照与回改")
         self.check.clicked.connect(window.review_chapter)
-        self.main = QPushButton()
+        self.main = TaskButton()
         self.main.setObjectName("nextTask")
         self.main.clicked.connect(window.run_next)
         for button in (self.check, self.main):
@@ -42,29 +54,37 @@ class Guide(QFrame):
             row.addWidget(button)
 
     def show_task(self, task, active):
+        changed = getattr(self, "action", None) != task.action
         self.action = task.action
-        self.title.setText(task.title)
+        step = {"add": 1, "windows": 2, "scan": 2, "stop": 2, "translate": 3,
+                "source": 3, "doubt": 4, "review": 4, "confirm": 4, "export": 5, "open": 5}[task.action]
+        self.title.setText(f"第 {step} 步    {task.title}")
         self.detail.setText(task.detail)
-        self.main.setText(task.button + ("   →" if task.action != "stop" else ""))
-        self.main.setAccessibleDescription(task.detail)
+        self.main.setText(task.button)
+        self.main.setAccessibleName(task.button)
+        self.main.setToolTip(f"{task.detail}（F6 定位此按钮，回车执行）")
+        self.main.setAccessibleDescription(f"{self.title.text()}。{task.detail}")
+        if changed and self.isVisible() and QAccessible.isActive():
+            QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self, f"{task.title}。{task.button}，按 F6 定位。"))
         self.check.setEnabled(active and task.action != "stop")
 
-    def set_theme(self, mode):
+    def set_theme(self, mode, large=False):
         night = mode == "night"
         background, ink, muted, accent, hover, on = (
             ("#2E202A", "#FFF3F8", "#D7BDCE", "#FF92CC", "#FFADD9", "#28111F") if night else
             ("#30251F", "#FFF9F2", "#E3D5C9", "#FFB582", "#FFCBAB", "#391A0D"))
         self.setStyleSheet(f"""
             QFrame#chapterGuide {{ background:{background}; }}
-            QLabel#taskTitle {{ font-size:15px; font-weight:700; color:{ink}; background:transparent; }}
-            QLabel#taskDetail, QCheckBox {{ font-size:12px; color:{muted}; background:transparent; }}
+            QLabel#taskTitle {{ font-size:{18 if large else 16}px; font-weight:700; color:{ink}; background:transparent; }}
+            QLabel#taskDetail, QCheckBox {{ font-size:{16 if large else 14}px; color:{muted}; background:transparent; }}
             QPushButton {{ background:transparent; border:1px solid #87756B; color:{ink};
                            padding:4px 15px; border-radius:7px; font-weight:600; }}
             QPushButton:hover {{ border-color:{accent}; color:{accent}; }}
             QPushButton:disabled {{ color:#AC9D96; border-color:#675651; }}
             QPushButton#nextTask {{ background:{accent}; color:{on}; border:0; }}
             QPushButton#nextTask:hover {{ background:{hover}; }}
-            QPushButton:focus {{ text-decoration:underline; }}
+            QPushButton:focus {{ border:2px solid {ink}; text-decoration:underline; }}
+            QPushButton#nextTask:focus {{ border:2px solid {on}; text-decoration:underline; }}
         """)
 
 
@@ -159,10 +179,16 @@ class ChapterWorkflow:
         if task.action == "source":
             self.go_to_line(*self.project.empty_sources()[0])
             self.source.setFocus()
+        elif task.action == "windows":
+            pending = self.project.unscanned_pages()
+            if pending:
+                if self.page_id not in pending:
+                    self.go_to_page(pending[0])
+                self.start_ocr(False)
         elif task.action == "export":
             self.choose_export()
         else:
-            {"open": self.open_export_folder, "add": self.import_images, "windows": lambda: self.start_ocr(False),
+            {"open": self.open_export_folder, "add": self.import_images,
              "scan": self.flow_find, "stop": self.stop_auto_dialogue, "translate": self.translate_dialog,
              "review": self.next_review, "confirm": self.confirm_and_next,
              "doubt": self.next_source_check}[task.action]()
@@ -238,7 +264,7 @@ class ChapterWorkflow:
         scan_caption = f"{failed} 页失败" if failed else (f"{n['scanned']}/{pages} 页" if not done[1] else f"共 {regions} 处")
         steps[1].set_progress(scan_caption,
                               state(1), n["scanned"] / pages if pages else 0,
-                              "点按为还没找过的页面自动找对白；▾ 里可重新找、只找本页")
+                              "自动识别还没完成的页面。菜单里可以重试或标记本页已人工核对")
         steps[2].set_progress(f"{n['translated']}/{regions} 处" if regions else "等待对白", state(2),
                               n["translated"] / regions if regions else 0,
                               "点按翻译对白；▾ 里有章节资料、翻译记录")

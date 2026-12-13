@@ -25,17 +25,18 @@ class WorkBuddyExchange(QDialog):
         self.drafts = [""] * len(self.requests)
         self.replies = {}
         self.setWindowTitle("WorkBuddy 桌面对话")
-        self.resize(780, 640)
+        self.resize(710, 480)
         layout = QVBoxLayout(self)
         instructions = QLabel(
-            "每批请在 WorkBuddy 新建一个任务，粘贴这一批提示，避免混用其他批次或档位的语境。"
-            "提示内已包含翻译正文和所需资料，无需添加文件。")
+            "每批在 WorkBuddy 新建一个任务，粘贴提示并发送。收到回复后，复制完整回复，回到这里粘贴。"
+            "不用上传漫画文件。")
         instructions.setWordWrap(True)
         layout.addWidget(instructions)
 
         steps = QHBoxLayout()
         steps.addWidget(QLabel(f"{TIERS[plan.tier]} · {plan.language}"))
         self.batch = QComboBox()
+        self.batch.setAccessibleName("当前翻译批次")
         for index, request in enumerate(self.requests, 1):
             self.batch.addItem(f"第 {index} / {len(self.requests)} 批 · {len(request.ids)} 处对白")
         steps.addWidget(self.batch, 1)
@@ -48,21 +49,31 @@ class WorkBuddyExchange(QDialog):
         layout.addLayout(steps)
 
         copy_row = QHBoxLayout()
-        copy_row.addWidget(QLabel("发给 WorkBuddy 的提示"), 1)
-        copy_button = QPushButton("复制本批提示")
-        copy_button.clicked.connect(self.copy_prompt)
-        copy_row.addWidget(copy_button)
+        copy_row.addWidget(QLabel("1. 复制提示，发给 WorkBuddy"), 1)
+        preview = QPushButton("查看提示")
+        preview.setCheckable(True)
+        copy_row.addWidget(preview)
+        self.copy_button = QPushButton("复制本批提示")
+        self.copy_button.clicked.connect(self.copy_prompt)
+        copy_row.addWidget(self.copy_button)
         layout.addLayout(copy_row)
         self.prompt = QPlainTextEdit()
+        self.prompt.setAccessibleName("发给 WorkBuddy 的翻译提示")
         self.prompt.setReadOnly(True)
+        self.prompt.setTabChangesFocus(True)
+        self.prompt.hide()
+        preview.toggled.connect(self.prompt.setVisible)
+        preview.toggled.connect(lambda on: preview.setText("收起提示" if on else "查看提示"))
         layout.addWidget(self.prompt, 1)
         paste_row = QHBoxLayout()
-        paste_row.addWidget(QLabel("WorkBuddy 返回的译文、角色与排字建议（JSON）"), 1)
+        paste_row.addWidget(QLabel("2. 粘贴 WorkBuddy 的完整回复"), 1)
         paste_button = QPushButton("从剪贴板粘贴")
         paste_button.clicked.connect(self.paste_reply)
         paste_row.addWidget(paste_button)
         layout.addLayout(paste_row)
         self.reply = QPlainTextEdit()
+        self.reply.setAccessibleName("WorkBuddy 的完整回复")
+        self.reply.setTabChangesFocus(True)
         self.reply.setPlaceholderText("粘贴本批完整回复，可在这里修正格式或译文。")
         layout.addWidget(self.reply, 1)
         self.status = QLabel()
@@ -72,6 +83,7 @@ class WorkBuddyExchange(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.submit = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.submit.setText("使用全部译文")
+        self.submit.setProperty("primary", True)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -79,6 +91,7 @@ class WorkBuddyExchange(QDialog):
         self.batch.currentIndexChanged.connect(self.show_batch)
         self.reply.textChanged.connect(self.check_reply)
         self.show_batch(0)
+        self.copy_button.setFocus()
 
     def previous_batch(self):
         self.batch.setCurrentIndex(self.batch.currentIndex() - 1)
@@ -97,7 +110,8 @@ class WorkBuddyExchange(QDialog):
 
     def copy_prompt(self):
         QApplication.clipboard().setText(self.prompt.toPlainText())
-        self.status.setText("已复制本批提示，请在 WorkBuddy 的新任务中粘贴。")
+        self.reply.setFocus()
+        self.status.setText("已复制。请粘贴到 WorkBuddy 的新任务中发送，再复制完整回复，回来按 Ctrl+V。")
 
     def paste_reply(self):
         text = QApplication.clipboard().text()
@@ -113,14 +127,16 @@ class WorkBuddyExchange(QDialog):
         self.drafts[index] = content
         key = request.ids[0]
         self.replies.pop(key, None)
-        detail = "等待粘贴本批回复。"
+        detail = "先点「复制本批提示」，再去 WorkBuddy 翻译。"
         if content.strip():
             try:
                 reply = decode_model_reply(content, request.ids, language=self.language)
                 self.replies[key] = reply
-                detail = f"本批 {len(reply.texts)} 处对白的译文、角色与排字字段已核对。"
+                remaining = [i + 1 for i, req in enumerate(self.requests) if req.ids[0] not in self.replies]
+                detail = (f"本批格式正确。请选择第 {remaining[0]} 批继续翻译。" if remaining
+                          else "回复格式正确。点「使用全部译文」回到画布校对。")
             except ModelError as exc:
-                detail = str(exc)
+                detail = f"{exc} 请核对批次，重新复制完整回复。"
         count = len(self.replies)
         self.status.setText(f"已就绪 {count} / {len(self.requests)} 批。{detail}")
         self.submit.setEnabled(count == len(self.requests))

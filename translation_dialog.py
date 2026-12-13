@@ -1,7 +1,7 @@
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -11,15 +11,45 @@ from gen_provider import ImageConfig, build_ink_prompt, validate_image_config
 from generative_jobs import plan_ink
 from translation_jobs import SCOPES, TIERS, plan_translation
 from translation_notes_dialog import language_combo, language_value
-from translation_provider import ModelConfig
+from translation_provider import ModelConfig, validate_config
 
 
 DESCRIPTIONS = {
-    "quick": "每句带前后各一句，以及相关称呼和术语。适合先读懂剧情。",
-    "standard": "参考整页对白、作品简介和当页人物口吻，统一页内语气。",
-    "fine": "通读整章对白和剧情摘要，按说话人、听话人和两人的关系处理敬语、俚语与伏笔。",
-    "generative": "先补齐缺失译文，再把每处文字参考图和角色语气发给图像模型。按气泡收费，拒绝或字稿校验失败时自动使用本地嵌字。",
+    "quick": "想先读懂剧情，可选快翻。每句参考前后各一句、相关称呼和术语。",
+    "standard": "想让本页语气一致，可选标准。参考整页对白、作品简介和当页人物资料。",
+    "fine": "精翻会参考整章对白、剧情和人物关系，即使只翻译一句也会附上整章内容。",
+    "generative": "缺少译文时先参考整章精翻，再请图像模型绘制每个气泡的文字。按气泡收费，生成失败时用本地字体排字。",
 }
+
+
+def _row(form, title, field):
+    label = QLabel(title)
+    label.setBuddy(field)
+    field.setAccessibleName(title)
+    form.addRow(label, field)
+
+
+def _paragraph():
+    label = QLabel()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    return label
+
+
+def _check_service(validate, config, endpoint, model, key):
+    """Check locally, showing only host and port. Never repeat a URL or key in guidance."""
+    try:
+        _, host, port, _ = validate(config)
+    except ValueError as exc:
+        # Identify the offending field without depending on localized error text.
+        try:
+            validate(type(config)(config.base_url, "test", ""))
+        except ValueError:
+            return "", str(exc), endpoint
+        return "", str(exc), key if config.model.strip() else model
+    if ":" in host:
+        host = f"[{host}]"
+    return (f"{host}:{port}" if port else host), "", None
 
 
 def show_history(parent, runs):
@@ -69,8 +99,8 @@ class TranslationDialog(QDialog):
         self.ink_targets = []
         self.settings = QSettings("ComicWorkbench", "Translation")
         self.setWindowTitle("重译角色变更的对白" if affected is not None else "翻译对白")
-        self.resize(560, 380)
-        self.setMinimumWidth(500)
+        self.resize(590, 380)
+        self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
         scope_form = QFormLayout()
@@ -80,7 +110,7 @@ class TranslationDialog(QDialog):
             self.tier.addItem(label, key)
         initial_language = self.settings.value("language", "zh-Hans")
         if affected is None:
-            self.tier.addItem("第四档 · 生成式嵌字", "generative")
+            self.tier.addItem("生成式嵌字（需图像服务）", "generative")
             for key, label in SCOPES.items():
                 if key != "selected" or selected_id is not None:
                     self.scope.addItem(label, key)
@@ -92,14 +122,13 @@ class TranslationDialog(QDialog):
             initial_language = next((b.translation_language for b in affected if b.translation_language),
                                     initial_language)
         self.target = language_combo(initial_language)
-        self.channel.addItem("WorkBuddy 桌面对话", "workbuddy")
-        self.channel.addItem("模型 API（兼容 Chat Completions）", "api")
+        self.channel.addItem("WorkBuddy 桌面对话（手动复制粘贴）", "workbuddy")
+        self.channel.addItem("模型 API（自动收发，需配置服务）", "api")
         self.channel.setCurrentIndex(max(0, self.channel.findData(self.settings.value("channel", "workbuddy"))))
         initial_tier = "fine" if affected is not None else self.settings.value("tier", "quick")
         self.tier.setCurrentIndex(max(0, self.tier.findData(initial_tier)))
-        scope_form.addRow("翻译范围", self.scope)
-        self.count = QLabel()
-        self.count.setWordWrap(True)
+        _row(scope_form, "翻译范围", self.scope)
+        self.count = _paragraph()
         self.count.setObjectName("translationCount")
         layout.addWidget(self.count)
 
@@ -108,8 +137,7 @@ class TranslationDialog(QDialog):
         self.summary_box.setObjectName("translationSummary")
         summary_row = QHBoxLayout(self.summary_box)
         summary_row.setContentsMargins(12, 9, 8, 9)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
+        self.summary = _paragraph()
         summary_row.addWidget(self.summary, 1)
         change = QPushButton("更改设置")
         change.setProperty("subtle", True)
@@ -118,20 +146,30 @@ class TranslationDialog(QDialog):
         summary_row.addWidget(change)
         layout.addWidget(self.summary_box)
 
+        self.options = QScrollArea()
+        self.options.setFrameShape(QFrame.Shape.NoFrame)
+        self.options.setWidgetResizable(True)
+        self.options.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.options.setAccessibleName("翻译设置")
+        self.options.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.options.viewport().setAutoFillBackground(False)
         self.settings_box = QWidget()
         settings_layout = QVBoxLayout(self.settings_box)
         settings_layout.setContentsMargins(0, 0, 0, 0)
         form = QFormLayout()
         settings_layout.addLayout(form)
         self.main_form = form
-        for label, field in (("档位", self.tier), ("目标语言", self.target), ("文字翻译通道", self.channel)):
-            form.addRow(label, field)
-        self.description = QLabel()
-        self.description.setWordWrap(True)
+        for label, field in (("翻译成", self.target), ("翻译模式", self.tier), ("翻译方式", self.channel)):
+            _row(form, label, field)
+        self.description = _paragraph()
         settings_layout.addWidget(self.description)
         remember = self.settings.value("remember_keys", True, type=bool)
         self.api_box = QWidget()
         api = QFormLayout(self.api_box)
+        api.setContentsMargins(0, 0, 0, 0)
+        hint = _paragraph()
+        hint.setText("请使用支持 Chat Completions 的服务。没有服务地址和模型名，可改选 WorkBuddy。")
+        api.addRow(hint)
         self.endpoint = QLineEdit(self.settings.value("endpoint", "http://127.0.0.1:11434/v1"))
         self.model = QLineEdit(self.settings.value("model", ""))
         self.model.setPlaceholderText("服务中可用的模型名称")
@@ -146,11 +184,12 @@ class TranslationDialog(QDialog):
         self.load_key(self.key, "text", self.endpoint.text(), session_config)
         self.endpoint.textChanged.connect(lambda text: self.load_key(self.key, "text", text, session_config))
         for label, field in (("服务地址", self.endpoint), ("模型", self.model), ("API 密钥", self.key)):
-            api.addRow(label, field)
+            _row(api, label, field)
         api.addRow("", self.remember_key)
         settings_layout.addWidget(self.api_box)
         self.image_box = QWidget()
         image_form = QFormLayout(self.image_box)
+        image_form.setContentsMargins(0, 0, 0, 0)
         self.image_endpoint = QLineEdit(self.settings.value("image_endpoint", ""))
         self.image_endpoint.setPlaceholderText("图像编辑服务地址（兼容 /v1/images/edits）")
         self.image_model = QLineEdit(self.settings.value("image_model", ""))
@@ -166,30 +205,45 @@ class TranslationDialog(QDialog):
         self.image_endpoint.textChanged.connect(
             lambda text: self.load_key(self.image_key, "image", text, session_image_config))
         for label, field in (("图像服务地址", self.image_endpoint), ("图像模型", self.image_model), ("图像服务密钥", self.image_key)):
-            image_form.addRow(label, field)
+            _row(image_form, label, field)
+        self.remember_key.setAccessibleName("在本机加密保存文字服务密钥")
+        self.remember_image_key.setAccessibleName("在本机加密保存图像服务密钥")
         image_form.addRow("", self.remember_image_key)
         settings_layout.addWidget(self.image_box)
         self.redo = QCheckBox("重新翻译范围内已有的机器译文")
         self.redo.setChecked(self.scope.currentData() == "selected")
         self.redo.setVisible(affected is None)
         settings_layout.addWidget(self.redo)
-        note = QLabel("翻译时自动应用模型选中的字体。手填或已确认的译文、手动调整过的排字会保留。")
-        note.setWordWrap(True)
-        settings_layout.addWidget(note)
-        layout.addWidget(self.settings_box)
+        self.options.setWidget(self.settings_box)
+        self.settings_box.setAutoFillBackground(False)
+        layout.addWidget(self.options, 1)
+        self.destination = _paragraph()
+        self.destination.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.destination)
+        self.issue = _paragraph()
+        layout.addWidget(self.issue)
         buttons = QHBoxLayout()
-        preview = QPushButton("查看待发送内容")
-        preview.clicked.connect(self.preview)
-        buttons.addWidget(preview)
+        self.preview_button = QPushButton("预览发送内容")
+        self.preview_button.clicked.connect(self.preview)
+        buttons.addWidget(self.preview_button)
         buttons.addStretch()
         self.ok = QPushButton()
         self.ok.setProperty("primary", True)
         self.ok.clicked.connect(self.submit)
-        cancel = QPushButton("取消")
+        cancel = QPushButton("返回画布")
+        cancel.setToolTip("取消本次操作，回到画布核对原文。按 N 可以补画漏掉的对白。")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
         buttons.addWidget(self.ok)
         layout.addLayout(buttons)
+        # Pressing Enter in an address or model field must not send a request.
+        for button in (self.preview_button, change, self.ok, cancel):
+            button.setAutoDefault(False)
+        self.setTabOrder(self.scope, self.target)
+        self.setTabOrder(self.target, self.tier)
+        self.setTabOrder(self.tier, self.channel)
+        for field in (self.endpoint, self.model, self.key, self.image_endpoint, self.image_model, self.image_key):
+            field.textChanged.connect(self.update_delivery)
         for combo in (self.tier, self.scope, self.channel, self.target):
             combo.currentTextChanged.connect(self.refresh)
         self.scope.currentIndexChanged.connect(
@@ -244,15 +298,27 @@ class TranslationDialog(QDialog):
     def fold(self):
         self.summary.setText(self.describe())
         self.summary_box.show()
-        self.settings_box.hide()
-        self.resize(520, 10)
+        self.options.hide()
+        self.resize(550, 10)
         self.adjustSize()
 
     def expand(self):
         self.summary_box.hide()
-        self.settings_box.show()
-        self.resize(560, 10)
-        self.adjustSize()
+        self.options.show()
+        self.fit_settings()
+        if self.isVisible():
+            self.target.setFocus()
+
+    def fit_settings(self):
+        if not self.options.isHidden():
+            # Keep the destination and confirmation available on short screens.
+            self.settings_box.layout().activate()
+            controls = self.settings_box.layout().heightForWidth(self.width() - 48)
+            footer = self.layout().heightForWidth(self.width()) - self.options.sizeHint().height()
+            screen = self.screen().availableGeometry()
+            self.resize(self.width(), min(screen.height() - 64, max(365, controls + footer + 14)))
+            if self.isVisible() and self.frameGeometry().bottom() > screen.bottom():
+                self.move(self.x(), max(screen.top(), screen.bottom() - self.frameGeometry().height()))
 
     def refresh(self, *_):
         tier = self.tier.currentData()
@@ -261,7 +327,6 @@ class TranslationDialog(QDialog):
         self.image_box.setVisible(gen)
         self.redo.setText("重新生成已有的生成字层" if gen else "重新翻译范围内已有的机器译文")
         api = self.channel.currentData() == "api"
-        self.ok.setText("开始生成式嵌字" if gen else ("发送翻译请求" if api else "打开 WorkBuddy 对接窗口"))
         self.plan = None
         self.ink_targets = []
         try:
@@ -280,7 +345,8 @@ class TranslationDialog(QDialog):
                 self.count.setText(f"待处理 {len(self.ink_targets)} 个气泡，最多 {len(self.ink_targets)} 次图像请求。"
                                    f"其中 {len(self.plan.targets)} 处需先精翻（{len(self.plan.requests)} 批），其余使用已有译文。")
             else:
-                self.count.setText(f"待译 {len(self.plan.targets)} 处，分 {len(self.plan.requests)} 批，跳过 {self.plan.skipped} 处。")
+                self.count.setText(f"待翻译 {len(self.plan.targets)} 句，分 {len(self.plan.requests)} 批。"
+                                   f"跳过 {self.plan.skipped} 句，保留手写和已定稿的译文。")
                 if self.affected is not None:
                     ids = "、".join(f"B{i}" for i in self.plan.targets)
                     scope_note = f"将重译 {ids}。" if ids else "当前目标语言没有可重译的对白。"
@@ -290,25 +356,81 @@ class TranslationDialog(QDialog):
         except ValueError as exc:
             self.count.setText(str(exc))
         need_text = bool(self.plan and self.plan.targets)
+        if need_text and self.affected is None and scope in ("page", "chapter"):
+            self.count.setText(self.count.text() + "\n若有漏字，先返回画布。按 N 框出漏掉的对白，再填原文。")
         self.main_form.setRowVisible(self.channel, not gen or need_text)
         self.api_box.setVisible(api and (not gen or need_text))
-        self.ok.setEnabled(bool(self.ink_targets) if gen else need_text)
-        if hasattr(self, "summary"):
-            self.summary.setText(self.describe())
+        self.summary.setText(self.describe())
+        self.preview_button.setEnabled(bool(self.ink_targets) if gen else need_text)
+        self.update_delivery()
+
+    def update_delivery(self, *_):
+        """Describe the actual recipients even when the service settings are folded."""
+        gen = self.tier.currentData() == "generative"
+        api = self.channel.currentData() == "api"
+        workbuddy = bool(self.plan and self.plan.targets) and not api
+        self.invalid_field = None
+        self.ok.setText("下一步 · 复制提示" if workbuddy else ("发送并生成文字" if gen else "发送并翻译"))
+        self.ok.setEnabled(self.preview_button.isEnabled())
+        parts = []
+        issue = ""
+        if not self.preview_button.isEnabled():
+            self.ok.setText("暂无可处理的对白")
+            if not self.plan:
+                parts.append("请先检查目标语言与翻译范围。")
+            elif gen:
+                parts.append("请更换翻译范围，或在设置里勾选重新生成已有的生成字层。")
+            elif self.affected is None:
+                parts.append("这个范围没有待译原文。请换个范围，或返回画布补全原文。已有机器译文可在设置里勾选重译。")
+        else:
+            if workbuddy:
+                parts.append("文字翻译无需 API 密钥。下一步把提示复制到 WorkBuddy，再把完整回复粘贴回来。")
+            elif self.plan.targets:
+                host, issue, self.invalid_field = _check_service(
+                    validate_config, ModelConfig(self.endpoint.text(), self.model.text(), self.key.text()),
+                    self.endpoint, self.model, self.key)
+                if host:
+                    parts.append(f"对白和相关资料将发给 {host}。")
+            if gen:
+                host, image_issue, field = _check_service(
+                    validate_image_config,
+                    ImageConfig(self.image_endpoint.text(), self.image_model.text(), self.image_key.text()),
+                    self.image_endpoint, self.image_model, self.image_key)
+                if host:
+                    parts.append(f"译文、角色资料和文字参考图将发给 {host}，按气泡收费。")
+                elif not issue:
+                    issue, self.invalid_field = image_issue, field
+            elif api and not issue:
+                parts.append("只发送文字，不发送漫画图片。服务商可能收费。")
+        self.destination.setText("".join(parts))
+        self.destination.setVisible(bool(parts))
+        self.issue.setText(issue)
+        self.issue.setVisible(bool(issue))
+        if issue:
+            self.ok.setText("填写" + self.invalid_field.accessibleName())
+        self.ok.setAccessibleDescription(issue or self.destination.text())
+        self.fit_settings()
 
     def preview(self):
         if not self.plan or not (self.plan.requests or self.ink_targets):
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("实际发送给模型的文字")
+        dialog.setWindowTitle("预览发送内容")
         dialog.resize(760, 520)
         layout = QVBoxLayout(dialog)
         choices, view = QComboBox(), QPlainTextEdit()
+        choices.setAccessibleName("选择要预览的批次")
+        view.setAccessibleName("待发送的文字")
         view.setReadOnly(True)
+        view.setTabChangesFocus(True)
         contents = []
         for i, req in enumerate(self.plan.requests, 1):
             choices.addItem(f"文字翻译 · 第 {i} 批 · {len(req.ids)} 处对白")
-            contents.append("\n\n".join(m["content"] for m in req.messages))
+            if self.channel.currentData() == "workbuddy":
+                from workbuddy_exchange import render_prompt
+                contents.append(render_prompt(req.messages))
+            else:
+                contents.append("\n\n".join(m["content"] for m in req.messages))
         if self.ink_targets:
             metadata = self.project.translation_metadata()
             for bubble in self.ink_targets:
@@ -319,8 +441,15 @@ class TranslationDialog(QDialog):
         def show(index):
             view.setPlainText(contents[index])
         choices.currentIndexChanged.connect(show)
+        if self.ink_targets:
+            note = _paragraph()
+            note.setText("这里只预览文字。生成时会附上每个气泡的文字参考图，实际提示会根据最终译文和排字调整。")
+            layout.addWidget(note)
         layout.addWidget(choices)
         layout.addWidget(view)
+        back = QPushButton("返回翻译设置")
+        back.clicked.connect(dialog.reject)
+        layout.addWidget(back, alignment=Qt.AlignmentFlag.AlignRight)
         show(0)
         dialog.exec()
 
@@ -328,24 +457,16 @@ class TranslationDialog(QDialog):
         self.refresh()
         if not self.ok.isEnabled():
             return
+        if self.invalid_field is not None:
+            self.expand()
+            self.invalid_field.setFocus()
+            self.options.ensureWidgetVisible(self.invalid_field)
+            return
         if self.tier.currentData() == "generative":
             self.image_config = ImageConfig(self.image_endpoint.text().strip(), self.image_model.text().strip(),
                                             self.image_key.text().strip())
-            try:
-                validate_image_config(self.image_config)
-            except ValueError as exc:
-                self.expand()
-                QMessageBox.warning(self, "检查图像服务设置", str(exc))
-                return
         if self.plan.targets and self.channel.currentData() == "api":
-            from translation_provider import validate_config
             self.config = ModelConfig(self.endpoint.text().strip(), self.model.text().strip(), self.key.text().strip())
-            try:
-                validate_config(self.config)
-            except ValueError as exc:
-                self.expand()
-                QMessageBox.warning(self, "检查模型设置", str(exc))
-                return
             for key, value in (("endpoint", self.config.base_url), ("model", self.config.model)):
                 self.settings.setValue(key, value)
             self.keep_key("text", self.config.base_url, self.config.api_key, self.remember_key.isChecked())

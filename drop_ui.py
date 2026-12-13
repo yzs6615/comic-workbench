@@ -99,7 +99,7 @@ class EmptyCanvas(QWidget):
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         outer.addWidget(title)
         outer.addSpacing(6)
-        detail = QLabel("单张图片、一批图片或整个文件夹都可以，截图按 Ctrl+V 粘贴。\n导入后会自动找出每一处对白。")
+        detail = QLabel("单张图片、一批图片或整个文件夹都可以，截图按 Ctrl+V 粘贴。\n导入后看顶部提示，检查识别结果，再翻译。")
         detail.setObjectName("emptyCanvasDetail")
         detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         outer.addWidget(detail)

@@ -46,16 +46,17 @@ def next_task(
     missing = n["regions"] - n["translated"]
     review = n["translated"] - n["final"]
     if running:
-        return Task("正在本机识别对白", "逐页圈出气泡并读取原文。完成后可翻译整章。", "停止识别", "stop")
+        return Task(f"正在识别对白，已完成 {n['scanned']}/{n['pages']} 页",
+                    "自动圈出气泡并读取原文，结束后可翻译。中途停止会保留已完成的页。", "停止识别", "stop")
     if not n["pages"]:
         return Task("先加入漫画原图", "图片会按文件名排序并保存到工程。下一步，识别对白。", "导入漫画", "add")
     if remaining:
         if not models:
-            return Task("还缺少本地识别模型", "可先用 Windows 识别本页，或按 N 手动画框并填写原文。", "识别本页", "windows")
+            return Task("还缺少本地识别模型", "用 Windows 识别下一张待处理页，或按 N 手动画框并填写原文。", "用 Windows 识别", "windows")
         if failed > 0:
             return Task(
                 f"{failed} 页识别失败（共 {remaining} 页待完成）" if remaining > failed else f"{failed} 页识别失败",
-                "失败页面不会当作无字页，可重新识别失败页面或检查原图。",
+                "重试待识别页。若已手工补好，打开「找对白」菜单，标记本页已核对。",
                 "重试找对白",
                 "scan",
             )
@@ -73,20 +74,20 @@ def next_task(
                 "继续找对白",
                 "scan",
             )
-        return Task(f"还有 {remaining} 页待识别", "自动圈出气泡并读取原文，已有对白的页面会跳过。", "自动找对白", "scan")
+        return Task(f"还有 {remaining} 页待识别", "从漫画里读出原文，已完成的页会跳过。接下来可以翻译。", "自动找对白", "scan")
     if not n["regions"]:
         return Task("未找到对白", "检查有无漏识别。按 N 可以手动画框，无字章节可直接导出。", "选择导出格式", "export")
     if blank and blank == missing:
         return Task(f"{blank} 处缺少原文", "先定位空白气泡，填写原文或识别选区，再翻译。", "定位空白气泡", "source")
     if missing:
-        return Task(f"还有 {missing} 句待翻译", "确认语言和翻译方式后开始。自动嵌字，保留人工译文。", "翻译整章", "translate")
+        return Task(f"还有 {missing} 句待翻译", "先看有没有漏掉的对白，按 N 可以补画。翻译后逐句检查。", "翻译整章", "translate")
     if n["doubts"]:
         return Task(f"{n['doubts']} 处原文存疑", "对照画面核实识别结果，再校对译文和排版。", "核对原文", "doubt")
     if review:
         if draft:
-            return Task(f"还剩 {review} 句待定稿", "对照原文修改译文。按 Ctrl + Enter 定稿并跳到下一句。", "定稿并继续", "confirm")
-        return Task(f"{review} 句机器稿待校对", "检查用词、角色和气泡排版。逐句定稿后即可导出。", "定位待校对句", "review")
-    return Task("全章译文已定稿", "可先做整章检查，或选择图片、电子书和可编辑格式。", "选择导出格式", "export")
+            return Task(f"还剩 {review} 句待定稿", "在右侧改译文，画面会同步更新。按 Ctrl+Enter 确认并跳到下一句。", "定稿并继续", "confirm")
+        return Task(f"{review} 句机器稿待校对", "先看一处译文。可以直接修改，也可以确认这句并继续。", "定位待校对句", "review")
+    return Task("全章译文已定稿", "选择导出格式。想直接看图片，选 PNG；想做电子书，选 EPUB。", "选择导出格式", "export")
 
 
 def compute_workflow_state(

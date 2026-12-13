@@ -905,6 +905,12 @@ class ComicCanvas(QGraphicsView):
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event):
+        if (event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right)
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            if not self.is_busy() and not self._image_rect.isEmpty():
+                self.pageTurnRequested.emit(1 if event.key() == Qt.Key.Key_Right else -1)
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Space and not self._drawing:
             if not event.isAutoRepeat():
                 self.peek(True)

@@ -805,3 +805,22 @@ QFrame#zoomControl QToolButton#zoomValue::menu-indicator { image: none; width: 0
 QFrame#zoomControl QToolButton:hover { background-color: #3A1530; color: #FF8AD8; border-radius: 6px; }
 QFrame#translationSummary { background-color: #1E171B; border: 1px solid #2A2026; border-radius: 8px; }
 QLabel#translationCount { font-size: 14px; font-weight: bold; color: #F7ECEF; }
+
+/* Legible guidance at rest and a visible keyboard position in both themes. */
+QLabel#homeFooter, QLabel#homeHint, QLabel#recentEmpty, QLabel#recentPath, QLabel#recentTime,
+QLabel#sectionCaption, QLabel#homeWordmarkSub, QLabel[role="fieldLabel"], QLabel#statusText {
+    color: #CBB4C1; font-size: 13px;
+}
+QPushButton#homeHintLink { font-size: 13px; min-height: 24px; }
+QPushButton#ctaButton[primary="true"] { background-color: #A81776; }
+QLabel#ctaKbd[tone="primary"] { background-color: rgba(0, 0, 0, 18%); color: white; font-size: 12px; }
+QPushButton:focus, QToolButton:focus, QPushButton#ctaButton:focus, QPushButton#recentRow:focus,
+QToolButton#paletteButton:focus, QToolButton#headerIconBtn:focus, QToolButton#appMenuBtn:focus,
+QToolButton#statusAction:focus, QToolButton#themeSegBtn:focus, QToolButton#statusChip:focus,
+QFrame#zoomControl QToolButton:focus, QListWidget#pagesList:focus, QListWidget#regionList:focus {
+    border: 2px solid #95E4FF;
+}
+QCheckBox:focus, QPushButton#linkButton:focus, QPushButton#homeHintLink:focus {
+    color: #95E4FF; text-decoration: underline;
+}
+QToolButton#statusAction:checked { background-color: #A81776; color: #FFFFFF; }

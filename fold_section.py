@@ -3,21 +3,21 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractButton, QSizePolicy, QVBoxLayout, QWidget
 
 PALETTES = {
-    "day": dict(ink="#2F241D", muted="#8A7A6D", faint="#A3958A", hover="#F6EFE6", warn="#E5484D", rule="#EFE6DB"),
-    "night": dict(ink="#F7ECEF", muted="#A8949E", faint="#85737D", hover="#241A20", warn="#FF6B6B", rule="#2A2026"),
+    "day": dict(ink="#2F241D", muted="#6A5443", faint="#756354", hover="#F6EFE6", warn="#E5484D", rule="#EFE6DB"),
+    "night": dict(ink="#F7ECEF", muted="#D9C0CD", faint="#BCA5AF", hover="#241A20", warn="#FF6B6B", rule="#2A2026"),
 }
 
 
-class FoldHeader(QWidget):
-    clicked = Signal()
+class FoldHeader(QAbstractButton):
     HEIGHT = 34
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.title = title
+        self.setText(title)
         self.summary = ""
         self.warn = False
         self.expanded = False
@@ -44,16 +44,9 @@ class FoldHeader(QWidget):
         self.update()
         super().leaveEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.clicked.emit()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -67,7 +60,7 @@ class FoldHeader(QWidget):
         painter.drawLine(QPointF(rect.left(), rect.top() + 0.5), QPointF(rect.right(), rect.top() + 0.5))
         body = rect.adjusted(-4, 4, 4, -1)
         if self.hovered or self.hasFocus():
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setPen(QPen(QColor(pal["muted"]), 2) if self.hasFocus() else Qt.PenStyle.NoPen)
             painter.setBrush(QColor(pal["hover"]))
             painter.drawRoundedRect(body, 6, 6)
 
@@ -136,6 +129,7 @@ class FoldSection(QWidget):
         expanded = bool(expanded)
         changed = expanded != self.header.expanded
         self.header.expanded = expanded
+        self.header.setAccessibleName(self.header.title + ("，已展开" if expanded else "，已收起"))
         self.body.setVisible(expanded)
         self.header.setToolTip("点按收起" if expanded else "点按展开")
         self.header.update()
@@ -145,6 +139,7 @@ class FoldSection(QWidget):
     def set_summary(self, text: str, *, warn: bool = False):
         self.header.summary = text or ""
         self.header.warn = warn
+        self.header.setAccessibleDescription(self.header.summary or "按空格展开或收起")
         self.header.update()
 
     def summary(self) -> str:

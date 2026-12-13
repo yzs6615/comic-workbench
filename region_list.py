@@ -17,10 +17,10 @@ MARK_ROLE = Qt.ItemDataRole.UserRole + 4
 ROW_HEIGHT = 64
 
 PALETTES = {
-    "day": dict(ink="#2F241D", muted="#8A7A6D", faint="#B5A698", selected="#FBE9DE", hover="#F6EFE6",
-                accent="#D94312", doubt="#E5484D", rule="#EFE6DB"),
-    "night": dict(ink="#F7ECEF", muted="#A8949E", faint="#6E5D66", selected="#3A1530", hover="#241A20",
-                  accent="#E0249F", doubt="#FF6B6B", rule="#2A2026"),
+    "day": dict(ink="#2F241D", muted="#685548", faint="#725F50", selected="#FBE9DE", hover="#F6EFE6",
+                accent="#B0360E", doubt="#AE232A", rule="#EFE6DB"),
+    "night": dict(ink="#F7ECEF", muted="#CEB9C4", faint="#BDA5B3", selected="#3A1530", hover="#241A20",
+                  accent="#FF8ACA", doubt="#FF6B6B", rule="#2A2026"),
 }
 
 
@@ -122,8 +122,16 @@ class RegionList(QListWidget):
         item.setData(SOURCE_ROLE, source)
         item.setData(TRANSLATION_ROLE, translation)
         item.setData(MARK_ROLE, mark)
+        self._describe(item)
         item.setToolTip(f"{source}\n{translation}".strip())
         self.addItem(item)
+
+    @staticmethod
+    def _describe(item):
+        source = item.data(SOURCE_ROLE) or "未填写"
+        translation = item.data(TRANSLATION_ROLE) or "未翻译"
+        item.setData(Qt.ItemDataRole.AccessibleTextRole,
+                     f"{item.text()}，原文 {source}，译文 {translation}")
 
     def update_region(self, region_id: int, *, source: str | None = None, translation: str | None = None,
                       color: QColor | None = None):
@@ -137,6 +145,7 @@ class RegionList(QListWidget):
             item.setData(TRANSLATION_ROLE, translation)
         if color is not None:
             item.setData(COLOR_ROLE, QColor(color))
+        self._describe(item)
         item.setToolTip(f"{item.data(SOURCE_ROLE) or ''}\n{item.data(TRANSLATION_ROLE) or ''}".strip())
 
     # -- the QComboBox calls the window makes

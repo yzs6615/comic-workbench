@@ -5,29 +5,32 @@ The first step not yet done is marked as the one to do next.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, Signal, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QHBoxLayout, QMenu, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QHBoxLayout, QMenu, QStyle, QWidget
 
 PALETTES = {
-    "day": dict(ink="#2F241D", muted="#8A7A6D", faint="#B9AB9D", rule="#E3D7C8", hover="#F4EBE0",
-                accent="#D94312", accent_soft=QColor(217, 67, 18, 22), accent_line=QColor(217, 67, 18, 90),
-                done="#16A34A", done_soft=QColor(22, 163, 74, 30), chip="#FFFFFF"),
+    "day": dict(ink="#2F241D", muted="#6D594B", faint="#947D6B", rule="#E3D7C8", hover="#F4EBE0",
+                accent="#AD330C", accent_soft=QColor(217, 67, 18, 22), accent_line=QColor(217, 67, 18, 90),
+                done="#08753A", done_soft=QColor(22, 163, 74, 30), chip="#FFFFFF"),
     "night": dict(ink="#F7ECEF", muted="#A8949E", faint="#6E5D66", rule="#3A2C33", hover="#2A1F25",
-                  accent="#E0249F", accent_soft=QColor(224, 36, 159, 34), accent_line=QColor(224, 36, 159, 120),
+                  accent="#FF92CC", accent_soft=QColor(224, 36, 159, 34), accent_line=QColor(224, 36, 159, 120),
                   done="#3DD68C", done_soft=QColor(61, 214, 140, 36), chip="#1C1418"),
 }
 HEIGHT = 42
 MENU_ZONE = 22
 
 
-class FlowStep(QWidget):
+class FlowStep(QAbstractButton):
     activated = Signal()
 
     def __init__(self, number: int, title: str, parent=None):
         super().__init__(parent)
         self.number = number
         self.title = title
+        super().setText(title)
+        self.clicked.connect(lambda: self.activated.emit())
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.caption = ""
         self.state = "todo"          # done, next or todo
         self.fraction = 0.0
@@ -39,6 +42,12 @@ class FlowStep(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(HEIGHT)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.completion = QVariantAnimation(self)
+        self.completion.setDuration(180)
+        self.completion.setStartValue(0.0)
+        self.completion.setEndValue(1.0)
+        self.completion.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.completion.valueChanged.connect(lambda _: self.update())
 
     # -- state
 
@@ -49,8 +58,17 @@ class FlowStep(QWidget):
 
     def set_progress(self, caption: str, state: str, fraction: float = 0.0, tip: str = ""):
         changed = (caption, state, round(fraction, 3)) != (self.caption, self.state, round(self.fraction, 3))
+        if state != self.state:
+            self.completion.stop()
+            if (self.state == "next" and state == "done" and self.isVisible()
+                    and QApplication.isEffectEnabled(Qt.UIEffect.UI_General)
+                    and self.style().styleHint(QStyle.StyleHint.SH_Widget_Animate, None, self)):
+                self.completion.start()
         self.caption, self.state, self.fraction = caption, state, max(0.0, min(1.0, fraction))
         self.setToolTip(tip)
+        status = {"done": "已完成", "next": "当前步骤", "todo": "待完成"}[state]
+        self.setAccessibleName(f"第 {self.number} 步，{self.title}，{status}，{caption}")
+        self.setAccessibleDescription(f"{tip}。回车执行，向下键展开操作菜单。")
         if changed:
             self.updateGeometry()
             self.update()
@@ -66,9 +84,18 @@ class FlowStep(QWidget):
     def text(self) -> str:
         return self.title
 
-    def click(self):
-        if self.isEnabled():
-            self.activated.emit()
+    def keyPressEvent(self, event):
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not event.isAutoRepeat():
+                    self.click()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Down:
+                self.show_menu()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def show_menu(self):
         if self.menu is not None and self.isEnabled():
@@ -91,7 +118,8 @@ class FlowStep(QWidget):
         return QSize(11 + 20 + 10 + text + 10 + (MENU_ZONE if self.menu else 0), HEIGHT)
 
     def minimumSizeHint(self):
-        return self.sizeHint()
+        return QSize(41 + QFontMetrics(self._fonts()[0]).horizontalAdvance(self.title)
+                     + (MENU_ZONE if self.menu else 8), HEIGHT)
 
     # -- mouse
 
@@ -184,21 +212,31 @@ class FlowStep(QWidget):
             p.setPen(arc)
             p.drawArc(ring, 90 * 16, -int(360 * 16 * self.fraction))
         if done and enabled:
-            pen = QPen(QColor("#FFFFFF"), 2)
+            pen = QPen(QColor("#FFFFFF" if self.mode == "day" else "#15241D"), 2)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
             c = circle.center()
             tick = QPainterPath(QPointF(c.x() - 4.5, c.y() + 0.2))
-            tick.lineTo(c.x() - 1.2, c.y() + 3.4)
+            corner = QPointF(c.x() - 1.2, c.y() + 3.4)
+            tick.lineTo(corner)
+            first_length = tick.length()
             tick.lineTo(c.x() + 4.8, c.y() - 3.2)
+            if self.completion.state() == QVariantAnimation.State.Running:
+                # Draw the two strokes only once as the step completes, without delaying input.
+                end = tick.pointAtPercent(self.completion.currentValue())
+                stroke = QPainterPath(tick.pointAtPercent(0))
+                if self.completion.currentValue() > first_length / tick.length():
+                    stroke.lineTo(corner)
+                stroke.lineTo(end)
+                tick = stroke
             p.drawPath(tick)
         else:
             number_font = QFont(self.font())
             number_font.setPixelSize(11)
             number_font.setWeight(QFont.Weight.Bold)
             p.setFont(number_font)
-            p.setPen(QColor("#FFFFFF") if is_next else QColor(pal["faint"] if not enabled else pal["muted"]))
+            p.setPen(QColor("#FFFFFF" if self.mode == "day" else "#361529") if is_next else QColor(pal["faint"] if not enabled else pal["muted"]))
             p.drawText(circle, Qt.AlignmentFlag.AlignCenter, str(self.number))
 
         # title and caption
@@ -227,6 +265,10 @@ class FlowStep(QWidget):
             chevron.lineTo(x, y + 1.8)
             chevron.lineTo(x + 3, y - 1.2)
             p.drawPath(chevron)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(pal["ink"]), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(box.adjusted(1, 0, -1, 0), 9, 9)
         p.end()
 
 

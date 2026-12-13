@@ -16,11 +16,11 @@ ROW_HEIGHT = 78
 THUMB = QSize(46, 64)
 
 PALETTES = {
-    "day": dict(ink="#2F241D", muted="#8A7A6D", faint="#B5A698", selected="#FBE9DE", hover="#F6EFE6",
-                accent="#D94312", done="#16A34A", doubt="#E5484D", rule="#EFE6DB", paper="#FFFFFF",
+    "day": dict(ink="#2F241D", muted="#685548", faint="#725F50", selected="#FBE9DE", hover="#F6EFE6",
+                accent="#B0360E", done="#08753A", doubt="#AE232A", rule="#EFE6DB", paper="#FFFFFF",
                 frame="#E4D8CB"),
-    "night": dict(ink="#F7ECEF", muted="#A8949E", faint="#6E5D66", selected="#3A1530", hover="#241A20",
-                  accent="#E0249F", done="#3DD68C", doubt="#FF6B6B", rule="#2A2026", paper="#1E171B",
+    "night": dict(ink="#F7ECEF", muted="#CEB9C4", faint="#BDA5B3", selected="#3A1530", hover="#241A20",
+                  accent="#FF8ACA", done="#3DD68C", doubt="#FF6B6B", rule="#2A2026", paper="#1E171B",
                   frame="#3A2E35"),
 }
 
@@ -225,7 +225,7 @@ class PageDelegate(QStyledItemDelegate):
         caption, colour, translated, final = page_caption(state)
         if caption:
             caption_font = QFont(base)
-            caption_font.setPixelSize(11)
+            caption_font.setPixelSize(12)
             painter.setFont(caption_font)
             painter.setPen(QColor(pal[colour]))
             text = ("✓ " + caption) if colour == "done" else caption
@@ -264,6 +264,16 @@ class PageList(QListWidget):
         self.mode = "night" if mode == "night" else "day"
         self.viewport().update()
 
+    def keyPressEvent(self, event):
+        if (event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right)
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            row = self.currentRow() + (1 if event.key() == Qt.Key.Key_Right else -1)
+            if 0 <= row < self.count():
+                self.setCurrentRow(row)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def set_states(self, overview: dict[int, dict]):
         """Show each page's progress from Project.page_overview()."""
         for row in range(self.count()):
@@ -271,3 +281,5 @@ class PageList(QListWidget):
             state = overview.get(item.data(PAGE_ROLE))
             if item.data(STATE_ROLE) != state:
                 item.setData(STATE_ROLE, state)
+                caption = page_caption(state)[0]
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, f"第 {row + 1} 页，{item.data(NAME_ROLE)}，{caption}")

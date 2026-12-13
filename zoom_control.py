@@ -25,7 +25,7 @@ class ZoomControl(QFrame):
         menu.addAction("原大 100%\tCtrl+1", lambda: self.actual.emit(1.0))
         menu.addAction("放大到 200%", lambda: self.actual.emit(2.0))
         menu.addSeparator()
-        menu.addAction("Ctrl+滚轮缩放，滚轮上下滚动，拖动平移").setEnabled(False)
+        menu.addAction("滚轮翻页，放大后先滚动。Ctrl+滚轮缩放，拖动平移").setEnabled(False)
         self.value_button.setMenu(menu)
         self.in_button = self._button("+", "放大（Ctrl+=）", self.zoomIn.emit, "zoomStep")
         for button in (self.out_button, self.value_button, self.in_button):
@@ -36,6 +36,7 @@ class ZoomControl(QFrame):
         button.setObjectName(name)
         button.setText(text)
         button.setToolTip(tip)
+        button.setAccessibleName(tip)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setAutoRaise(True)
         if slot:

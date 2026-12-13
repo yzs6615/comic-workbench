@@ -17,6 +17,10 @@ _LANGUAGES = [
 ]
 
 
+def language_name(value: str) -> str:
+    return next((label for label, tag in _LANGUAGES if tag.casefold() == value.casefold()), value) if value else ""
+
+
 def language_combo(value: str = "") -> QComboBox:
     combo = QComboBox()
     combo.setEditable(True)

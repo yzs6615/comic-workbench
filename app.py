@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QStackedWidget, QStatusBar, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
+from bubble_clipboard import BubbleClipboard
+from quick_help import QuickHelp
 from auto_dialogue import box_overlap, missing_models, polygon_box
 from dialogue_service import (
     commit_found_dialogue, plan_find, plan_refind, record_scan_cancelled, record_scan_failure,
@@ -41,6 +43,7 @@ from review_data import secret_violations
 from flow_bar import FlowBar
 from workflow import ChapterWorkflow, Guide
 from translation_actions import TranslationActions
+from translation_notes_dialog import language_name
 from export_actions import ExportActions
 from fold_section import FoldSection
 from page_list import NAME_ROLE, PageList
@@ -208,6 +211,8 @@ class PaddedStatusBar(QStatusBar):
         self._message = ""
         self._label = QLabel()
         self._label.setObjectName("statusText")
+        self._label.setTextFormat(Qt.TextFormat.PlainText)
+        self._label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.addWidget(self._label, 1)
         self.progress_box = QWidget()
         row = QHBoxLayout(self.progress_box)
@@ -218,6 +223,7 @@ class PaddedStatusBar(QStatusBar):
         row.addWidget(self.progress_text)
         self.progress_bar = QProgressBar()
         self.progress_bar.setObjectName("statusProgress")
+        self.progress_bar.setAccessibleName("本章识别进度")
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedSize(120, 6)
         row.addWidget(self.progress_bar)
@@ -259,6 +265,7 @@ class PaddedStatusBar(QStatusBar):
     def showMessage(self, message, timeout=0):
         self._message = str(message)
         self._label.setText(self._message)
+        self._label.setToolTip(self._message)
 
     def clearMessage(self):
         self._message = ""
@@ -356,7 +363,7 @@ class AutoDialogueJob(QThread):
             self.completed.emit(self.token)
 
 
-class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow):
+class Workbench(BubbleClipboard, ChapterWorkflow, TranslationActions, ExportActions, QMainWindow):
     def __init__(self, *, library_path=None, theme=None):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -404,6 +411,22 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.stack.addWidget(self.editor)
         self.setStatusBar(PaddedStatusBar(self))
         self.statusBar().stopRequested.connect(self.stop_auto_dialogue)
+        self.help_button = QToolButton()
+        self.help_button.setObjectName("statusAction")
+        self.help_button.setText("操作指南  F1")
+        self.help_button.setToolTip("如何完成当前任务，查看快捷键（F1 或 ?）")
+        self.help_button.clicked.connect(self.show_quick_help)
+        self.readable_button = QToolButton()
+        self.readable_button.setObjectName("statusAction")
+        self.readable_button.setText("大字")
+        self.readable_button.setCheckable(True)
+        self.readable_button.setAccessibleName("放大操作提示和原文译文输入框")
+        self.readable_button.setToolTip("放大提示和编辑文字，不改变导出字号（Ctrl+Shift+L）")
+        self.readable_button.setChecked(QSettings("ComicWorkbench", "Workbench").value(
+            "ui/largeEditor", False, type=bool))
+        self.readable_button.toggled.connect(self.set_readable)
+        self.statusBar().addPermanentWidget(self.readable_button)
+        self.statusBar().addPermanentWidget(self.help_button)
         self.statusBar().setSizeGripEnabled(False)
         self.statusBar().showMessage("就绪")
         self.stack.currentChanged.connect(self.sync_chrome)
@@ -421,7 +444,16 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.update_actions()
 
     def sync_chrome(self, *_):
-        self.statusBar().setVisible(self.stack.currentWidget() is self.editor)
+        in_editor = self.stack.currentWidget() is self.editor
+        self.statusBar().setVisible(in_editor or self.job is not None)
+        for action in (self.undo_action, self.redo_action):
+            action.setEnabled(in_editor)
+        for action in (self.page_export, self.book_export, self.chapter_export, self.formats_export):
+            action.setEnabled(in_editor and self.page_id is not None)
+        for name, action in self.shortcut_actions.items():
+            action.setEnabled(in_editor or name in ("focus_task", "help", "palette"))
+        if not in_editor:
+            self.home.import_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def show_home(self):
         if self.job is not None:
@@ -593,14 +625,20 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             return
         clipboard = QApplication.clipboard()
         mime = clipboard.mimeData()
-        files = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()] if mime.hasUrls() else []
+        if mime is not None and self.paste_copied_bubble(mime):
+            return
+        files = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()] if mime is not None and mime.hasUrls() else []
         drop = read_drop(files) if files else None
         if drop is not None and (drop.usable or drop.candidates):
             self.take_drop(drop)
             return
         image = clipboard.image()
         if image.isNull():
-            self.statusBar().showMessage("剪贴板里没有图片。先截图或复制图片文件，再按 Ctrl+V。")
+            hint = "先截图或复制图片文件，再按 Ctrl+V。要粘贴文字，请先点进原文或译文框。"
+            if self.adds_to_current():
+                self.statusBar().showMessage(hint)
+            else:
+                QMessageBox.information(self, "剪贴板里没有图片", hint)
             return
         buffer = QBuffer()
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -634,7 +672,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.app_menu_button.setIcon(icon)
         if hasattr(self, "flow_bar"):
             self.flow_bar.set_theme(mode)
-            self.guide.set_theme(mode)
+            self.apply_readability()
             self.palette_button.setIcon(search_icon("#A8949E" if mode == "night" else "#9A8B7E"))
         if hasattr(self, "drop_overlay"):
             self.drop_overlay.set_theme(mode)
@@ -661,9 +699,53 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.day_theme_action.setChecked(mode == "day")
             self.night_theme_action.setChecked(mode == "night")
 
+    def set_readable(self, checked):
+        QSettings("ComicWorkbench", "Workbench").setValue("ui/largeEditor", checked)
+        self.apply_readability()
+        self.statusBar().showMessage("已放大操作提示和编辑文字，导出字号不变。" if checked else "已恢复默认显示大小。")
+
+    def apply_readability(self):
+        large = self.readable_button.isChecked()
+        self.guide.set_theme(self.theme_name, large)
+        for field in (self.source, self.translation):
+            field.setStyleSheet("QPlainTextEdit {font-size: 21px;}" if large else "")
+
+    def show_quick_help(self):
+        dialog = QuickHelp(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def focus_task(self):
+        if self.job is not None:
+            return
+        if self.adds_to_current():
+            self.update_flow()
+            target = self.guide.main
+        else:
+            target = self.home.import_button
+        target.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def start_practice(self):
+        if self.job is not None:
+            return
+        from practice import practice_chapter
+        try:
+            project = practice_chapter(self.project_home())
+        except Exception as exc:
+            self.error(exc)
+            return
+        self.use_project(project)
+        self.select_region(self.regions[0].id)
+        self.edit_translation()
+        self.update_flow()
+        self.statusBar().showMessage("练习已单独保存。改一改右侧译文，看画面变化，再按 Ctrl+Enter 继续。")
+
     def make_home(self):
         page = HomeView(self.theme_name)
         page.importRequested.connect(self.import_images)
+        page.folderRequested.connect(self.import_folder)
+        page.practiceRequested.connect(self.start_practice)
+        page.helpRequested.connect(self.show_quick_help)
         page.newRequested.connect(self.new_project)
         page.openRequested.connect(self.open_project)
         page.libraryRequested.connect(self.open_library)
@@ -688,7 +770,8 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.app_menu_button.setObjectName("appMenuBtn")
         self.app_menu_button.setIcon(build_app_icon(self.theme_name))
         self.app_menu_button.setIconSize(QSize(24, 24))
-        self.app_menu_button.setToolTip("工程与工作台菜单")
+        self.app_menu_button.setToolTip("返回开始页、打开工程和设置")
+        self.app_menu_button.setAccessibleName("工程与工作台菜单")
         self.app_menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.app_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.app_menu_button.setMenu(self.file_menu)
@@ -753,7 +836,8 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         toolbar.addStretch(1)
         self.palette_button = QToolButton()
         self.palette_button.setObjectName("paletteButton")
-        self.palette_button.setText("搜索功能、页码、对白…")
+        self.palette_button.setText("搜索  Ctrl+K")
+        self.palette_button.setAccessibleName("搜索功能、页码和对白，Ctrl+K")
         self.palette_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.palette_button.setIconSize(QSize(14, 14))
         self.palette_button.setToolTip("搜索任何功能、跳到某页，或找含某句话的对白（Ctrl+K）")
@@ -767,6 +851,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
 
         self.editor_theme_btn = QToolButton()
         self.editor_theme_btn.setObjectName("headerIconBtn")
+        self.editor_theme_btn.setAccessibleName("切换白昼或夜间主题")
         self.editor_theme_btn.setIconSize(QSize(16, 16))
         self.editor_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.editor_theme_btn.clicked.connect(self.toggle_theme)
@@ -905,6 +990,10 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.canvas.regionActivated.connect(self.edit_region)
         self.canvas.zoomChanged.connect(self.zoom_control.set_zoom)
         self.canvas.pageTurnRequested.connect(self.wheel_page)
+        self.canvas.setAccessibleName("漫画画布")
+        self.pages_list.setToolTip("上下键选页，左右键翻页，F2 改页名，右键打开页面菜单")
+        self.canvas.setAccessibleDescription("左右键翻页，方括号选择对白，回车编辑译文。按住空格查看原图。")
+        self.pages_list.setAccessibleName("章节页面")
         self.zoom_control.zoomIn.connect(lambda: self.canvas.zoom_by(1.25))
         self.zoom_control.zoomOut.connect(lambda: self.canvas.zoom_by(0.8))
         self.zoom_control.fit.connect(lambda: self.canvas.zoom_fit())
@@ -931,6 +1020,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         form.addWidget(self.regions_heading)
         self.region_list = RegionList()
         self.region_list.setToolTip("点一条就在画布上选中它；[ 和 ] 键上下切换")
+        self.region_list.setAccessibleName("当前页对白，按回车编辑译文")
         self.region_list.currentIndexChanged.connect(self.region_index_changed)
         self.region_list.itemActivated.connect(lambda *_: self.edit_translation())
         self.fields = QWidget()
@@ -993,6 +1083,10 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             else:
                 fields.addWidget(caption)
             edit.setMinimumHeight(54 if name == "source" else 72)
+            caption.setBuddy(edit)
+            edit.setAccessibleName(label)
+            edit.setAccessibleDescription(hint)
+            edit.setTabChangesFocus(True)
             edit.setPlaceholderText(hint)
             edit.textChanged.connect(self.save_region)
             edit.installEventFilter(self.edit_keys)
@@ -1004,7 +1098,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         line_actions = QHBoxLayout()
         line_actions.setSpacing(8)
         self.retranslate_button = create_button("重译这句", self.retranslate_selected, subtle=True)
-        self.retranslate_button.setToolTip("按上次的翻译设置，只重译这一句")
+        self.retranslate_button.setAccessibleDescription("沿用上次的翻译设置，已配置 API 时可能直接发送请求。")
         line_actions.addWidget(self.retranslate_button)
         line_actions.addStretch(1)
         self.confirm_hint = QLabel("Ctrl+Enter")
@@ -1028,6 +1122,8 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             lbl.setProperty("role", "fieldLabel")
             col.addWidget(lbl)
             edit = QLineEdit()
+            lbl.setBuddy(edit)
+            edit.setAccessibleName(label)
             edit.setPlaceholderText("角色名")
             edit.editingFinished.connect(self.finish_role_input)
             edit.installEventFilter(self.edit_keys)
@@ -1214,12 +1310,12 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             return action
         add("开始页", None, self.show_home)
         self.file_menu.addSeparator()
-        add("新建工程…", "Ctrl+N", self.new_project)
-        add("打开工程…", "Ctrl+O", self.open_project)
+        self.new_action = add("新建工程…", "Ctrl+N", self.new_project)
+        self.open_action = add("打开工程…", "Ctrl+O", self.open_project)
         self.library_action = add("作品书架与阅读器…", None, self.open_library)
         self.import_action = add("导入图片…", "Ctrl+I", self.import_images)
         self.folder_action = add("导入整个文件夹…", "Ctrl+Shift+I", self.import_folder)
-        self.paste_action = add("粘贴截图或图片为新页", "Ctrl+V", self.paste_pages)
+        self.paste_action = add("粘贴对白、截图或图片", "Ctrl+V", self.paste_pages)
         self.reveal_action = add("在文件夹中显示工程", None, self.show_project_folder)
         self.file_menu.addSeparator()
         self.formats_export = add("选择导出格式…", "Ctrl+Alt+E", self.choose_export)
@@ -1274,7 +1370,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         for control in (self.find_button, self.translate_button, self.review_button, self.draw_button,
                         self.sound_effects_button, self.export_button, self.process_button,
                         self.page_export, self.book_export, self.chapter_export, self.formats_export):
-            control.setEnabled(has_page)
+            control.setEnabled(has_page and self.adds_to_current())
         self.open_export_action.setEnabled(self.project is not None)
         self.schedule_flow()
 
@@ -1393,6 +1489,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.pages_list.thumbnails.reset(project.image_bytes)
         self.reload_pages()
         self.update_flow()
+        (self.canvas if self.page_id is not None else self.guide.main).setFocus()
 
     def reload_pages(self, select_id=None):
         pages = self.project.pages()
@@ -1433,7 +1530,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.sound_effects_button.reload()
         self.refresh_regions(None)
         self.update_actions()
-        self.statusBar().showMessage("单击气泡编辑  ·  N 圈选新对白  ·  Ctrl + K 搜索功能" if item else "先导入一张漫画或一组页面")
+        self.statusBar().showMessage("滚轮或左右键翻页   ·   Ctrl+滚轮缩放   ·   双击改译文   ·   右键更多操作" if item else "先导入一张漫画或一组页面")
         if item and self.mode != "normal":
             self.canvas.set_mode(self.mode)
             self.statusBar().showMessage(self.mode_message())
@@ -1670,6 +1767,11 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.addAction(action)
             return action
         self.shortcut_actions = {
+            "help": shortcut(["F1", "?", "Shift+/"], self.show_quick_help, "操作指南与快捷键"),
+            "large_editor": shortcut(["Ctrl+Shift+L"], lambda: self.readable_button.toggle(), "放大提示、原文和译文"),
+            "focus_task": shortcut(["F6"], self.focus_task, "定位当前任务"),
+            "copy_bubble": shortcut(["Ctrl+C"], self.copy_bubble, "复制所选对白"),
+            "duplicate_bubble": shortcut(["Ctrl+D"], self.duplicate_bubble, "创建对白副本"),
             "delete": shortcut(["Delete", "Backspace"], lambda: self.delete_page() if self.pages_list.hasFocus()
                                else self.delete_region(confirm=False), "删除这处对白"),
             "page_next": shortcut(["PgDown"], lambda: self.page_key(1), "下一页"),
@@ -1692,6 +1794,9 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             "zoom_actual": shortcut(["Ctrl+1"], lambda: self.canvas.zoom_to(1.0), "画布原大 100%"),
         }
         keys = self.shortcut_actions
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(keys["large_editor"])
+        self.file_menu.addAction(keys["help"])
         self.translation_menu.insertAction(self.confirm_action, keys["confirm_next"])
         self.retranslate_action = QAction("重译所选这句", self)
         self.retranslate_action.triggered.connect(self.retranslate_selected)
@@ -1732,7 +1837,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         return found
 
     def palette_extra(self, query: str) -> list[Command]:
-        if self.project is None:
+        if not self.adds_to_current():
             return []
         extra = []
         pages = self.project.pages()
@@ -1760,7 +1865,14 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         if self.job is not None:
             return
         self.palette.set_theme(self.theme_name)
-        self.palette.open(self.palette_commands())
+        if self.adds_to_current():
+            commands = self.palette_commands()
+        else:
+            commands = [command_for(a, "开始") for a in (
+                self.import_action, self.folder_action, self.open_action, self.library_action, self.paste_action,
+                self.new_action, self.shortcut_actions["help"])]
+            commands.append(Command("试用示例", "开始", self.start_practice))
+        self.palette.open(commands)
 
     # -- pages: order, names, removal
 
@@ -1792,7 +1904,9 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.pages_list.setCurrentRow(row)
 
     def wheel_page(self, step):
-        """The wheel ran past the page on the canvas: leaf on to the next or previous page."""
+        """Page turns initiated by the canvas, with boundary feedback."""
+        if self.canvas.is_busy() or not self.adds_to_current() or self.job is not None:
+            return
         row = self.pages_list.currentRow() + step
         count = self.pages_list.count()
         if not 0 <= row < count:
@@ -1800,7 +1914,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             return
         self.pages_list.setCurrentRow(row)
         name = self.pages_list.item(row).data(NAME_ROLE) or ""
-        self.statusBar().showMessage(f"第 {row + 1} / {count} 页 · {name}　滚轮翻页，Ctrl+滚轮缩放", 4000)
+        self.statusBar().showMessage(f"第 {row + 1} / {count} 页 · {name}　滚轮或左右键翻页，Ctrl+滚轮缩放", 4000)
 
     def show_page_menu(self, pos):
         item = self.pages_list.itemAt(pos)
@@ -1910,10 +2024,15 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             self.import_pages(self.pages_from(read_drop(names).images), after=page_id)
 
     def show_canvas_menu(self, region_id, pos):
+        self.canvas.setFocus()
         menu = self.canvas_menu(region_id)
         if menu is not None:
-            menu.exec(pos)
-            menu.deleteLater()
+            self._paste_origin = pos
+            try:
+                menu.exec(pos)
+            finally:
+                self._paste_origin = None
+                menu.deleteLater()
 
     def canvas_menu(self, region_id):
         """The right-click menu for a region on the canvas, or for the page when region_id is None."""
@@ -1949,9 +2068,12 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
             group.addAction("阅读顺序提前一位", lambda: self.move_region(-1))
             group.addAction("阅读顺序延后一位", lambda: self.move_region(1))
             menu.addSeparator()
+            menu.addAction(keys["copy_bubble"])
+            menu.addAction(keys["duplicate_bubble"])
             menu.addAction(keys["delete"])
         else:
             menu.addAction(keys["draw"])
+        menu.addAction(self.paste_action)
         menu.addSeparator()
         menu.addAction(keys["cut"])
         menu.addAction(keys["remove"])
@@ -2067,6 +2189,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         counts = self.canvas.status_counts()
         for key, chip in self.status_chips.items():
             chip.setText(f"{STATUS_LABELS[key]} {len(counts[key])}")
+            chip.setAccessibleName(f"{STATUS_LABELS[key]} {len(counts[key])} 处，跳到下一处")
             chip.setToolTip(f"{STATUS_LABELS[key]} {len(counts[key])} 处 · {STATUS_HINTS[key]}\n点按跳到本页下一处。")
             chip.setVisible(bool(counts[key]))
         self.fit_status_chips()
@@ -2565,7 +2688,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.emphasis_menu.set_region(region)
         self.local_ink_action.setEnabled(bool(region and region.gen_mode == "generated"))
         state = {"empty": "", "machine": "机器草稿", "manual": "人工编辑", "confirmed": "已定稿"}
-        details = [] if not region else [state[region.translation_state], region.translation_language]
+        details = [] if not region else [state[region.translation_state], language_name(region.translation_language)]
         self.translation_label.setText(" · ".join(["译文", *filter(None, details)]))
         has_text = bool(region and region.translation.strip())
         self.confirm_action.setEnabled(has_text)
@@ -2579,7 +2702,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         self.retranslate_button.setText("重译这句" if has_text else "翻译这句")
         self.retranslate_button.setToolTip(
             "人工写的或已定稿的译文不会被重译；要重译请先清空译文。" if human
-            else "按上次的翻译设置，只翻译这一句" if can_translate else "这句还没有原文")
+            else "沿用上次的翻译方式。已配置 API 时会直接发送这句及相关上下文，服务商可能收费。" if can_translate else "这句还没有原文")
         self.auto_font_action.setEnabled(bool(region and region.font_source == "manual"))
         has_advice = bool(region and self.project.get_translation_advice(region))
         self.advice_button.setEnabled(has_advice)
@@ -2952,7 +3075,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         else:
             self.statusBar().showMessage(
                 f"自动找对白完成：{len(job.page_ids)} 页，新增 {self.auto_found} 处对白{failed}{kept}。"
-                "标为「自动识别」的原文请顺手核对。")
+                "请对照画面检查。漏了哪句，按 N 框出，再填原文。")
         if self.auto_pending and self.project is not None:
             pending, self.auto_pending = self.auto_pending, []
             self.find_dialogue(pending)
@@ -2983,6 +3106,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
         origin_path = self.project.path if require_project and self.project is not None else None
         job = FileJob(origin_path, operation, self)
         self.job = job
+        self.statusBar().setVisible(True)
         self.stack.setEnabled(False)
         self.menuBar().setEnabled(False)
         self.statusBar().showMessage(message)
@@ -3003,6 +3127,7 @@ class Workbench(ChapterWorkflow, TranslationActions, ExportActions, QMainWindow)
                 self.error(exc)
             finally:
                 job.deleteLater()
+                self.statusBar().setVisible(self.adds_to_current())
                 self.resume_pending_continuation()
         job.finished.connect(finished)
         job.start()

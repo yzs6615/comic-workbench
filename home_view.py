@@ -165,6 +165,14 @@ class _LayoutButton(QPushButton):
     def minimumSizeHint(self):
         return self.sizeHint()
 
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return) and not event.modifiers():
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _passive(self, *labels):
         for label in labels:
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -253,7 +261,7 @@ class RecentPanel(QWidget):
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.rows.setSpacing(2)
         layout.addLayout(self.rows)
-        self.empty = QLabel("还没有最近打开的工程。\n把漫画图片或文件夹拖进窗口，就能直接开始。")
+        self.empty = QLabel("打开过的漫画会显示在这里。\n没有素材？点「试用示例」，练习修改译文和导出。")
         self.empty.setObjectName("recentEmpty")
         self.empty.setWordWrap(True)
         layout.addWidget(self.empty)
@@ -685,6 +693,9 @@ class HeroArtwork(QWidget):
 
 class HomeView(QWidget):
     importRequested = Signal()
+    folderRequested = Signal()
+    practiceRequested = Signal()
+    helpRequested = Signal()
     newRequested = Signal()
     openRequested = Signal()
     libraryRequested = Signal()
@@ -714,6 +725,11 @@ class HomeView(QWidget):
         wordmark_sub.setObjectName("homeWordmarkSub")
         header.addWidget(wordmark_sub)
         header.addStretch(1)
+        self.help_button = QPushButton("操作指南  F1")
+        self.help_button.setObjectName("linkButton")
+        self.help_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.help_button.clicked.connect(self.helpRequested)
+        header.addWidget(self.help_button)
         self.theme_segment = ThemeSegment()
         self.theme_segment.themeChosen.connect(self.themeRequested)
         header.addWidget(self.theme_segment)
@@ -747,8 +763,8 @@ class HomeView(QWidget):
         left.addWidget(self.headline)
         left.addSpacing(18)
 
-        body_text = QLabel("导入图片或拖入整个文件夹，自动建好章节工程。\n"
-                           "从识别对白到翻译、校对和导出，每一步都有提示。")
+        body_text = QLabel("第一次用，选几张漫画图片或拖入文件夹。\n"
+                           "工作台会自动保存，跟着顶部提示就能完成翻译和导出。")
         body_text.setObjectName("homeBody")
         body_text.setWordWrap(True)
         left.addWidget(body_text)
@@ -756,25 +772,30 @@ class HomeView(QWidget):
 
         actions = QHBoxLayout()
         actions.setSpacing(10)
-        import_button = CtaButton("导入漫画…", "Ctrl+I", primary=True)
-        import_button.setToolTip("选择漫画图片，自动建好工程并找出对白（Ctrl+I）")
+        self.import_button = import_button = CtaButton("导入图片…", "Ctrl+I", primary=True)
+        import_button.setToolTip("选择一张或多张原图，自动建立工程（Ctrl+I）")
         import_button.clicked.connect(self.importRequested)
         actions.addWidget(import_button)
-        open_button = CtaButton("打开工程…", "Ctrl+O")
+        self.folder_button = CtaButton("导入文件夹…")
+        self.folder_button.setToolTip("选择单章或整部漫画，多章会分开保存到书架（Ctrl+Shift+I）")
+        self.folder_button.clicked.connect(self.folderRequested)
+        actions.addWidget(self.folder_button)
+        open_button = CtaButton("打开工程…")
+        open_button.setToolTip("继续编辑保存过的漫画工程（Ctrl+O）")
         open_button.clicked.connect(self.openRequested)
         actions.addWidget(open_button)
-        shelf_button = QPushButton("作品书架  →")
+        shelf_button = QPushButton("作品书架")
         shelf_button.setObjectName("linkButton")
         shelf_button.setCursor(Qt.CursorShape.PointingHandCursor)
         shelf_button.clicked.connect(self.libraryRequested)
-        actions.addWidget(shelf_button)
+        header.insertWidget(header.indexOf(self.help_button), shelf_button)
         actions.addStretch(1)
         left.addLayout(actions)
         left.addSpacing(12)
         hint_row = QHBoxLayout()
         hint_row.setContentsMargins(2, 0, 0, 0)
         hint_row.setSpacing(4)
-        hint = QLabel("截图按 Ctrl + V 粘贴，工程自动保存。")
+        hint = QLabel("粘贴截图  Ctrl+V")
         hint.setObjectName("homeHint")
         hint_row.addWidget(hint)
         blank_button = QPushButton("新建空工程")
@@ -782,11 +803,19 @@ class HomeView(QWidget):
         blank_button.setCursor(Qt.CursorShape.PointingHandCursor)
         blank_button.setToolTip("先建一个空工程，之后再导入页面（Ctrl+N）")
         blank_button.clicked.connect(self.newRequested)
+        hint_row.addSpacing(10)
         hint_row.addWidget(blank_button)
+        hint_row.addSpacing(10)
+        self.practice = QPushButton("试用示例")
+        self.practice.setObjectName("homeHintLink")
+        self.practice.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.practice.setToolTip("新建一份独立练习，改两句译文再导出，无需联网。")
+        self.practice.clicked.connect(self.practiceRequested)
+        hint_row.addWidget(self.practice)
         hint_row.addStretch(1)
         left.addLayout(hint_row)
         left.addSpacing(10)
-        self.chain = QCheckBox("自动接续    识别后打开翻译设置，译完自动检查")
+        self.chain = QCheckBox("自动接续    识别后打开翻译设置，发送前由你确认")
         self.chain.setToolTip("本次使用有效。发送前由你确认，导出时可选择格式。")
         left.addWidget(self.chain)
         left.addSpacing(16)
@@ -803,7 +832,7 @@ class HomeView(QWidget):
 
         footer = QHBoxLayout()
         footer.setContentsMargins(30, 0, 0, 0)
-        features = QLabel("四档上下文翻译   ·   29 套多语角色字体   ·   不规则气泡与拟声词图层   ·   双语书架与导出")
+        features = QLabel("随时按 F1 查看操作指南，按 F6 定位下一步")
         features.setObjectName("homeFooter")
         footer.addWidget(features)
         footer.addStretch(1)
