@@ -3,16 +3,11 @@ __pycache__/
 *.comicproj
 *.comicproj-*
 
-# Large assets stay out of the repository; back them up with the working folder.
-# 样例/: sample chapters, renders and comparison sheets (about 83 MB).
+# 样例/: sample chapters, renders and comparison sheets (about 83 MB) stay out of the repository;
+# back them up with the working folder.
 样例/
-# fonts/: the bundled font files (about 177 MB). Sources, versions and licences stay tracked
-# in fonts/README.md and each family's licence file.
-fonts/**/*.ttf
-fonts/**/*.ttc
-fonts/**/*.otf
-# Recognition models are large downloads (see README «自动找对白»); the whole folder stays local.
-models/
+# fonts/ (about 177 MB) and models/ (about 663 MB) are tracked so a fresh clone can run every test.
+# The manga-ocr weights are over GitHub's 100 MB limit and go through Git LFS (.gitattributes).
 *.sqlite*
 *.db
 *.env
