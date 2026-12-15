@@ -153,22 +153,28 @@ export function ReaderView() {
     const [i, offset] = positionOf(lay, el.scrollTop);
     return { chapterId: d.chapter.id, pageId: d.pages[i].id, offset, mode: m };
   }, []);
-  const saveNow = useCallback(async () => {
+  /** The place being written now: what comes after it (leaving, another chapter) waits for it. */
+  const writing = useRef<Promise<void>>(Promise.resolve());
+  const saveNow = useCallback(() => {
     window.clearTimeout(saveTimer.current);
     // Read from the page while it is there; when it is being left (no page any more), the place it
     // last showed: leaving within the 220ms never loses where reading stopped.
     const body = scroller.current ? placeNow() : shownAt.current;
-    if (!body) return;
-    const key = JSON.stringify(body);
-    if (key === saved.current) return;
+    const key = body ? JSON.stringify(body) : '';
+    if (!body || key === saved.current) return writing.current;   // the one on its way is waited for
     saved.current = key;
-    try {
-      await api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading: readingRef.current });
-    } catch (error) {
-      saved.current = '';
-      wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
-    }
-  }, []);
+    const reading = readingRef.current;
+    const run = writing.current.then(async () => {
+      try {
+        await api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading });
+      } catch (error) {
+        if (saved.current === key) saved.current = '';
+        wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
+      }
+    });
+    writing.current = run;
+    return run;
+  }, [placeNow]);
 
   const sync = useCallback(() => {
     const el = scroller.current;

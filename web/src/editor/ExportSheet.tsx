@@ -79,6 +79,8 @@ interface Ask {
   extension: string;
   /** The file as it was when asked (ExportFormat.seen). */
   seen: string;
+  /** Its full path, shown in the question: 替换 replaces this file and no other. */
+  target: string;
 }
 
 export function ExportSheet() {
@@ -88,6 +90,10 @@ export function ExportSheet() {
   const request = ed.exporting!;
   const [folder, setFolder] = useState('');
   const [plan, setPlan] = useState<ExportPlan | null>(null);
+  /** The folder the plan shown was asked for: a plan for another one is never acted on. */
+  const [planWhere, setPlanWhere] = useState<string | null>(null);
+  /** Counts the plans asked for: only the latest one's answer is shown. */
+  const planAsked = useRef(0);
   const [extension, setExtension] = useState(request.extension ?? '.png');
   const [direction, setDirection] = useState('auto');
   const [run, setRun] = useState<Run>(IDLE);
@@ -103,13 +109,19 @@ export function ExportSheet() {
   const autoStarted = useRef(false);
   const focused = useRef(false);
 
+  /** The plan for this folder. An answer overtaken by a later request (another folder chosen, the
+   *  same one asked again) is dropped: never shown, never acted on (null). */
   const load = async (where: string) => {
+    const mine = ++planAsked.current;
     try {
       const query = where ? `?folder=${encodeURIComponent(where)}` : '';
       const next = await api<ExportPlan>('GET', `/api/export/plan${query}`);
+      if (mine !== planAsked.current) return null;
       setPlan(next);
+      setPlanWhere(where);
       return next;
     } catch (failure) {
+      if (mine !== planAsked.current) return null;
       live.current.wb.fail(failure);
       if (!plan) live.current.ed.setExporting(null);
       return null;
@@ -121,7 +133,9 @@ export function ExportSheet() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder]);
 
-  const format = plan?.formats.find((f) => f.extension === extension) ?? null;
+  // Only a plan made for the folder chosen now: while another one's is still on its way, nothing
+  // can be exported or replaced.
+  const format = planWhere === folder ? plan?.formats.find((f) => f.extension === extension) ?? null : null;
   const loading = run.state === 'loading';
 
   const close = () => {
@@ -146,10 +160,10 @@ export function ExportSheet() {
   const askReplace = async (text: string, where: string, kind: string) => {
     const mine = ++asking.current;
     const fresh = await load(where);
-    if (mine !== asking.current) return true;
-    const now = fresh?.formats.find((f) => f.extension === kind);
-    if (now && !now.exists) return false;
-    setAsk({ text, folder: where, extension: kind, seen: now?.seen ?? '' });
+    if (mine !== asking.current || !fresh) return true;
+    const now = fresh.formats.find((f) => f.extension === kind);
+    if (!now || !now.exists) return false;
+    setAsk({ text, folder: where, extension: kind, seen: now.seen ?? '', target: now.target });
     return true;
   };
 
@@ -255,7 +269,10 @@ export function ExportSheet() {
         ask ? (
           <div className="ex-ask" role="alertdialog" aria-label="替换导出文件" aria-describedby="ex-ask-text">
             <Icon name="alert" size={14} />
-            <span id="ex-ask-text" className="mr-auto">{ask.text}</span>
+            <span id="ex-ask-text" className="ex-ask-text mr-auto">
+              {ask.text}
+              <span className="ex-ask-path"><MiddlePath path={ask.target} /></span>
+            </span>
             <button type="button" className="btn btn-quiet" autoFocus onClick={dropAsk}>保留</button>
             <button type="button" className="btn btn-primary" onClick={() => void start(ask)}>替换</button>
           </div>

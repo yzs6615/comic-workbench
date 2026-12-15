@@ -343,6 +343,8 @@ test('the main button waits for the settings just changed: it never does what an
   await sheet.getByRole('tab', { name: '模型 API' }).click();
   await expect(sheet.locator('.tr-ok')).toHaveText('正在更新…');
   await expect(sheet.locator('.tr-ok')).toBeDisabled();
+  // 预览发送内容 waits too: the WorkBuddy plan is not shown as what the API would send.
+  await expect(sheet.getByRole('button', { name: '预览发送内容' })).toBeDisabled();
   await sheet.locator('.tr-ok').click({ force: true });
   release();
   await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');

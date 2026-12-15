@@ -324,16 +324,28 @@ class UndoManager:
                     after_states = []
                     for bid, _old_state, _old_lang, text in entry["states"]:
                         if bid in current and current[bid].translation == text:
-                            after_states.append((bid, current[bid].translation_state, current[bid].translation_language, text))
+                            # With the source it was final against: a redo needs both still as they are.
+                            after_states.append((bid, current[bid].translation_state, current[bid].translation_language,
+                                                 text, current[bid].source))
                     entry["after_states"] = after_states
                     self._save_step_payload(step_id, entry)
                     restored = project.restore_translation_states(entry["states"])
                     if restored == 0:
                         raise StaleUndoError("该定稿记录已因后续修改而失效。")
                 else:
-                    for bid, state, lang, text in entry.get("after_states", []):
-                        if bid in current and current[bid].translation == text:
-                            project.set_translation(current[bid], text, state, lang)
+                    # Made final again only as a whole, and only where the source and translation are
+                    # still the pair that was final: one changed since (a new source under the old
+                    # translation, say) is looked over again, not made final unseen.
+                    states = entry.get("after_states", [])
+                    for item in states:
+                        bid, text = item[0], item[3]
+                        source = item[4] if len(item) > 4 else None
+                        if bid not in current or current[bid].translation != text or (
+                                source is not None and current[bid].source != source):
+                            raise StaleUndoError(
+                                "撤销之后这句的原文或译文改过，没有重新定稿。请看过现在的原文和译文，再按 Ctrl+Enter 定稿。")
+                    for bid, state, lang, text, *_ in states:
+                        project.set_translation(current[bid], text, state, lang)
                 selected = entry.get("id")
             elif kind == "create":
                 if reverse:

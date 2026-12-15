@@ -611,6 +611,39 @@ test('本页机器草稿全部定稿 makes final only the drafts seen when chose
   await expect(page.locator('.sb-message')).toContainText('这次没有定稿');
 });
 
+test('Ctrl+Enter goes on from the chapter as it is now: a line undone in another window is the one left', async ({ page }) => {
+  await practice(page);
+  const [one, two] = (await detail()).bubbles;
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  // Another window takes line 1's 定稿 back; this one is not told.
+  await api('POST', '/api/session/undo');
+  expect((await detail()).bubbles[0].state).toBe('machine');
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');
+  await expect(page.locator('.sb-message')).toContainText('已定稿。还有 1 句没定稿');
+  await expect(chosen).toHaveAttribute('data-id', String(one.id));
+});
+
+test('a line refused for a source changed elsewhere shows that source, to be looked over and made final', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  await updateLine(d.page.id, one.id, { source: '外部已保存的新原文' });
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.getByRole('alert')).toContainText('原文已经在别处改过');
+  await expect(page.locator('#f-source')).toHaveValue('外部已保存的新原文');
+  expect((await detail()).bubbles[0].state).toBe('machine');
+  // Looked over as it is now: Ctrl+Enter makes it final.
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+});
+
 /** Holds this page's saves of one field until released; returns the release. */
 async function holdSaves(page: Page, field: 'source' | 'translation') {
   let release = () => {};

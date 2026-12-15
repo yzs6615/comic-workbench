@@ -1328,6 +1328,8 @@ textarea.field.pf-text { height: 78px; resize: none; line-height: 1.5; }
 .ex-note[data-state="error"] { color: var(--status-doubt); white-space: normal; }
 .ex-ask { display: flex; flex: 1; align-items: center; gap: 8px; color: var(--text-primary); font-size: var(--fs-small); }
 .ex-ask > svg { color: var(--status-check); }
+.ex-ask-text { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.ex-ask-path { display: flex; min-width: 0; color: var(--text-secondary); font-size: var(--fs-hint); }
 
 /* ui-moments · download-ring: the primary button folds to a square around the ring */
 .dl {

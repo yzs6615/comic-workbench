@@ -323,6 +323,26 @@ class EditorTest(unittest.TestCase):
         self.assertNotIn(a, [x["id"] for x in removed["page"]["bubbles"]])
         self.assertIn(a, [x["id"] for x in self.ok("POST", "/api/session/undo")["page"]["bubbles"]])
 
+    def test_redoing_a_confirm_needs_the_source_and_translation_it_was_made_final_with(self):
+        session = self.ok("POST", "/api/projects/practice")
+        page_id = session["pages"][0]["id"]
+        first = self.bubbles(page_id)[0]
+        state = lambda: next(b for b in self.bubbles(page_id) if b["id"] == first["id"])["state"]
+        self.edit(page_id, "confirm", id=first["id"], text=first["translation"], source=first["source"])
+        self.ok("POST", "/api/session/undo")
+        self.assertEqual(state(), "machine")
+        # Unchanged since: redo makes it final again; undone again for the next part.
+        self.assertEqual(self.ok("POST", "/api/session/redo")["message"], "已重做：定稿")
+        self.assertEqual(state(), "confirmed")
+        self.ok("POST", "/api/session/undo")
+        # The source changed after the undo, the translation not: redo leaves it a draft to look over.
+        self.edit(page_id, "update", id=first["id"], fields={"source": "意味の違う原文"},
+                  expect={"source": first["source"]})
+        refused = self.api("POST", "/api/session/redo")
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("原文或译文改过，没有重新定稿", refused.json()["detail"])
+        self.assertEqual(state(), "machine")
+
     def test_confirm_lines_and_whole_page(self):
         session = self.ok("POST", "/api/projects/practice")
         page_id = session["pages"][0]["id"]

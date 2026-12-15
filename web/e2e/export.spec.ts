@@ -4,7 +4,7 @@
 // exports the pages at once, EPUB asks the reading direction, the destination can move, one page
 // goes through its own save dialog, and 整章校对's 导出整章… opens the sheet. Screens go to shots/.
 import { expect, test, type Page } from '@playwright/test';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
@@ -176,6 +176,49 @@ test('Ctrl+Alt+E: nine formats in three rows; the ring follows the pages; a chap
   await expect(sheet).toHaveCount(0);
   await expect(page.locator('.sb-message')).toHaveText(`已导出到「${stem} 导出」：${stem}.pdf`);
   await expect(page.locator('.sb-offer')).toHaveText('打开文件夹');
+});
+
+test('a plan for a folder left behind never shows up: the question names, and 替换 writes, the folder chosen', async ({ page }) => {
+  const { stem } = await practice(page, 'light');
+  const [a, b] = [path.join(DATA, '导出 e2e A'), path.join(DATA, '导出 e2e B')];
+  for (const [dir, text] of [[a, 'book A'], [b, 'book B']]) {
+    rmSync(dir, { force: true, recursive: true });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, `${stem}.cbz`), text);
+  }
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(3).click();
+  // A's plan is held up on its way; B is chosen and shown meanwhile.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/export/plan**', async (route) => {
+    const response = await route.fetch();
+    if (decodeURIComponent(route.request().url()).includes('导出 e2e A')) await held;
+    await route.fulfill({ response });
+  });
+  page.once('dialog', (dialog) => void dialog.accept(a));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  page.once('dialog', (dialog) => void dialog.accept(b));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  const shown = sheet.locator('.ex-dest .ex-path');
+  await expect(shown).toHaveAttribute('title', path.join(b, `${stem}.cbz`));
+  await sheet.locator('.dl').click();
+  const ask = sheet.getByRole('alertdialog', { name: '替换导出文件' });
+  await expect(ask.locator('.ex-path')).toHaveAttribute('title', path.join(b, `${stem}.cbz`));
+  // A's answer arrives late: nothing it says is shown, and 替换 still means B.
+  release();
+  await page.waitForTimeout(400);
+  await expect(shown).toHaveAttribute('title', path.join(b, `${stem}.cbz`));
+  await ask.getByRole('button', { name: '替换' }).click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  expect(readFileSync(path.join(a, `${stem}.cbz`), 'utf8')).toBe('book A');
+  expect(readFileSync(path.join(b, `${stem}.cbz`)).subarray(0, 2).toString()).toBe('PK');
+  await page.unroute('**/api/export/plan**');
+  await page.keyboard.press('Escape');
+  for (const dir of [a, b]) rmSync(dir, { force: true, recursive: true });
 });
 
 test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere; one page; from 整章校对 (night)', async ({ page }) => {

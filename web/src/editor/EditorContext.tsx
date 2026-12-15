@@ -888,6 +888,7 @@ function useEditorState() {
       }
       const { selectedId: id, detail: page } = live.current;
       let confirmedNow = false;
+      let fresh: Lines | undefined;
       if (id !== null) {
         const bubble = page?.bubbles.find((b) => b.id === id);
         if (bubble && !bubble.translation.trim()) {
@@ -901,25 +902,43 @@ function useEditorState() {
             id, text: text ?? seen?.translation ?? bubble.translation, source: seen?.source ?? bubble.source,
           }, target.page === null ? {} : { pageId: target.page });
           if (!result || !result.confirmed) {
-            if (!result) setFocusRequest({ field: 'translation', stamp: Date.now() });
+            if (!result) {
+              // Refused (the line changed elsewhere, say): the page is read again, so what it asks to
+              // look over is the line as it is now; anything typed here stays in its field.
+              if (target.page !== null && live.current.pageId === target.page) void loadPage(target.page, id);
+              setFocusRequest({ field: 'translation', stamp: Date.now() });
+            }
             return;
           }
           confirmedNow = true;
+          fresh = result.lines;
         }
       }
-      const { lines: l, pageId: p } = live.current;
-      const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), p, id, 1, { unfinished: true, wrap: true });
+      // The chapter as the service has it now (another window may have made lines final, or undone
+      // them, since this one last heard): the next line and the count left come from there.
+      if (!fresh) {
+        try {
+          const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
+          if (state.session) {
+            adoptState(state);
+            fresh = state.lines;
+          }
+        } catch {
+          // What this window knows is used instead.
+        }
+      }
+      const l = fresh ?? live.current.lines;
+      const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), live.current.pageId, id, 1,
+        { unfinished: true, wrap: true });
       if (!place) {
         say('整章的对白都已定稿。');
         return;
       }
       await goToLine(place[0], place[1], true);
-      // The chapter's list may not have caught up with the line just made final: it is not left.
-      const left = live.current.lines.lines
-        .filter(([pg, line, final]) => !final && !(confirmedNow && pg === target.page && line === id)).length;
+      const left = l.lines.filter(([, , final]) => !final).length;
       say(confirmedNow ? `已定稿。还有 ${left} 句没定稿，Ctrl+Z 可撤回刚才的定稿。` : `还有 ${left} 句没定稿。`);
     },
-    [drafts, edit, goToLine, say],
+    [adoptState, api, drafts, edit, goToLine, loadPage, say],
   );
 
   /** 本页机器草稿全部定稿: what is typed is saved first, and the request names the machine drafts the
@@ -1546,8 +1565,10 @@ function useEditorState() {
         op: 'confirmAs', id: target.id, language, text: seen.translation, source: seen.source,
       });
       if (result) setConfirmAsFor(null);
+      // Refused (changed elsewhere): the line is read again, and the sheet shows it as it is now.
+      else if (live.current.pageId === target.pageId) void loadPage(target.pageId, target.id);
     },
-    [drafts, post, say],
+    [drafts, loadPage, post, say],
   );
 
   /** fallback_ink: a generated lettering layer back to local lettering. */

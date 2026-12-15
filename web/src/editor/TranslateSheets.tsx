@@ -43,7 +43,7 @@ let textOnlyChosen = false;
 const draftOf = ({ language, tier, channel, endpoint, model, imageEndpoint, imageModel, remember, textOnly }: Form): Draft =>
   ({ language, tier, channel, endpoint, model, imageEndpoint, imageModel, remember, textOnly });
 
-type Step = { kind: 'settings' } | { kind: 'exchange'; plan: TranslatePlan } | { kind: 'preview'; planId: string; back: Step };
+type Step = { kind: 'settings' } | { kind: 'exchange'; plan: TranslatePlan } | { kind: 'preview'; plan: TranslatePlan; back: Step };
 
 const DEPTH: Record<TierKey, number> = { quick: 1, standard: 2, fine: 3, generative: 0 };
 const TITLES: Record<TranslateScope, string> = {
@@ -201,16 +201,22 @@ export function TranslateFlow() {
     const t = wb.translate;
     if (!held || t.running || t.token !== held.token) return;
     const written = !t.error && !t.stopped && (t.total ?? 0) > 0 && t.done === t.total;
+    // Batches are written in order and a run ends at the first one refused: the first ``done`` are in
+    // the chapter (let go of), the rest are kept, each under its own prompt.
+    const saved = written ? held.prompts.length : Math.max(0, Math.min(held.prompts.length, t.done ?? 0));
     setKept((before) => {
       const next = new Map(before);
       held.prompts.forEach((prompt, i) => {
-        if (written || !held.replies[i]?.trim()) next.delete(prompt);
+        if (i < saved || !held.replies[i]?.trim()) next.delete(prompt);
         else next.set(prompt, held.replies[i]);
       });
       return next;
     });
     setHeld(null);
-    if (!written) wb.say('WorkBuddy 的回复没能全部用上，已保留：再次选择 WorkBuddy 翻译时，原文和提示没变的批次会自动填回，核对后再用。', 'warn', 15000);
+    if (!written) {
+      wb.say(`${saved ? `WorkBuddy 的回复已写入 ${saved} 批，其余` : 'WorkBuddy 的回复'}没能全部用上，已保留：`
+        + '再次选择 WorkBuddy 翻译时，原文和提示没变的批次会自动填回，核对后再用。', 'warn', 15000);
+    }
   }, [held, wb]);
   const forget = useCallback((prompts: string[]) => setKept((before) => {
     const next = new Map(before);
@@ -314,7 +320,8 @@ export function TranslateFlow() {
       kept={kept} onForget={forget} />;
   }
   if (step.kind === 'preview') {
-    return <PreviewSheet planId={step.planId} pictures={plan?.pictures ?? 0} onBack={() => setStep(step.back)} />;
+    // One plan throughout: its id names what is shown, its count of pictures says what is said about them.
+    return <PreviewSheet planId={step.plan.planId!} pictures={step.plan.pictures ?? 0} onBack={() => setStep(step.back)} />;
   }
 
   const set = (patch: Partial<Form>) => setForm((f) => (f ? { ...f, ...patch } : f));
@@ -340,8 +347,9 @@ export function TranslateFlow() {
       wide
       footer={
         <>
-          <button type="button" className="btn btn-quiet btn-sm mr-auto" disabled={!plan?.preview || !plan.planId}
-            onClick={() => plan?.planId && setStep({ kind: 'preview', planId: plan.planId, back: { kind: 'settings' } })}>
+          {/* Like the main button: a plan made for settings changed since is not shown as what goes out. */}
+          <button type="button" className="btn btn-quiet btn-sm mr-auto" disabled={busy || sending || !plan?.preview || !plan.planId}
+            onClick={() => plan?.planId && !busy && setStep({ kind: 'preview', plan, back: { kind: 'settings' } })}>
             <Icon name="eye" size={13} />
             预览发送内容
           </button>
