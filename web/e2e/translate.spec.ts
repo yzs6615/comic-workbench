@@ -109,6 +109,11 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await model.stop();
+  // The practice chapters opened here would push the sample projects off the home page's
+  // eight-line recent list: they are put back on top, as the files after this one expect.
+  for (const name of ['排练场的两句对白', '排练场（校对稿）', '修锁铺的一天', '义演之夜', '第42话 雨夜的约定']) {
+    await api('POST', '/api/projects/open', { path: path.join(DATA, 'projects', `${name}.comicproj`) });
+  }
   await api('POST', '/api/session/close');
   for (const name of readdirSync(path.join(DATA, 'projects'))) {
     if (!before.has(name) && name.startsWith('初次练习')) rmSync(path.join(DATA, 'projects', name), { force: true, recursive: true });
@@ -238,9 +243,32 @@ test('WorkBuddy replies a run could not write come back only into batches whose 
   expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
   // Opened again: the batch's prompt now carries the new source, so the old reply is not put back.
   ex = await exchange();
-  await expect(ex.locator('.wb-status')).toContainText('原文或提示已经改过，上次的回复没有填回');
+  await expect(ex.locator('.wb-status')).toContainText('原文或提示已经改过，或已经写入），没有填回');
   await expect(ex.locator('.wb-reply')).toHaveValue('');
   await expect(ex.getByRole('button', { name: '使用全部译文' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(ex).toBeHidden();
+
+  // The source put back as it was: the prompt is the same again, and the reply comes back.
+  await updateLine(pageId, lines[0].id, { source: lines[0].source });
+  ex = await exchange();
+  const reply = answer(lines.map((b) => b.id));
+  await expect(ex.locator('.wb-reply')).toHaveValue(reply);
+  await expect(ex.locator('.wb-status')).toContainText('已填回 1 批上次没能写入的回复');
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  // An edited reply loses its old 就绪 at once, before any new check answers.
+  await ex.locator('.wb-reply').fill('bad');
+  await expect(ex.getByRole('button', { name: '使用全部译文' })).toBeDisabled();
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 0 / 1 批');
+  await ex.locator('.wb-reply').fill(reply);
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  // Given up (放弃) here: it does not come back the next time.
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '放弃' }).click();
+  await expect(ex).toBeHidden();
+  ex = await exchange();
+  await expect(ex.locator('.wb-reply')).toHaveValue('');
+  await expect(ex.locator('.wb-status')).not.toContainText('已填回');
 });
 
 test('a channel changed while 发送 is being checked sends nothing: the old plan is not started', async ({ page }) => {
@@ -283,6 +311,44 @@ test('a channel changed while 发送 is being checked sends nothing: the old pla
   expect(model.seen.length).toBe(asked);
   expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
   await expect(sheet).toBeVisible();
+  await page.unroute('**/api/translate/plan');
+});
+
+test('the main button waits for the settings just changed: it never does what an older label said', async ({ page }) => {
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  const unfold = sheet.getByRole('button', { name: /更改设置/ });
+  if (await unfold.isVisible()) await unfold.click();
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  await sheet.getByRole('button', { name: /服务商/ }).click();
+  await page.getByRole('menu', { name: '选择模型服务' }).getByRole('menuitemcheckbox', { name: /自定义 API/ }).click();
+  await sheet.getByLabel('服务地址').fill(endpoint);
+  await sheet.getByLabel('模型', { exact: true }).fill('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  await sheet.getByRole('tab', { name: 'WorkBuddy 对话' }).click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  // Back to the API, its plan held up: the button does not keep the WorkBuddy label meanwhile.
+  const asked = model.seen.length;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/translate/plan', async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('正在更新…');
+  await expect(sheet.locator('.tr-ok')).toBeDisabled();
+  await sheet.locator('.tr-ok').click({ force: true });
+  release();
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  await page.waitForTimeout(400);
+  expect(model.seen.length).toBe(asked);
+  expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
   await page.unroute('**/api/translate/plan');
 });
 

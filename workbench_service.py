@@ -15,7 +15,7 @@ from dialogue_service import (
 from region_groups import merge_regions_with_undo, split_region_with_undo
 from storage import Bubble, Project
 from undo_store import UndoManager, UndoOutcome
-from workflow_service import PendingContinuation, WorkflowSnapshot, compute_workflow_state
+from workflow_service import PendingContinuation, WorkflowSnapshot, compute_workflow_state, output_signature
 
 
 class ChapterSession:
@@ -26,8 +26,9 @@ class ChapterSession:
         self.undo_manager = UndoManager(max_steps=max_undo_steps)
         self.continuation = PendingContinuation()
         self.last_output: Path | None = None
-        # The files the last export wrote: if one is gone, the chapter is no longer 已导出.
-        self.output_files: tuple[Path, ...] = ()
+        # The files the last export wrote, each with its signature: if one is gone or another file
+        # stands in its place, the chapter is no longer 已导出.
+        self.output_files: tuple[tuple[Path, str | None], ...] = ()
         self.output_revision: tuple[int, int] | None = None
         self._active_batch_id: int | None = None
 
@@ -61,7 +62,7 @@ class ChapterSession:
     def mark_exported(self, output_folder: Path, revision: tuple[int, int] | None = None, files=()):
         self.last_output = Path(output_folder)
         self.output_revision = self.project.edit_revision() if revision is None else revision
-        self.output_files = tuple(Path(f) for f in files)
+        self.output_files = tuple((Path(f), output_signature(f)) for f in files)
 
     def undo(self) -> UndoOutcome | None:
         return self.undo_manager.undo(self.project)

@@ -365,6 +365,62 @@ test('a reader left before its chapter arrived lets go of only that opening, nev
   await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': other.reading });
 });
 
+test('an open held up on its way, from a reader left since, never replaces one opened later elsewhere', async ({ page }) => {
+  const book = await shelfTab(page, 'light');
+  const closes: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/api/reader/close')) closes.push(request.headers()['x-reading-id'] ?? '');
+  });
+  // This window's open does not reach the service until released.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/reader/open', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.reader')).toBeVisible();
+  await page.locator('.tb-crumb').getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  // Another window opens the chapter meanwhile; then the old request arrives.
+  const other = await api<{ reading: string; pages: { id: number }[] }>('POST', '/api/reader/open', { bookId, sent: Date.now() });
+  const late = page.waitForResponse('**/api/reader/open');
+  release();
+  expect((await late).status()).toBe(409);
+  await page.waitForTimeout(300);
+  const read = await apiResponse('GET', `/api/reader/pages/${other.pages[0].id}`, undefined, undefined, { 'X-Reading-Id': other.reading });
+  expect(read.status).toBe(200);                               // the other window's chapter stays open
+  expect(closes).toEqual([]);
+  await expect(page.locator('.sb-message')).not.toContainText('这次打开没有生效');   // nothing to say here
+  await page.unroute('**/api/reader/open');
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': other.reading });
+});
+
+test('leaving the reader within 220ms of turning a page still writes the page turned to', async ({ page }) => {
+  // Resume at the chapter of many pages, on its first page, read page by page.
+  const shelf = await api<Shelf>('GET', '/api/shelf');
+  const long = shelf.books.find((b) => b.id === bookId)!.chapters.find((c) => c.title.includes('雨夜'))!;
+  const set = await api<{ reading: string; pages: { id: number }[] }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  await api('POST', '/api/reader/progress', { chapterId: long.id, pageId: set.pages[0].id, offset: 0, mode: 'paged' },
+    undefined, { 'X-Reading-Id': set.reading });
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': set.reading });
+  const book = await shelfTab(page, 'light');
+  const opened = page.waitForResponse('**/api/reader/open');
+  await book.locator('.row-resume').click();
+  const d = await (await opened).json() as { pages: { id: number }[]; position: { pageId: number } | null };
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(500);                              // the place it opened at is written
+  const start = Math.max(0, d.pages.findIndex((p) => p.id === d.position?.pageId));
+  const forward = start + 1 < d.pages.length;
+  await page.keyboard.press(forward ? 'ArrowRight' : 'ArrowLeft');
+  await page.locator('.tb-crumb').getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await page.waitForTimeout(500);
+  const again = await api<{ reading: string; position: { pageId: number } | null }>('POST', '/api/reader/open', { bookId, sent: Date.now() });
+  expect(again.position?.pageId).toBe(d.pages[forward ? start + 1 : start - 1].id);
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

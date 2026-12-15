@@ -483,7 +483,13 @@ function ConfirmAsSheet() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   if (!bubble) return null;
-  const close = () => ed.setConfirmAsFor(null);
+  // Once 定稿 is pressed it goes through (after the line is saved): no way out mid-way that would
+  // look like a cancel while the request still goes out.
+  const close = () => {
+    if (!saving) ed.setConfirmAsFor(null);
+  };
+  // The wording made final is the one on screen: a typed one, not yet saved, included.
+  const shown = ed.drafts.view(target.pageId, bubble).words.translation;
   const language = typed.trim() || value;
   const save = async () => {
     if (!language || saving) return;
@@ -493,10 +499,10 @@ function ConfirmAsSheet() {
   };
   return (
     <Sheet eyebrow={<Eyebrow no="03" zh="對白" en="CONFIRM" />} title="定稿并指定语言"
-      detail="确认后，这句可作为同语言翻译的用词参考。" onClose={close}
+      detail="确认后，这句可作为同语言翻译的用词参考。" onClose={saving ? undefined : close}
       footer={
         <>
-          <button type="button" className="btn btn-quiet" onClick={close}>取消</button>
+          <button type="button" className="btn btn-quiet" disabled={saving} onClick={close}>取消</button>
           <button type="button" className="btn btn-primary" disabled={!language || saving} onClick={() => void save()}>
             {saving ? '正在定稿…' : '定稿'}
           </button>
@@ -505,7 +511,7 @@ function ConfirmAsSheet() {
     >
       <blockquote className="ca-line">
         <span className="ca-no num">{String(bubble.index).padStart(2, '0')}</span>
-        <span>{bubble.translation}</span>
+        <span>{shown}</span>
       </blockquote>
       <div className="ca-languages" role="radiogroup" aria-label="译文语言">
         {languages.map((l) => (

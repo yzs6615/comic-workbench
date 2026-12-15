@@ -325,6 +325,8 @@ class ReadBody(BaseModel):
 class ReaderOpenBody(BaseModel):
     bookId: int
     chapterId: int | None = None
+    # When the page asked (its clock, ms): an open asked before the one open now never replaces it.
+    sent: float | None = None
 
 
 class ReaderGoBody(BaseModel):
@@ -336,6 +338,8 @@ class ReaderProgressBody(BaseModel):
     pageId: int
     offset: float = Field(ge=0, le=1)
     mode: str = Field(pattern="^(paged|continuous)$")
+    # Counts up with each place sent: one overtaken on the way by a later place is not written.
+    seq: int | None = None
 
 
 class BookmarkBody(BaseModel):
@@ -1050,7 +1054,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
 
     @app.post("/api/reader/open")
     async def reader_open(body: ReaderOpenBody):
-        return await core.call(reader.open, body.bookId, body.chapterId)
+        return await core.call(reader.open, body.bookId, body.chapterId, body.sent)
 
     # Everything asked of the open chapter names the opening it was made for (X-Reading-Id, or ?r=
     # for an <img>), checked in the core thread right before it runs: see Reader.within.
@@ -1083,9 +1087,9 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.post("/api/reader/progress")
     async def reader_progress(body: ReaderProgressBody, reading: str = Reading):
         # Where this opening stopped: a window left on a chapter opened again since writes nothing.
-        await core.call(reader.within, reading, reader.save_progress, body.chapterId, body.pageId,
-                        body.offset, body.mode)
-        return {"ok": True}
+        saved = await core.call(reader.within, reading, reader.save_progress, body.chapterId, body.pageId,
+                                body.offset, body.mode, body.seq)
+        return {"ok": True, "saved": saved}
 
     @app.post("/api/reader/bookmarks")
     async def reader_bookmark(body: BookmarkBody, reading: str = Reading):

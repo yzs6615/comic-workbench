@@ -583,6 +583,7 @@ test('本页机器草稿全部定稿 makes final only the drafts seen when chose
   await page.keyboard.press('Control+Enter');
   await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
   await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(two.id));
+  await expect(page.locator('.sb-message')).toContainText('已定稿。还有 1 句没定稿');   // the line just made final is not counted
   // Line 2 rewritten by hand; its save is held up on its way.
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -608,6 +609,59 @@ test('本页机器草稿全部定稿 makes final only the drafts seen when chose
   expect((await detail()).bubbles[0].state).toBe('machine');
   expect(sent).not.toContain('confirmPage');
   await expect(page.locator('.sb-message')).toContainText('这次没有定稿');
+});
+
+/** Holds this page's saves of one field until released; returns the release. */
+async function holdSaves(page: Page, field: 'source' | 'translation') {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op === 'update' && body.fields && field in body.fields) await held;
+    await route.continue();
+  });
+  return () => release();
+}
+
+test('Ctrl+Enter on the canvas makes final the wording seen at the press, not one saved elsewhere meanwhile', async ({ page }) => {
+  await practice(page);
+  const [one] = (await detail()).bubbles;
+  // The source is corrected, the field left for the canvas; that save is held up.
+  const release = await holdSaves(page, 'source');
+  await page.locator('#f-source').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await page.keyboard.press('Escape');
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Enter');
+  // Meanwhile another window saves a new translation of the line.
+  await updateLine((await detail()).page.id, one.id, { translation: '别处的新译文' });
+  release();
+  await expect.poll(async () => (await detail()).bubbles[0].source).toBe(`${one.source}！`);
+  await page.waitForTimeout(600);
+  const now = (await detail()).bubbles[0];
+  expect(now.translation).toBe('别处的新译文');
+  expect(now.state).not.toBe('confirmed');                     // never seen here: not made final
+});
+
+test('定稿并指定语言 cannot be cancelled once pressed: it waits for the save, then makes final what it showed', async ({ page }) => {
+  await practice(page);
+  const [one] = (await detail()).bubbles;
+  const release = await holdSaves(page, 'translation');
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^翻译/ }).click();
+  await page.getByRole('menu', { name: '翻译' }).locator('[role^="menuitem"]').filter({ hasText: /^定稿并指定语言/ }).click();
+  const sheet = page.getByRole('dialog', { name: '定稿并指定语言' });
+  await expect(sheet.locator('.ca-line')).toContainText(`${one.translation}！`);   // the typed wording, as seen
+  await sheet.getByRole('button', { name: '定稿' }).click();
+  await expect(sheet.getByRole('button', { name: '取消' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeVisible();
+  release();
+  await expect(sheet).toBeHidden();
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  expect((await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
 });
 
 for (const [width, height] of [[1280, 720], [1152, 720], [1024, 700]] as const) {

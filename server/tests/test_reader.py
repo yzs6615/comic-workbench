@@ -326,5 +326,29 @@ class ReaderTest(unittest.TestCase):
         self.ok("POST", "/api/reader/close", params={"all": 1}, headers={"X-Reading-Id": ""})
         self.refused("GET", f"/api/reader/pages/{page['id']}", 404, "请从书架重新打开")
 
+    def test_an_open_asked_earlier_never_replaces_a_later_one_and_places_keep_their_order(self):
+        book, _paths = self.book("次序第1话", "次序第2话")
+        later = self.ok("POST", "/api/reader/open", json={"bookId": book, "sent": 2000})
+        b = self.reading
+        # An open asked before it (held up on its way) arrives after: refused, B stays open.
+        self.refused("POST", "/api/reader/open", 409, "这次打开没有生效", json={"bookId": book, "sent": 1000})
+        self.assertEqual(self.api("GET", f"/api/reader/pages/{later['pages'][0]['id']}",
+                                  headers={"X-Reading-Id": b}).status_code, 200)
+        # One asked after it opens as before.
+        self.ok("POST", "/api/reader/open", json={"bookId": book, "sent": 3000})
+        c = self.reading
+        self.assertNotEqual(b, c)
+        chapter, pages = later["chapter"]["id"], later["pages"]
+
+        def place(seq, offset):
+            return self.ok("POST", "/api/reader/progress", headers={"X-Reading-Id": c}, json={
+                "chapterId": chapter, "pageId": pages[0]["id"], "offset": offset, "mode": "paged", "seq": seq})
+        self.assertTrue(place(2, 0.5)["saved"])
+        self.assertFalse(place(1, 0.1)["saved"])          # sent before, arrived after: not written over it
+        self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": c})
+        again = self.ok("POST", "/api/reader/open", json={"bookId": book, "chapterId": chapter})
+        self.assertEqual(again["position"]["offset"], 0.5)
+        self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": self.reading})
+
 if __name__ == "__main__":
     unittest.main()

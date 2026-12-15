@@ -4,7 +4,7 @@
 // exports the pages at once, EPUB asks the reading direction, the destination can move, one page
 // goes through its own save dialog, and 整章校对's 导出整章… opens the sheet. Screens go to shots/.
 import { expect, test, type Page } from '@playwright/test';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
@@ -14,7 +14,7 @@ const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 const ELSEWHERE = path.join(DATA, '交付 e2e');
 
 interface State { session: { path: string; name: string; pages: { id: number }[]; workflow: { exportUpToDate: boolean } } }
-interface Detail { page: { id: number }; bubbles: { id: number; state: string; translation: string }[] }
+interface Detail { page: { id: number }; bubbles: { id: number; state: string; source: string; translation: string }[] }
 
 /** The practice chapter, both speakers named and every line final: nothing left but exporting. */
 async function practice(page: Page, theme: 'light' | 'dark') {
@@ -26,9 +26,10 @@ async function practice(page: Page, theme: 'light' | 'dark') {
     await updateLine(d.page.id, b.id, { speaker: '阿明', listener: '小林' });
   }
   const drafts = await api<Detail>('GET', `/api/session/pages/${d.page.id}`);
-  const shown = Object.fromEntries(drafts.bubbles.filter((b) => b.state === 'machine' && b.translation.trim())
-    .map((b) => [String(b.id), b.translation]));
-  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id, drafts: shown });
+  const machine = drafts.bubbles.filter((b) => b.state === 'machine' && b.translation.trim());
+  const shown = Object.fromEntries(machine.map((b) => [String(b.id), b.translation]));
+  const sources = Object.fromEntries(machine.map((b) => [String(b.id), b.source]));
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id, drafts: shown, sources });
   await openWorkbench(page);
   await page.locator('.cv-page').waitFor();
   const project = s.session.path;
@@ -144,9 +145,36 @@ test('Ctrl+Alt+E: nine formats in three rows; the ring follows the pages; a chap
   await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
   expect(readFileSync(book).subarray(0, 2).toString()).toBe('PK');
 
+  // A question overtaken by another format before it was ready is dropped: 替换 answers only the
+  // question shown, about the format chosen now, and never the earlier one.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/export/plan**', async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await cards.nth(3).focus();
+  await page.keyboard.press('Enter');                       // the CBZ is there: a question on its way
+  await page.keyboard.press('Enter');                       // pressed twice: still one question
+  await page.keyboard.press('ArrowRight');                  // PDF chosen before it arrives
+  await expect(cards.nth(4)).toHaveAttribute('aria-checked', 'true');
+  release();
+  await page.unroute('**/api/export/plan**');
+  await page.waitForTimeout(400);
+  await expect(ask).toHaveCount(0);
+  const pdf = path.join(folder, `${stem}.pdf`);
+  const [cbzAt, pdfAt] = [statSync(book).mtimeMs, statSync(pdf).mtimeMs];
+  await page.keyboard.press('Enter');
+  await expect(ask).toContainText(`「${stem}.pdf」已经存在，要替换它吗？`);
+  await ask.getByRole('button', { name: '替换' }).click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  expect(statSync(book).mtimeMs).toBe(cbzAt);
+  expect(statSync(pdf).mtimeMs).not.toBe(pdfAt);
+
   await page.keyboard.press('Escape');
   await expect(sheet).toHaveCount(0);
-  await expect(page.locator('.sb-message')).toHaveText(`已导出到「${stem} 导出」：${stem}.cbz`);
+  await expect(page.locator('.sb-message')).toHaveText(`已导出到「${stem} 导出」：${stem}.pdf`);
   await expect(page.locator('.sb-offer')).toHaveText('打开文件夹');
 });
 

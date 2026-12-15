@@ -85,6 +85,20 @@ def _same_wording(region, body):
         raise ValueError(CHANGED_WORDING)
 
 
+MISSING_SOURCE = "请求没有说明审阅的是哪一版原文，没有定稿。请刷新页面后再试。"
+CHANGED_SOURCE = "这句的原文已经在别处改过，现在的译文对应的可能不是你看到的原文，没有定稿。请看过现在的原文和译文再定稿。"
+
+
+def _same_source(region, body):
+    """Making a line final acts on the source and translation reviewed together: refused when the
+    request names no source, or one the line no longer holds (changed elsewhere, translation kept)."""
+    shown = body.get("source")
+    if not isinstance(shown, str):
+        raise ValueError(MISSING_SOURCE)
+    if shown != region.source:
+        raise ValueError(CHANGED_SOURCE)
+
+
 MISSING_CHECK = "没有说明采用的是哪一条原文疑点建议，没有改动原文。请刷新页面后再试。"
 CHANGED_CHECK = ("这条原文疑点已经变了（原文在别处改过，或有了新的建议），没有采用。"
                  "页面已更新，请看过现在的建议再选。")
@@ -620,6 +634,7 @@ class Editor:
         if isinstance(body.get("text"), str) and body["text"] != region.translation:
             raise ValueError("这句的新译文还没有保存成功，没有定稿。请先处理保存提示，再按 Ctrl+Enter。")
         _same_wording(region, body)
+        _same_source(region, body)
         if not region.translation.strip():
             raise Notice("这句还没有译文，写好后再定稿。")
         count = self._confirm_lines(page_id, [region], "定稿", region.id)
@@ -630,10 +645,16 @@ class Editor:
         page now holds any other set or wording (a translation landed meanwhile, a line changed
         elsewhere), nothing is made final, so no wording is made final unseen."""
         shown = body.get("drafts")
-        if not isinstance(shown, dict) or not all(isinstance(text, str) for text in shown.values()):
+        sources = body.get("sources")
+        if (not isinstance(shown, dict) or not all(isinstance(text, str) for text in shown.values())
+                or not isinstance(sources, dict) or not all(isinstance(text, str) for text in sources.values())):
             raise ValueError(MISSING_DRAFTS)
         drafts = [b for b in self.project.bubbles(page_id) if b.translation.strip() and b.translation_state == "machine"]
         if {str(b.id): b.translation for b in drafts} != {str(key): text for key, text in shown.items()}:
+            raise ValueError(CHANGED_DRAFTS)
+        # Each draft with the source it was read against: one whose source changed elsewhere (its
+        # translation kept) is not made final unseen.
+        if {str(b.id): b.source for b in drafts} != {str(key): text for key, text in sources.items()}:
             raise ValueError(CHANGED_DRAFTS)
         count = self._confirm_lines(page_id, drafts, "本页全部定稿", body.get("id")) if drafts else 0
         return Result(body.get("id"), f"本页 {count} 句机器草稿已定稿。Ctrl+Z 可撤回。" if count
@@ -643,6 +664,7 @@ class Editor:
         """confirm_translation (定稿并指定语言…): final, in the language named; undone like 定稿."""
         region = self._bubble(page_id, body.get("id"))
         _same_wording(region, body)
+        _same_source(region, body)
         if not region.translation.strip():
             raise Notice("这句还没有译文，写好后再定稿。")
         language = str(body.get("language") or "").strip()

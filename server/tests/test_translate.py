@@ -262,6 +262,28 @@ class TranslateTest(unittest.TestCase):
         self.assertFalse(self.plan(scope="chapter")["okEnabled"])
         self.assertEqual(self.plan(scope="chapter", redo=True)["targets"], 3)
 
+    def test_a_workbuddy_run_refused_at_its_second_batch_counts_the_first_one_saved(self):
+        ids = self.chapter()
+        plan = self.plan(scope="chapter", tier="quick", channel="workbuddy")
+        replies = [json.dumps(answer(ids[0]), ensure_ascii=False), json.dumps(answer(ids[1]), ensure_ascii=False)]
+        # The chapter changes once the first batch is saved: the second batch's check refuses it.
+        import translation_jobs
+        real, calls = translation_jobs.build_requests, []
+
+        def build(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 2:                    # the first batch is checked twice (before and as it saves)
+                raise ValueError("工程中的上下文已变化，请重新发起翻译。")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(translation_jobs, "build_requests", side_effect=build):
+            self.ok("POST", "/api/translate/start", json={"planId": plan["planId"], "replies": replies})
+            state = self.wait()
+        self.assertTrue(state["error"])
+        self.assertIn("已保存 1/3 处译文", state["detail"])
+        self.assertEqual((state["done"], state["total"]), (1, 2))              # the batch saved is counted
+        self.assertEqual(state["linesDone"], 1)
+
     def test_api_run_saves_each_batch_blocks_edits_and_stops_between_batches(self):
         ids = self.chapter()
         self.server.delay = 0.6

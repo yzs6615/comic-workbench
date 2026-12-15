@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import unittest
 from dataclasses import replace
@@ -195,6 +196,17 @@ class ExportTest(unittest.TestCase):
         self.assertIn(f"上次导出到「{folder.name}」，现在找不到这个文件夹了", output["message"])
         self.assertEqual(self.state()["task"]["title"], "导出的成品找不到了")
         away.rename(folder)
+        self.assertTrue(self.state()["exportUpToDate"])
+
+        # An older copy put back under an exported name: the folder is complete, but that file is not
+        # what this export wrote, so the chapter is not 已导出 (it says the file was replaced).
+        old_copy = self.root / f"旧版-{time.monotonic_ns()}.png"
+        old_copy.write_bytes((folder / "02.png").read_bytes() + b"old")
+        os.replace(old_copy, folder / "02.png")
+        workflow = self.state()
+        self.assertFalse(workflow["exportUpToDate"])
+        self.assertEqual((workflow["task"]["title"], workflow["task"]["action"]), ("导出的成品被换过了", "export"))
+        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".png", "replace": True}))
         self.assertTrue(self.state()["exportUpToDate"])
 
         # An edit after the export: the files no longer match, the step goes out again.

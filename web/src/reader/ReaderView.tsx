@@ -142,18 +142,28 @@ export function ReaderView() {
 
   const saved = useRef('');
   const saveTimer = useRef(0);
-  const saveNow = useCallback(async () => {
-    window.clearTimeout(saveTimer.current);
+  /** The place last shown, kept as it settles: what leaving writes once the page itself is gone. */
+  const shownAt = useRef<{ chapterId: number; pageId: number; offset: number; mode: ReadingMode } | null>(null);
+  /** Counts the places sent: the service writes none over a later one that arrived first. */
+  const sent = useRef(0);
+  const placeNow = useCallback(() => {
     const { data: d, layout: lay, mode: m, box: b } = live.current;
     const el = scroller.current;
-    if (!d?.chapter || !d.pages.length || !el || !b.w || pending.current) return;
+    if (!d?.chapter || !d.pages.length || !el || !b.w || pending.current) return null;
     const [i, offset] = positionOf(lay, el.scrollTop);
-    const body = { chapterId: d.chapter.id, pageId: d.pages[i].id, offset, mode: m };
+    return { chapterId: d.chapter.id, pageId: d.pages[i].id, offset, mode: m };
+  }, []);
+  const saveNow = useCallback(async () => {
+    window.clearTimeout(saveTimer.current);
+    // Read from the page while it is there; when it is being left (no page any more), the place it
+    // last showed: leaving within the 220ms never loses where reading stopped.
+    const body = scroller.current ? placeNow() : shownAt.current;
+    if (!body) return;
     const key = JSON.stringify(body);
     if (key === saved.current) return;
     saved.current = key;
     try {
-      await api('POST', '/api/reader/progress', body, { reading: readingRef.current });
+      await api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading: readingRef.current });
     } catch (error) {
       saved.current = '';
       wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
@@ -165,9 +175,10 @@ export function ReaderView() {
     if (!el || pending.current) return;
     const [page] = positionOf(live.current.layout, el.scrollTop);
     setView((v) => (v.top === el.scrollTop && v.page === page ? v : { top: el.scrollTop, page }));
+    shownAt.current = placeNow() ?? shownAt.current;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => void saveNow(), SAVE_MS);
-  }, [saveNow]);
+  }, [placeNow, saveNow]);
 
   // Positions wait for the window's size; then each layout lands where it was asked to.
   useLayoutEffect(() => {
@@ -233,6 +244,7 @@ export function ReaderView() {
           offset = 0;
         }
         saved.current = '';
+        shownAt.current = null;
         readingRef.current = d.reading;
         setData(d);
         setDetails({});
@@ -244,6 +256,8 @@ export function ReaderView() {
         setJump((n) => n + 1);
         requestAnimationFrame(focusArea);
       } catch (error) {
+        // Left meanwhile: nothing here to tell (an open overtaken by one in another window, say).
+        if (gone.current) return;
         fail(error);
         if (error instanceof ApiError && error.status === 404) wbRef.current.closeReader();
       } finally {
@@ -255,7 +269,9 @@ export function ReaderView() {
 
   useEffect(() => {
     if (!request) return;
-    void load(() => api<ReaderData>('POST', '/api/reader/open', { bookId: request.bookId, chapterId: request.chapterId }));
+    // When it was asked: an open held up on its way never replaces one asked later (another window).
+    const asked = Date.now();
+    void load(() => api<ReaderData>('POST', '/api/reader/open', { bookId: request.bookId, chapterId: request.chapterId, sent: asked }));
     wb.say(HINT, 'info', 6000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.stamp]);

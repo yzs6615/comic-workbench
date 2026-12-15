@@ -72,6 +72,15 @@ interface Run {
 }
 const IDLE: Run = { state: 'idle', done: 0, total: 0, message: '', result: null, instant: false };
 
+/** A question about replacing a chapter file that is already there. */
+interface Ask {
+  text: string;
+  folder: string;
+  extension: string;
+  /** The file as it was when asked (ExportFormat.seen). */
+  seen: string;
+}
+
 export function ExportSheet() {
   const wb = useWorkbench();
   const ed = useEditor();
@@ -82,9 +91,11 @@ export function ExportSheet() {
   const [extension, setExtension] = useState(request.extension ?? '.png');
   const [direction, setDirection] = useState('auto');
   const [run, setRun] = useState<Run>(IDLE);
-  const [ask, setAsk] = useState<string | null>(null);
-  /** The chapter file as it was when 替换 was asked about (the plan's ``seen``). */
-  const askedSeen = useRef('');
+  /** The question about replacing one file: 替换 agrees to exactly this file, in this folder and
+   *  format, as it was when asked (the plan's ``seen``), and to nothing else. */
+  const [ask, setAsk] = useState<Ask | null>(null);
+  /** Counts questions: a newer one, or a change of format or folder, makes an older one moot. */
+  const asking = useRef(0);
   const [error, setError] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const live = useRef({ wb, ed });
@@ -117,32 +128,47 @@ export function ExportSheet() {
     if (!loading) ed.setExporting(null);
   };
 
+  const dropAsk = () => {
+    asking.current += 1;
+    setAsk(null);
+  };
+
   const choose = (next: string) => {
     setExtension(next);
-    setAsk(null);
+    dropAsk();
     setError('');
     if (!loading) setRun({ ...IDLE, instant: keyedLast() });
   };
 
-  /** Ask about replacing the chapter file, as it is now: 替换 replaces only that file. */
-  const askReplace = async (text: string) => {
-    const fresh = await load(folder);
-    const now = fresh?.formats.find((f) => f.extension === extension);
+  /** Ask about replacing the chapter file, as it is now: 替换 replaces only that file. Answers
+   *  whether there is nothing to ask about (the file is gone); a question overtaken meanwhile (another
+   *  click, another format or folder) is dropped without being shown. */
+  const askReplace = async (text: string, where: string, kind: string) => {
+    const mine = ++asking.current;
+    const fresh = await load(where);
+    if (mine !== asking.current) return true;
+    const now = fresh?.formats.find((f) => f.extension === kind);
     if (now && !now.exists) return false;
-    askedSeen.current = now?.seen ?? '';
-    setAsk(text);
+    setAsk({ text, folder: where, extension: kind, seen: now?.seen ?? '' });
     return true;
   };
 
-  /** export_to: a chapter file that is already there is replaced only after asking. ``seen``: the
-   *  file that was there when asked; one that appeared or changed since is never replaced. */
-  const start = async (replace = false, seen = '') => {
+  /** export_to: a chapter file that is already there is replaced only after asking. ``agreed``: the
+   *  question 替换 answered; a file that appeared or changed since is never replaced, and an answer
+   *  about another format or folder than the one chosen now replaces nothing. */
+  const start = async (agreed: Ask | null = null) => {
     if (!plan || !format || loading) return;
+    if (agreed && (agreed.extension !== extension || agreed.folder !== folder)) {
+      dropAsk();
+      return;
+    }
+    const replace = agreed !== null;
+    const seen = agreed?.seen ?? '';
     const keyed = keyedLast();
     if (!format.perPage && format.exists && !replace) {
-      if (await askReplace(`「${baseName(format.target)}」已经存在，要替换它吗？`)) return;
+      if (await askReplace(`「${baseName(format.target)}」已经存在，要替换它吗？`, folder, extension)) return;
     }
-    setAsk(null);
+    dropAsk();
     setError('');
     setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在保存修改…', result: null, instant: keyed });
     // What is typed is saved first; a change that cannot be saved stops the export (it is shown).
@@ -165,7 +191,7 @@ export function ExportSheet() {
       const text = failure instanceof Error ? failure.message : String(failure);
       setRun(IDLE);
       if (text.includes('要替换')) {
-        if (!(await askReplace(text))) setError(text);
+        if (!(await askReplace(text, folder, extension))) setError(text);
       } else setError(text);
     }
   };
@@ -188,7 +214,7 @@ export function ExportSheet() {
     const chosen = await shell.pickFolder('请输入导出位置的完整路径：');
     if (!chosen) return;
     setRun(IDLE);
-    setAsk(null);
+    dropAsk();
     setFolder(chosen);
   };
 
@@ -223,15 +249,15 @@ export function ExportSheet() {
       title="导出整章"
       detail={plan?.heading}
       labelledBy="export-title"
-      onClose={ask ? () => setAsk(null) : loading ? undefined : close}
+      onClose={ask ? dropAsk : loading ? undefined : close}
       wide
       footer={
         ask ? (
           <div className="ex-ask" role="alertdialog" aria-label="替换导出文件" aria-describedby="ex-ask-text">
             <Icon name="alert" size={14} />
-            <span id="ex-ask-text" className="mr-auto">{ask}</span>
-            <button type="button" className="btn btn-quiet" autoFocus onClick={() => setAsk(null)}>保留</button>
-            <button type="button" className="btn btn-primary" onClick={() => void start(true, askedSeen.current)}>替换</button>
+            <span id="ex-ask-text" className="mr-auto">{ask.text}</span>
+            <button type="button" className="btn btn-quiet" autoFocus onClick={dropAsk}>保留</button>
+            <button type="button" className="btn btn-primary" onClick={() => void start(ask)}>替换</button>
           </div>
         ) : (
           <>

@@ -70,6 +70,8 @@ export function TranslateFlow() {
   const [settings, setSettings] = useState<TranslateSettings | null>(null);
   const [form, setForm] = useState<Form | null>(null);
   const [plan, setPlan] = useState<TranslatePlan | null>(null);
+  /** The settings (form) the plan shown was made for. */
+  const [planFor, setPlanFor] = useState('');
   const [step, setStep] = useState<Step>({ kind: 'settings' });
   const [folded, setFolded] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -79,7 +81,12 @@ export function TranslateFlow() {
   /** WorkBuddy replies handed to a run: kept until that run has written them all. If it ends
    *  without (refused, stopped), they come back into the exchange the next time it opens, to be
    *  checked again there; nothing old is applied by itself. */
+  /** Replies the run under way was given: once it has written them all they are let go of. */
   const [held, setHeld] = useState<Held | null>(null);
+  /** WorkBuddy replies runs could not write, by the prompt of the batch each answers. A batch is
+   *  let go of only when a run writes it or the user gives it up; another run's success elsewhere
+   *  leaves the rest. */
+  const [kept, setKept] = useState<ReadonlyMap<string, string>>(new Map());
   const planSeq = useRef(0);
   /** One per opening of the sheet: an answer that arrives after it was closed starts nothing. */
   const opening = useRef(0);
@@ -147,12 +154,16 @@ export function TranslateFlow() {
   useEffect(() => {
     if (!form || !request) return;
     const seq = ++planSeq.current;
+    const key = JSON.stringify(form);
     const timer = setTimeout(() => {
       api<TranslatePlan>('POST', '/api/translate/plan', {
         ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request.ids,
       })
         .then((next) => {
-          if (seq === planSeq.current) setPlan(next);
+          if (seq === planSeq.current) {
+            setPlan(next);
+            setPlanFor(key);
+          }
         })
         .catch((error) => seq === planSeq.current && wb.fail(error));
     }, plan ? 160 : 0);
@@ -171,7 +182,7 @@ export function TranslateFlow() {
         });
         // Its first progress event may have arrived before this reply: keep the newer one.
         wb.setTranslate((prev) => (prev.token === state.token ? prev : state));
-        if (replies && state.token !== undefined) setHeld({ token: state.token, replies, prompts: prompts ?? [], failed: false });
+        if (replies && state.token !== undefined) setHeld({ token: state.token, replies, prompts: prompts ?? [] });
         draft = null;
         sendingNow.current = false;
         reset();
@@ -184,34 +195,51 @@ export function TranslateFlow() {
     [form, reset, wb],
   );
 
-  // The run the replies went to has ended: all written, they are let go of; otherwise kept.
+  // The run the replies went to has ended: all written, their batches are let go of; otherwise
+  // each batch's reply is kept under its prompt (replacing an older one for the same prompt).
   useEffect(() => {
     const t = wb.translate;
-    if (!held || held.failed || t.running || t.token !== held.token) return;
-    if (!t.error && !t.stopped && (t.total ?? 0) > 0 && t.done === t.total) {
-      setHeld(null);
-      return;
-    }
-    setHeld({ ...held, failed: true });
-    wb.say('WorkBuddy 的回复没能全部用上，已保留：再次选择 WorkBuddy 翻译时会自动填回，核对后再用。', 'warn', 15000);
+    if (!held || t.running || t.token !== held.token) return;
+    const written = !t.error && !t.stopped && (t.total ?? 0) > 0 && t.done === t.total;
+    setKept((before) => {
+      const next = new Map(before);
+      held.prompts.forEach((prompt, i) => {
+        if (written || !held.replies[i]?.trim()) next.delete(prompt);
+        else next.set(prompt, held.replies[i]);
+      });
+      return next;
+    });
+    setHeld(null);
+    if (!written) wb.say('WorkBuddy 的回复没能全部用上，已保留：再次选择 WorkBuddy 翻译时，原文和提示没变的批次会自动填回，核对后再用。', 'warn', 15000);
   }, [held, wb]);
-  useUnsaved(held !== null, {
-    discard: () => setHeld(null),
-    describe: held?.failed
-      ? 'WorkBuddy 的回复没能写入本章，只保留在这个页面里。离开后要回 WorkBuddy 重新复制。'
-      : '正在把 WorkBuddy 的回复写入本章，还没有完成。',
+  const forget = useCallback((prompts: string[]) => setKept((before) => {
+    const next = new Map(before);
+    prompts.forEach((prompt) => next.delete(prompt));
+    return next;
+  }), []);
+  useUnsaved(held !== null || kept.size > 0, {
+    discard: () => {
+      setHeld(null);
+      setKept(new Map());
+    },
+    describe: held
+      ? '正在把 WorkBuddy 的回复写入本章，还没有完成。'
+      : 'WorkBuddy 的回复没能写入本章，只保留在这个页面里。离开后要回 WorkBuddy 重新复制。',
   });
 
   /** TranslationDialog.submit: a missing field takes the cursor; WorkBuddy goes to the exchange.
    *  It asks once more for the form as it stands, so a click right after typing never acts on an
    *  answer from a keystroke ago. */
-  const checking = useRef(false);
+  const checking = useRef<number | null>(null);
   const submit = useCallback(async () => {
-    if (!form || sending || checking.current) return;
+    // One check at a time for this opening; one left over from an earlier opening holds nothing.
+    if (!form || sending || checking.current === opening.current) return;
+    // What the button said when it was clicked: only that is done.
+    const clicked = plan?.ok;
     const seq = ++planSeq.current;
     const opened = opening.current;
     let current: TranslatePlan;
-    checking.current = true;
+    checking.current = opened;
     try {
       current = await api<TranslatePlan>('POST', '/api/translate/plan', {
         ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request?.ids,
@@ -220,7 +248,7 @@ export function TranslateFlow() {
       wb.fail(error);
       return;
     } finally {
-      checking.current = false;
+      if (checking.current === opened) checking.current = null;
     }
     // 返回画布 (or Esc) while it was being asked: nothing is started, nothing sent.
     if (opened !== opening.current) return;
@@ -231,6 +259,13 @@ export function TranslateFlow() {
       return;
     }
     setPlan(current);
+    setPlanFor(JSON.stringify(form));
+    // The settings as they are now call for something else than the button showed (it had not
+    // caught up with a change): nothing is done; the button now says what a click will do.
+    if (clicked !== current.ok) {
+      wb.say(`设置刚改过，按钮现在是「${current.ok}」。确认后再点。`, 'warn', 8000);
+      return;
+    }
     if (current.invalid) {
       setFolded(false);
       setVisible(true);
@@ -244,7 +279,7 @@ export function TranslateFlow() {
       return;
     }
     void send(current);
-  }, [ed.pageId, ed.selectedId, form, request?.ids, send, sending, wb]);
+  }, [ed.pageId, ed.selectedId, form, plan?.ok, request?.ids, send, sending, wb]);
 
   // The first answer decides how the sheet opens: folded when settings are known and complete,
   // and 重译这句 sends at once then (open_translation(quick=True)).
@@ -276,7 +311,7 @@ export function TranslateFlow() {
   if (step.kind === 'exchange') {
     return <ExchangeSheet planId={step.plan.planId!} onBack={() => setStep({ kind: 'settings' })} onClose={close}
       onDone={(replies, prompts) => void send(step.plan, replies, prompts)} sending={sending}
-      kept={held?.failed ? held : undefined} />;
+      kept={kept} onForget={forget} />;
   }
   if (step.kind === 'preview') {
     return <PreviewSheet planId={step.planId} pictures={plan?.pictures ?? 0} onBack={() => setStep(step.back)} />;
@@ -285,7 +320,9 @@ export function TranslateFlow() {
   const set = (patch: Partial<Form>) => setForm((f) => (f ? { ...f, ...patch } : f));
   const roles = form.scope === 'roles';
   const tiers = roles ? settings.tiers.filter((t) => t.key !== 'generative') : settings.tiers;
-  const busy = !plan;
+  // The plan shown was made for other settings (a change not answered yet): the button waits.
+  const stale = Boolean(plan) && planFor !== JSON.stringify(form);
+  const busy = !plan || stale;
   const invalid = plan?.invalid ?? null;
   const fieldProps = (name: NonNullable<TranslatePlan['invalid']>) => ({
     ref: (el: HTMLInputElement | null) => {
@@ -312,7 +349,7 @@ export function TranslateFlow() {
             返回画布
           </button>
           <button type="button" className="btn btn-primary tr-ok" disabled={busy || sending || (!plan.okEnabled && !plan.invalid)} onClick={() => void submit()}>
-            {sending ? '正在发送…' : plan?.ok ?? '…'}
+            {sending ? '正在发送…' : stale ? '正在更新…' : plan?.ok ?? '…'}
           </button>
         </>
       }
@@ -461,32 +498,36 @@ interface Held {
   token: number;
   replies: string[];
   prompts: string[];
-  failed: boolean;
 }
 
-function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
+function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForget }: {
   planId: string;
   onBack: () => void;
   onClose: () => void;
   /** The replies, with the prompt each batch was given (the run keeps both if it cannot write them). */
   onDone: (replies: string[], prompts: string[]) => void;
   sending: boolean;
-  /** Replies a run could not write (TranslateFlow.held): filled back in only into a batch whose
-   *  prompt is word for word the one they answered; a batch whose lines changed starts empty. */
-  kept?: Held;
+  /** Replies runs could not write (TranslateFlow.kept), by prompt: filled back in only into a batch
+   *  whose prompt is word for word the one they answered; a batch whose lines changed starts empty. */
+  kept: ReadonlyMap<string, string>;
+  /** The batches shown here are given up (放弃): their kept replies are let go of. */
+  onForget: (prompts: string[]) => void;
 }) {
   const { api } = useEditor();
   const wb = useWorkbench();
   const [info, setInfo] = useState<{ tier: string; language: string; batches: { label: string; prompt: string; count: number }[] } | null>(null);
   const [index, setIndex] = useState(0);
   const [drafts, setDrafts] = useState<string[]>([]);
-  const [checks, setChecks] = useState<({ ok: boolean; error: string } | null)[]>([]);
+  // Each answer names the reply it was for: it counts only while the reply is still that text.
+  const [checks, setChecks] = useState<({ ok: boolean; error: string; text: string } | null)[]>([]);
   const [showPrompt, setShowPrompt] = useState(false);
   const [hint, setHint] = useState('');
   // Leaving with replies pasted but not used asks first: they exist nowhere else.
   const [leaving, setLeaving] = useState<null | { then: () => void }>(null);
   const reply = useRef<HTMLTextAreaElement>(null);
   const seq = useRef<number[]>([]);
+  /** The reply each batch was last sent to be checked with. */
+  const asked = useRef<string[]>([]);
 
   useEffect(() => {
     let alive = true;
@@ -495,19 +536,20 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
         if (!alive) return;
         setInfo(r);
         // A reply answers the prompt it was given: it comes back only where that prompt is the same.
-        const answered = new Map((kept?.prompts ?? []).map((prompt, i) => [prompt, kept!.replies[i] ?? '']));
-        const back = r.batches.map((b) => answered.get(b.prompt) ?? '');
+        const back = r.batches.map((b) => kept.get(b.prompt) ?? '');
         setDrafts(back);
         setChecks(r.batches.map(() => null));
         seq.current = r.batches.map(() => 0);
-        if (kept) {
+        asked.current = [];
+        if (kept.size) {
+          // Which kept reply belonged to which batch of this plan cannot be told for those that do not
+          // match (written since, out of this scope, or their lines changed): no count is given for them.
           const filled = back.filter((text) => text.trim()).length;
-          const changed = kept.replies.filter((text) => text.trim()).length - filled;
+          const empty = back.length - filled;
           const refill = filled ? `已填回 ${filled} 批上次没能写入的回复（这几批的原文和提示都没有变），请逐批核对后再用。` : '';
-          setHint(changed > 0
-            ? `${refill}${changed} 批的原文或提示已经改过，上次的回复没有填回，请重新复制提示去 WorkBuddy 翻译。`
-            : refill);
-          back.forEach((text, i) => i && text.trim() && checkRef.current(i, text));
+          setHint(filled
+            ? `${refill}${empty ? '其余批次没有对得上的旧回复，需要复制提示去 WorkBuddy 翻译。' : ''}`
+            : '上次保留的回复与这次的批次对不上（原文或提示已经改过，或已经写入），没有填回，请复制提示去 WorkBuddy 翻译。');
         }
       })
       .catch((error) => {
@@ -520,28 +562,31 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planId]);
 
-  const checkRef = useRef<(i: number, text: string) => void>(() => undefined);
   const check = useCallback(
     (i: number, text: string) => {
       const n = ++seq.current[i];
+      asked.current[i] = text;
       if (!text.trim()) {
         setChecks((c) => c.map((v, j) => (j === i ? null : v)));
         return;
       }
       api<{ ok: boolean; error: string }>('POST', `/api/translate/plans/${planId}/check`, { index: i, text })
         .then((result) => {
-          if (seq.current[i] === n) setChecks((c) => c.map((v, j) => (j === i ? result : v)));
+          if (seq.current[i] === n) setChecks((c) => c.map((v, j) => (j === i ? { ...result, text } : v)));
         })
         .catch((error) => wb.fail(error));
     },
     [planId, wb],
   );
-  checkRef.current = check;
 
+  // Every batch whose reply changed is checked again, each on its own: turning to another batch
+  // never leaves an edited one counted with its old answer.
   useEffect(() => {
-    const timer = setTimeout(() => check(index, drafts[index] ?? ''), 220);
+    const timer = setTimeout(() => drafts.forEach((text, i) => {
+      if (asked.current[i] !== text) check(i, text);
+    }), 220);
     return () => clearTimeout(timer);
-  }, [check, drafts, index]);
+  }, [check, drafts]);
 
   const pasted = drafts.filter((d) => d.trim()).length;
   // Pasted replies exist nowhere else: leaving the work asks about them like any other unsaved change.
@@ -575,15 +620,21 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
         detail="这些回复还没有用到画布上，离开后要回 WorkBuddy 重新复制。"
         keep="继续粘贴"
         onKeep={() => setLeaving(null)}
-        onDiscard={leaving.then}
+        onDiscard={() => {
+          // Given up here: the replies kept for these batches do not come back next time.
+          onForget(info.batches.map((b) => b.prompt));
+          leaving.then();
+        }}
       />
     );
   }
   const batch = info.batches[index];
-  const ready = checks.filter((c) => c?.ok).length;
+  // An answer counts only for the reply it was given; an edited reply waits for its new one.
+  const answer = (i: number) => (checks[i] && checks[i]!.text === drafts[i] ? checks[i] : null);
+  const ready = info.batches.filter((_, i) => answer(i)?.ok).length;
   const all = ready === info.batches.length;
-  const current = checks[index];
-  const remaining = info.batches.map((_, i) => i).filter((i) => !checks[i]?.ok);
+  const current = answer(index);
+  const remaining = info.batches.map((_, i) => i).filter((i) => !answer(i)?.ok);
   let detail = hint || '先点「复制本批提示」，再去 WorkBuddy 翻译。';
   if (current?.ok) detail = remaining.length ? `本批格式正确。请选择第 ${remaining[0] + 1} 批继续翻译。` : '回复格式正确。点「使用全部译文」回到画布校对。';
   else if (current?.error) detail = current.error;
@@ -631,7 +682,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
           <span className="wb-meta">{info.tier} · {info.language}</span>
           {info.batches.map((b, i) => (
             <button key={i} type="button" role="tab" aria-selected={i === index} className="wb-step num"
-              data-state={checks[i]?.ok ? 'ok' : checks[i]?.error ? 'bad' : undefined} title={b.label} onClick={() => go(i)}>
+              data-state={answer(i)?.ok ? 'ok' : answer(i)?.error ? 'bad' : undefined} title={b.label} onClick={() => go(i)}>
               {String(i + 1).padStart(2, '0')}
             </button>
           ))}

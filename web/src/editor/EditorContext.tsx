@@ -868,6 +868,11 @@ function useEditorState() {
       const here = live.current;
       // The line Ctrl+Enter was pressed on: only that one is made final.
       const target = { page: here.pageId, id: here.selectedId };
+      // What is reviewed is what was on screen at the press: the field's words (typed or saved),
+      // else what the canvas showed; never a wording the save's answer brings back afterwards.
+      const pressed = here.pageId !== null && here.detail?.page.id === here.pageId
+        ? here.detail.bubbles.find((b) => b.id === here.selectedId) : undefined;
+      const seen = pressed && here.pageId !== null ? drafts.view(here.pageId, pressed).words : null;
       const own = here.pageId !== null && here.selectedId !== null ? drafts.flushLine(here.pageId, here.selectedId) : Promise.resolve(true);
       const saved = flush ? await flush() : (await Promise.all([own, flushAll()]))[0];
       if (!saved) {
@@ -891,8 +896,10 @@ function useEditorState() {
           return;
         }
         if (bubble && bubble.state !== 'confirmed') {
-          // Names the wording made final: the one in the field, else the one the canvas shows.
-          const result = await edit('confirm', { id, text: text ?? bubble.translation }, target.page === null ? {} : { pageId: target.page });
+          // Names the wording made final, and the source it was read against, as seen at the press.
+          const result = await edit('confirm', {
+            id, text: text ?? seen?.translation ?? bubble.translation, source: seen?.source ?? bubble.source,
+          }, target.page === null ? {} : { pageId: target.page });
           if (!result || !result.confirmed) {
             if (!result) setFocusRequest({ field: 'translation', stamp: Date.now() });
             return;
@@ -907,7 +914,9 @@ function useEditorState() {
         return;
       }
       await goToLine(place[0], place[1], true);
-      const left = live.current.lines.lines.filter(([, , final]) => !final).length;
+      // The chapter's list may not have caught up with the line just made final: it is not left.
+      const left = live.current.lines.lines
+        .filter(([pg, line, final]) => !final && !(confirmedNow && pg === target.page && line === id)).length;
       say(confirmedNow ? `已定稿。还有 ${left} 句没定稿，Ctrl+Z 可撤回刚才的定稿。` : `还有 ${left} 句没定稿。`);
     },
     [drafts, edit, goToLine, say],
@@ -919,11 +928,15 @@ function useEditorState() {
   const confirmPage = useCallback(async () => {
     const page = live.current.pageId;
     if (page === null) return;
-    const machine = () => new Map((live.current.detail?.page.id === page ? live.current.detail.bubbles : [])
+    const machine = (shown: boolean) => new Map((live.current.detail?.page.id === page ? live.current.detail.bubbles : [])
       .filter((b) => b.state === 'machine' && b.translation.trim())
-      .map((b) => [b.id, b.translation]));
+      .map((b) => {
+        // At the click: the words on screen (a source being typed included); afterwards: the saved ones.
+        const words = shown ? drafts.view(page, b).words : { translation: b.translation, source: b.source };
+        return [b.id, { translation: words.translation, source: words.source }];
+      }));
     // What the user saw when pressing the button: only these drafts, in these words, are made final.
-    const seen = machine();
+    const seen = machine(true);
     if (!(await drafts.flushAll())) {
       say('还有修改没有保存成功，没有定稿。请先处理保存提示。', 'warn');
       return;
@@ -935,13 +948,14 @@ function useEditorState() {
     }
     // A draft the user rewrote meanwhile leaves the set; one that appeared or changed meanwhile
     // (a translation landed, an undo elsewhere) was never seen, so nothing is made final.
-    const now = machine();
-    if ([...now].some(([id, text]) => seen.get(id) !== text)) {
+    const now = machine(false);
+    if ([...now].some(([id, w]) => seen.get(id)?.translation !== w.translation || seen.get(id)?.source !== w.source)) {
       say('等待保存期间本页出现了新的机器草稿，或草稿被改过，这次没有定稿。看过之后再选「本页机器草稿全部定稿」。', 'warn', 10000);
       return;
     }
-    const shown = Object.fromEntries([...now].map(([id, text]) => [String(id), text]));
-    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown }, { pageId: page });
+    const shown = Object.fromEntries([...now].map(([id, w]) => [String(id), w.translation]));
+    const sources = Object.fromEntries([...now].map(([id, w]) => [String(id), w.source]));
+    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown, sources }, { pageId: page });
     if (!response && live.current.pageId === page) void loadPage(page, live.current.selectedId);
   }, [drafts, edit, loadPage, say]);
 
@@ -1517,16 +1531,20 @@ function useEditorState() {
 
   const confirmAs = useCallback(
     async (target: { pageId: number; id: number }, language: string) => {
+      // The words on screen at the click (typed or saved): only those are made final, never a
+      // wording that lands while the line is being saved.
+      const bubble = live.current.detail?.page.id === target.pageId
+        ? live.current.detail.bubbles.find((b) => b.id === target.id) : undefined;
+      if (!bubble) return say('找不到这句对白，请重新选中后再试。');
+      const seen = drafts.view(target.pageId, bubble).words;
       // What is typed in the line is saved first; then the request names the wording made final.
       if (!(await drafts.flushLine(target.pageId, target.id))) {
         say('这句的新译文没能保存，所以没有定稿。按提示改好后再试。', 'warn', 12000);
         return;
       }
-      const shown = live.current.detail?.page.id === target.pageId
-        ? live.current.detail.bubbles.find((b) => b.id === target.id)?.translation : undefined;
-      const text = drafts.saved(target.pageId, target.id)?.translation ?? shown;
-      if (text === undefined) return say('找不到这句对白，请重新选中后再试。');
-      const result = await post(`/api/session/pages/${target.pageId}/edit`, { op: 'confirmAs', id: target.id, language, text });
+      const result = await post(`/api/session/pages/${target.pageId}/edit`, {
+        op: 'confirmAs', id: target.id, language, text: seen.translation, source: seen.source,
+      });
       if (result) setConfirmAsFor(null);
     },
     [drafts, post, say],

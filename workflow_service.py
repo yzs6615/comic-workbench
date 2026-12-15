@@ -6,8 +6,22 @@ without inspecting widget text or colors.
 """
 from __future__ import annotations
 
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def output_signature(path) -> str | None:
+    """A file as an export left it: which file it is, when it was written and how big (None: no file).
+    An older or other file put back under the same name does not match."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return f"{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
 
 
 # How machine drafts are proofread (the web window's 校对方式; the desktop window always uses "every"):
@@ -132,12 +146,22 @@ def compute_workflow_state(
     )
     # Exported from the chapter as it is now (nothing changed since)…
     unchanged = last_output is not None and output_revision == rev
-    # …and what was written is still there: the folder, and every file the export made.
-    present = bool(last_output is not None and last_output.is_dir()
-                   and all(Path(f).is_file() for f in output_files))
+    # …and what was written is still there: the folder, and every file the export made, as it made it.
+    # output_files: (path, output_signature) pairs.
+    folder = last_output is not None and last_output.is_dir()
+    found = [output_signature(path) for path, _ in output_files]
+    there = bool(folder and all(sig is not None for sig in found))
+    present = there and all(sig == made for sig, (_, made) in zip(found, output_files))
     export_up_to_date = complete and unchanged and present
     blank = len(project.empty_sources()) if n["regions"] > n["translated"] else 0
-    if complete and unchanged and not present:
+    if complete and unchanged and there and not present:
+        task = Task(
+            "导出的成品被换过了",
+            "工程没有改动，但上次导出的文件已被替换或改过，现在的文件不是这次导出的结果。重新导出一次即可。",
+            "重新导出",
+            "export",
+        )
+    elif complete and unchanged and not present:
         task = Task(
             "导出的成品找不到了",
             "工程没有改动，但上次导出的文件已被移走或删除。重新导出一次即可。",

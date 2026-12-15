@@ -37,6 +37,7 @@ NO_CHAPTERS = "这部作品尚未添加章节。"
 NO_PAGES = "这一章还没有页面。"
 MOVED = "这处对白已移动或删除，请重新选择。"
 STALE_READING = "阅读器已在别处换了章节或关闭，请从书架重新打开。"
+OVERTAKEN = "阅读器刚在别处打开了别的章节，这次打开没有生效。请从书架重新打开。"
 
 
 def _missing(error: Exception, raw) -> ValueError:
@@ -74,6 +75,9 @@ class Reader:
         # that chapter, so a window still showing a chapter left since (another window opened
         # another one, or this one was closed) can neither read nor write the one open now.
         self.reading: str | None = None
+        # When the page asked for the opening open now (its clock), and the last place it wrote.
+        self.asked: float | None = None
+        self.progress_seq: int | None = None
         self.project: Project | None = None
         self._pages: OrderedDict = OrderedDict()   # (path, page id, stamp) → encoded translated page
         self._sources: OrderedDict = OrderedDict()  # (path, page id, version) → QImage
@@ -147,6 +151,7 @@ class Reader:
         self.chapter = None
         self.book_id = None
         self.reading = None
+        self.asked = None
 
     def close_reading(self, reading: str):
         """Leaving the reader: only the opening it was made for. A close that arrives after the
@@ -160,8 +165,13 @@ class Reader:
             raise LookupError(STALE_READING)
         return work(*args)
 
-    def open(self, book_id: int, chapter_id: int | None = None) -> dict:
-        """ReaderDialog.__init__: the chapter asked for, else where the book was left, else the first."""
+    def open(self, book_id: int, chapter_id: int | None = None, sent: float | None = None) -> dict:
+        """ReaderDialog.__init__: the chapter asked for, else where the book was left, else the first.
+
+        ``sent``: when the page asked. An open asked before the one open now, arriving after it (held
+        up on its way, from a window maybe left since), is refused and leaves that one open."""
+        if sent is not None and self.reading is not None and self.asked is not None and sent < self.asked:
+            raise RuntimeError(OVERTAKEN)
         with self._library() as library:
             books = {b.id: b.title for b in library.books()}
             if book_id not in books:
@@ -172,6 +182,7 @@ class Reader:
         chosen = next((c for c in chapters if c.id == start), chapters[0] if chapters else None)
         self.close()
         self.book_id = book_id
+        self.asked = sent
         return self._chapter(chosen, books[book_id])
 
     def go(self, chapter_id: int) -> dict:
@@ -191,6 +202,7 @@ class Reader:
             self.project = None
         self.chapter = chapter
         self.reading = secrets.token_hex(8)
+        self.progress_seq = None
         pages, message, progress, read, marks = [], NO_CHAPTERS, None, False, []
         with self._library() as library:
             chapters = library.chapters(self.book_id)
@@ -294,9 +306,16 @@ class Reader:
                 self._pages.move_to_end(key)
         return data, "image/png"
 
-    def save_progress(self, chapter_id: int, page_id: int, offset: float, mode: str):
+    def save_progress(self, chapter_id: int, page_id: int, offset: float, mode: str, seq: int | None = None) -> bool:
+        """Where reading stopped. ``seq`` counts up with each place the page sends: one that arrives after
+        a later one (overtaken on the way) is not written over it. Answers whether it was written."""
+        if seq is not None and self.progress_seq is not None and seq <= self.progress_seq:
+            return False
+        if seq is not None:
+            self.progress_seq = seq
         with self._library() as library:
             library.save_progress(chapter_id, page_id, offset, mode)
+        return True
 
     # -- bookmarks (_add_bookmark, _bookmark_menu)
 

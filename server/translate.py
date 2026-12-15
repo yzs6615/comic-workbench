@@ -606,6 +606,16 @@ class Translation:
             run.done = len(plan.requests) if plan.targets else 0
         elif not (error or (record and record["error"])):
             run.done = run.total
+        elif record:
+            # Ended early (refused, failed or stopped): every batch written is counted, including one
+            # saved before the next was refused without starting.
+            saved = lines = 0
+            for request in plan.requests:
+                lines += len(request.ids)
+                if lines > record["completed_count"]:
+                    break
+                saved += 1
+            run.done = max(run.done, min(run.total, saved))
         if record:
             run.lines_done = record["completed_count"]
         run.batch_ids, run.batch_page_ids = [], []

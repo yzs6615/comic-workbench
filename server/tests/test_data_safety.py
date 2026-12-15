@@ -287,11 +287,12 @@ class SafetyTest(unittest.TestCase):
         _summary, (line,) = self.chapter([[("行くぞ", "我们走吧！", "machine")]])
         page = self.pages[0]
         refused = self.api("POST", f"/api/session/pages/{page}/edit",
-                           json={"op": "confirm", "id": line, "text": "你是魔王"})
+                           json={"op": "confirm", "id": line, "text": "你是魔王", "source": "行くぞ"})
         self.assertEqual(refused.status_code, 400)
         self.assertIn("没有保存成功", refused.json()["detail"])
         self.assertEqual(self.bubble(page, line)["status"], "machine")
-        done = self.ok("POST", f"/api/session/pages/{page}/edit", json={"op": "confirm", "id": line, "text": "我们走吧！"})
+        done = self.ok("POST", f"/api/session/pages/{page}/edit", json={"op": "confirm", "id": line, "text": "我们走吧！",
+                                                                         "source": "行くぞ"})
         self.assertEqual(done["confirmed"], 1)
 
     # -- 3. 整章校对 never overwrites a newer line

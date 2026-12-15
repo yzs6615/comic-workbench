@@ -329,7 +329,14 @@ class EditorTest(unittest.TestCase):
         first, second = self.bubbles(page_id)[:2]
         self.assertEqual(self.api("POST", f"/api/session/pages/{page_id}/edit",
                                   json={"op": "confirm", "id": first["id"]}).status_code, 400, "names no wording")
-        result = self.edit(page_id, "confirm", id=first["id"], text=first["translation"])
+        self.assertEqual(self.api("POST", f"/api/session/pages/{page_id}/edit", json={
+            "op": "confirm", "id": first["id"], "text": first["translation"]}).status_code, 400, "names no source")
+        # The source changed elsewhere, the translation kept: the pair reviewed is not the one there.
+        moved = self.api("POST", f"/api/session/pages/{page_id}/edit", json={
+            "op": "confirm", "id": first["id"], "text": first["translation"], "source": first["source"] + "（旧）"})
+        self.assertEqual(moved.status_code, 400)
+        self.assertIn("原文已经在别处改过", moved.json()["detail"])
+        result = self.edit(page_id, "confirm", id=first["id"], text=first["translation"], source=first["source"])
         self.assertEqual(result["confirmed"], 1)
         self.assertEqual(next(b for b in result["page"]["bubbles"] if b["id"] == first["id"])["state"], "confirmed")
         self.assertIn([page_id, first["id"], True], result["lines"]["lines"])
@@ -339,24 +346,36 @@ class EditorTest(unittest.TestCase):
             return {str(b["id"]): b["translation"] for b in self.bubbles(page_id)
                     if b["state"] == "machine" and b["translation"].strip()}
 
+        def sources():
+            return {str(b["id"]): b["source"] for b in self.bubbles(page_id)
+                    if b["state"] == "machine" and b["translation"].strip()}
+
         url = f"/api/session/pages/{page_id}/edit"
         self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "id": second["id"]}).status_code, 400,
                          "names no drafts")
         # The page showed an older machine draft (a new one landed meanwhile): nothing is made final.
         stale = {str(second["id"]): second["translation"] + "（旧稿）"}
-        refused = self.api("POST", url, json={"op": "confirmPage", "id": second["id"], "drafts": stale})
+        refused = self.api("POST", url, json={"op": "confirmPage", "id": second["id"], "drafts": stale,
+                                              "sources": sources()})
         self.assertEqual(refused.status_code, 400)
         self.assertIn("机器草稿已经变了", refused.json()["detail"])
         self.assertEqual(len(shown()), 1, "still a machine draft")
         # A draft the page never showed is not made final with the ones it did.
-        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "drafts": {}}).status_code, 400)
-        page = self.edit(page_id, "confirmPage", id=second["id"], drafts=shown())
+        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "drafts": {}, "sources": {}}).status_code, 400)
+        # The drafts as shown, without their sources, or with a source changed elsewhere since: refused.
+        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "drafts": shown()}).status_code, 400)
+        old_source = {key: text + "（旧）" for key, text in sources().items()}
+        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "drafts": shown(),
+                                                     "sources": old_source}).status_code, 400)
+        self.assertEqual(len(shown()), 1, "still a machine draft")
+        page = self.edit(page_id, "confirmPage", id=second["id"], drafts=shown(), sources=sources())
         self.assertEqual(page["message"], "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
         self.assertEqual(page["lines"]["review"], [])
         undone = self.ok("POST", "/api/session/undo")
         self.assertEqual(undone["message"], "已撤销：本页全部定稿")
-        self.assertEqual(self.edit(page_id, "confirmPage", drafts=shown())["message"], "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
-        self.assertEqual(self.edit(page_id, "confirmPage", drafts={})["message"], "本页没有待定稿的机器草稿。")
+        self.assertEqual(self.edit(page_id, "confirmPage", drafts=shown(), sources=sources())["message"],
+                         "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
+        self.assertEqual(self.edit(page_id, "confirmPage", drafts={}, sources={})["message"], "本页没有待定稿的机器草稿。")
 
     # -- pages
 

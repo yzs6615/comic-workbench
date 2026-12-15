@@ -274,15 +274,15 @@ class PrepareTest(unittest.TestCase):
         line = self.detail(page)["bubbles"][0]
         before = self.run_core(lambda: next(b for b in self.project().bubbles(page) if b.id == line["id"]))
         self.assertEqual(before.translation_state, "machine")
-        stale = self.api("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+        stale = self.api("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant", "source": line["source"],
                                                       "text": line["translation"] + "（旧）"})
         self.assertEqual(stale.status_code, 400)
-        done = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+        done = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant", "source": line["source"],
                                                     "text": line["translation"]})
         self.assertEqual(done["message"], "已定稿，译文语言为繁體中文。Ctrl+Z 可撤回。")
         after = self.run_core(lambda: next(b for b in self.project().bubbles(page) if b.id == line["id"]))
         self.assertEqual((after.translation_state, after.translation_language), ("confirmed", "zh-Hant"))
-        same = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+        same = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant", "source": line["source"],
                                                     "text": line["translation"]})
         self.assertEqual(same["message"], "这句已按繁體中文定稿。")
         self.ok("POST", "/api/session/undo")
