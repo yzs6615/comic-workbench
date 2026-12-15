@@ -1,0 +1,329 @@
+// Phase 4a — 作品书架与双语阅读器 against the real service: a book is made and managed on the shelf
+// (natural order, move, read marks, taking things off, relinking a moved file), and read: pages
+// turn from the keyboard in 0ms, Space and a held press show the original, Ctrl+←/→ change
+// chapter, continuous reading keeps its place and bookmarks, and a bubble is corrected in place.
+// Chapters are copies made for this file, so other specs see their own samples untouched.
+import { expect, test, type Page } from '@playwright/test';
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DATA } from './global-setup';
+import { api, imagesSettled, openWorkbench } from './helpers';
+
+const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
+const PROJECTS = path.join(DATA, 'projects');
+const READ = path.join(PROJECTS, 'e2e 试读');
+const TITLE = '灯下的试读';
+const CHAPTERS = [
+  ['排练场（校对稿）.comicproj', '第1话 排练场.comicproj'],
+  ['第42话 雨夜的约定.comicproj', '第2话 雨夜的约定.comicproj'],
+  ['排练场的两句对白.comicproj', '第10话 两句对白.comicproj'],
+];
+const chapterPath = (n: number) => path.join(READ, CHAPTERS[n][1]);
+
+interface Shelf { books: { id: number; title: string; chapters: { id: number; title: string; path: string }[] }[] }
+
+let bookId = 0;
+
+test.describe.configure({ mode: 'serial' });
+
+test.beforeAll(async () => {
+  rmSync(READ, { force: true, recursive: true });
+  mkdirSync(READ, { recursive: true });
+  for (const [from, to] of CHAPTERS) copyFileSync(path.join(PROJECTS, from), path.join(READ, to));
+  bookId = (await api<{ id: number }>('POST', '/api/shelf/books', { title: TITLE })).id;
+  // Given out of order: the shelf files them as 1, 2, 10.
+  await api('POST', `/api/shelf/books/${bookId}/chapters`, { paths: [chapterPath(2), chapterPath(0), chapterPath(1)] });
+});
+
+test.afterAll(async () => {
+  await api('POST', '/api/reader/close');
+  const shelf = await api<Shelf>('GET', '/api/shelf');
+  for (const book of shelf.books) {
+    if (book.title === TITLE || book.title === 'e2e 新书') await api('DELETE', `/api/shelf/books/${book.id}`);
+  }
+  rmSync(READ, { force: true, recursive: true });
+  await api('PUT', '/api/prefs', { theme: 'light' });
+});
+
+async function shoot(page: Page, name: string) {
+  await imagesSettled(page);
+  await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+}
+
+const recordMoves = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as { __moves?: string[] };
+  if (!w.__moves) {
+    w.__moves = [];
+    const note = (e: Event) => w.__moves!.push(`${(e as TransitionEvent).propertyName}@${(e.target as Element).getAttribute('class')}`);
+    document.addEventListener('transitionstart', note, true);
+    document.addEventListener('animationstart', note, true);
+  }
+  w.__moves.length = 0;
+});
+const recordedMoves = (page: Page) => page.evaluate(() => (window as unknown as { __moves: string[] }).__moves.slice());
+
+async function shelfTab(page: Page, theme: 'light' | 'dark') {
+  await api('PUT', '/api/prefs', { theme, largeText: false });
+  await openWorkbench(page);
+  await page.getByRole('tab', { name: /作品书架/ }).click();
+  return page.locator('.row.book', { hasText: TITLE });
+}
+
+const odometer = (page: Page) => page.locator('.cap-jump');
+const status = (page: Page) => page.locator('.statusbar');
+
+test('书架: a new book takes chapters in natural order; they move, get read marks and come off the shelf', async ({ page }) => {
+  await shelfTab(page, 'light');
+  await page.getByRole('button', { name: '新建作品…' }).click();
+  const sheet = page.getByRole('dialog', { name: '新建作品' });
+  await sheet.getByRole('textbox').fill('e2e 新书');
+  await sheet.getByRole('textbox').press('Enter');
+  const book = page.locator('.row.book', { hasText: 'e2e 新书' });
+  await expect(book).toContainText('还没有章节');
+  await expect(book.locator('.ch-empty')).toContainText('加入已有的章节工程，即可开始阅读。');
+
+  // 加入章节…: the desktop shell shows the file dialog; the browser asks for the paths.
+  page.once('dialog', (dialog) => void dialog.accept([chapterPath(2), chapterPath(1), chapterPath(0)].join(';')));
+  await book.locator('.row-actions').getByRole('button', { name: '加入章节…' }).click();
+  await expect(status(page)).toContainText('已把 3 章加入《e2e 新书》。');
+  await expect(book.locator('.ch-title')).toHaveText(['第1话 排练场', '第2话 雨夜的约定', '第10话 两句对白']);
+
+  await book.locator('.chapters li').first().hover();
+  await book.getByRole('button', { name: '管理章节《第1话 排练场》' }).click();
+  await page.getByRole('menuitem', { name: '下移一章' }).click();
+  await expect(book.locator('.ch-title')).toHaveText(['第2话 雨夜的约定', '第1话 排练场', '第10话 两句对白']);
+
+  await book.locator('.chapters li').first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '标记为已读' }).click();
+  await expect(book).toContainText('已读 1 章');
+  await expect(book.locator('.chapters li').first()).toContainText('已读');
+
+  await book.getByRole('button', { name: '管理《e2e 新书》' }).click();
+  await expect(page.getByRole('menu')).toBeVisible();
+  await shoot(page, '25-shelf-manage-light');
+  await page.keyboard.press('Escape');
+
+  await book.locator('.chapters li').nth(2).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '移出本章…' }).click();
+  const ask = page.getByRole('dialog', { name: '移出本章' });
+  await expect(ask).toContainText('从书架移出《第10话 两句对白》及本章进度和书签？磁盘中的工程将保留。');
+  await ask.getByRole('button', { name: '移出书架' }).click();
+  await expect(book.locator('.chapters li')).toHaveCount(2);
+
+  await book.getByRole('button', { name: '管理《e2e 新书》' }).click();
+  await page.getByRole('menuitem', { name: '移出作品…' }).click();
+  const remove = page.getByRole('dialog', { name: '移出作品' });
+  await expect(remove).toContainText('从书架移出《e2e 新书》及其进度和书签？磁盘中的章节工程将保留。');
+  await remove.getByRole('button', { name: '移出书架' }).click();
+  await expect(book).toHaveCount(0);
+  for (const n of [0, 1, 2]) expect(existsSync(chapterPath(n))).toBe(true);
+});
+
+test('阅读: keys turn pages in 0ms, Space and a held press show the original, Ctrl+←/→ change chapter', async ({ page }) => {
+  const book = await shelfTab(page, 'light');
+  await expect(book.locator('.row-resume')).toContainText('阅读：第1话 排练场');
+  await book.locator('.row-resume').click();
+  const reader = page.locator('.reader');
+  await expect(reader).toBeVisible();
+  await expect(page.locator('.rd-chapter')).toContainText('第1话 排练场');
+  await expect(page.locator('.rd-chapter')).toContainText('01/03');
+  await expect(odometer(page)).toHaveText('01/01');
+  await expect(page.locator('.rd-scroll')).toBeFocused();
+  await expect(status(page)).toContainText('左右键翻页 · 滚轮滚动或翻页 · 点气泡改对白 · 按住空格看原图');
+  await expect(page.locator('.rd-page')).toHaveCount(1);
+
+  // The last page of the first chapter: 下一章 in the capsule.
+  await expect(page.getByRole('button', { name: '下一章' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '上一页' })).toBeDisabled();
+
+  // Hover a bubble: its outline; hold the press: the original.
+  const pageBox = (await page.locator('.rd-page').boundingBox())!;
+  const pageId = Number(await page.locator('.rd-page').getAttribute('data-page-id'));
+  const detail = await api<{ regions: { id: number; points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`);
+  const natural = await page.locator('.rd-lettered').evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight]);
+  const centre = (points: [number, number][]) => {
+    const cx = points.reduce((s, p) => s + p[0], 0) / points.length;
+    const cy = points.reduce((s, p) => s + p[1], 0) / points.length;
+    return { x: pageBox.x + (cx * pageBox.width) / natural[0], y: pageBox.y + (cy * pageBox.height) / natural[1] };
+  };
+  const first = centre(detail.regions[0].points);
+  await page.mouse.move(first.x, first.y);
+  await expect(page.locator('.rd-lines polygon')).toHaveCount(1);
+  await shoot(page, '26-reader-light');
+  await page.mouse.down();
+  await expect(page.locator('.rd-badge')).toHaveText('原图');
+  await expect(page.locator('.rd-lettered')).toHaveAttribute('data-hidden', 'true');
+  await page.mouse.up();
+  await expect(page.locator('.rd-badge')).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0); // a held press is not a click
+
+  await page.locator('.rd-scroll').focus();
+  await page.keyboard.down('Space');
+  await expect(page.locator('.rd-badge')).toBeVisible();
+  await page.keyboard.up('Space');
+  await expect(page.locator('.rd-badge')).toHaveCount(0);
+
+  // → past the last page goes on to the next chapter; then pages turn in 0ms.
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(odometer(page)).toHaveText('01/21');
+  await recordMoves(page);
+  await page.keyboard.press('ArrowRight');
+  await expect(odometer(page)).toHaveText('02/21');
+  await page.keyboard.press('PageDown');
+  await expect(odometer(page)).toHaveText('03/21');
+  await page.keyboard.press('ArrowLeft');
+  await expect(odometer(page)).toHaveText('02/21');
+  await page.keyboard.press('Control+=');
+  await expect(page.locator('.cap-percent')).toHaveText('125%');
+  await page.keyboard.press('Control+0');
+  await expect(page.locator('.cap-percent')).toHaveText('适合');
+  expect((await recordedMoves(page)).filter((m) => /rd-|cap-/.test(m))).toEqual([]);
+
+  // Ctrl+← goes back a chapter, to its last page; there is none before the first.
+  await page.keyboard.press('Control+ArrowLeft');
+  await expect(page.locator('.rd-chapter')).toContainText('第1话 排练场');
+  await page.keyboard.press('Control+ArrowLeft');
+  await expect(status(page)).toContainText('已经是第一章。');
+  await page.keyboard.press('Control+ArrowRight');
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await page.keyboard.press('Control+ArrowRight');
+  await expect(page.locator('.rd-chapter')).toContainText('第10话 两句对白');
+  await page.keyboard.press('Control+ArrowRight');
+  await expect(status(page)).toContainText('已经是最后一章。');
+
+  // 跳到页 from the odometer.
+  await page.keyboard.press('Control+ArrowLeft');
+  await expect(odometer(page)).toHaveText('21/21');
+  await odometer(page).click();
+  await page.getByRole('menuitemcheckbox', { name: /^第 7 页/ }).click();
+  await expect(odometer(page)).toHaveText('07/21');
+
+  // Esc: back to the shelf, which remembers the place.
+  await page.keyboard.press('Escape');
+  await expect(book).toContainText('上次读到《第2话 雨夜的约定》');
+  await expect(book.locator('.row-resume')).toContainText('续读：第2话 雨夜的约定');
+  await book.locator('.row-resume').click();
+  await expect(odometer(page)).toHaveText('07/21');
+});
+
+test('连续滚动 keeps the place and its bookmarks; a bookmark part-way down reads as a strip', async ({ page }) => {
+  const book = await shelfTab(page, 'dark');
+  await book.locator('.row-resume').click();
+  await expect(odometer(page)).toHaveText('07/21');
+  await page.getByRole('tab', { name: '连续滚动' }).click();
+  await expect(odometer(page)).toHaveText('07/21');
+  expect(await page.locator('.rd-page').count()).toBeGreaterThan(1);
+
+  // Two pages on, down half a page, then 加书签.
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(odometer(page)).toHaveText('09/21');
+  await page.locator('.rd-scroll').evaluate((el) => {
+    const pageEl = el.querySelector<HTMLElement>('.rd-page[data-page="9"]')!;
+    el.scrollTop = pageEl.offsetTop + pageEl.offsetHeight / 2;
+  });
+  await expect(odometer(page)).toHaveText('09/21');
+  await page.getByRole('button', { name: '加书签' }).click();
+  await expect(status(page)).toContainText('已收藏第 9 页的当前位置');
+  await page.getByRole('button', { name: '本章书签' }).click();
+  await expect(page.getByRole('menuitem', { name: '第 9 页 · 50%' }).first()).toBeVisible();
+  await expect(page.getByRole('menu', { name: '本章书签' })).toBeFocused();
+  await shoot(page, '27-reader-scroll-dark');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(page.locator('.reader')).toBeVisible(); // Esc closed the menu, not the reader
+
+  // Back to the top, single pages; the bookmark brings back the strip, half way down page 9.
+  await page.getByRole('tab', { name: '单页翻阅' }).click();
+  await odometer(page).click();
+  await page.getByRole('menuitemcheckbox', { name: /^第 1 页/ }).click();
+  await expect(odometer(page)).toHaveText('01/21');
+  await page.getByRole('button', { name: '本章书签' }).click();
+  await page.getByRole('menuitem', { name: '第 9 页 · 50%' }).first().click();
+  await expect(page.getByRole('tab', { name: '连续滚动' })).toHaveAttribute('aria-selected', 'true');
+  await expect(odometer(page)).toHaveText('09/21');
+
+  // Leaving and coming back keeps the strip and the place.
+  await page.locator('.rd-back').click();
+  await book.locator('.row-resume').click();
+  await expect(page.getByRole('tab', { name: '连续滚动' })).toHaveAttribute('aria-selected', 'true');
+  await expect(odometer(page)).toHaveText('09/21');
+
+  await page.getByRole('button', { name: '本章书签' }).click();
+  await page.getByRole('menuitem', { name: '第 9 页 · 50%' }).last().click();
+  await expect(status(page)).toContainText('已移出书签');
+  await page.getByRole('button', { name: '本章书签' }).click();
+  await expect(page.getByRole('menuitem', { name: '本章还没有书签' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('tab', { name: '单页翻阅' }).click();
+});
+
+test('原位校改: Enter lists the page’s lines; a line is corrected with its fit shown, and the page redrawn', async ({ page }) => {
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-main').click();
+  await book.locator('.chapters li', { hasText: '第1话 排练场' }).locator('.ch-main').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第1话 排练场');
+  await page.locator('.rd-lettered').waitFor();
+  const before = await page.locator('.rd-lettered').getAttribute('src');
+
+  await page.keyboard.press('Enter');
+  const lines = page.getByRole('menu', { name: '按阅读顺序选择对白' });
+  await expect(lines.getByRole('menuitem')).toHaveCount(7);
+  await lines.getByRole('menuitem').first().click();
+  const sheet = page.getByRole('dialog', { name: '校改这句对白' });
+  await expect(sheet).toContainText('第 1 页 · 第 1 句');
+  await expect(sheet.locator('.re-fit')).toHaveText(/实际 \d+ px · \d+ 行/);
+  const field = sheet.getByRole('textbox', { name: '当前译文' });
+  await expect(field).toBeFocused();
+  const original = await field.inputValue();
+  await field.fill('灯还亮着，我们再排一遍吧。');
+  await expect(sheet.locator('.re-fit-tag')).toHaveText('预览');
+  await sheet.getByRole('textbox', { name: '说话人' }).fill('阿明');
+  await shoot(page, '28-reader-edit-light');
+
+  // Esc with a change asks first.
+  await page.keyboard.press('Escape');
+  await expect(sheet.getByRole('alertdialog', { name: '未保存的修改' })).toContainText('这句对白改过了，要放弃修改吗？');
+  await sheet.getByRole('button', { name: '继续修改' }).click();
+  await field.press('Control+Enter');
+  await expect(sheet).toHaveCount(0);
+  await expect(status(page)).toContainText('已保存这句对白。');
+  await expect(page.locator('.rd-lettered')).not.toHaveAttribute('src', before!);
+  await expect(page.locator('.rd-scroll')).toBeFocused();
+
+  // A click on the same bubble opens it again, as saved.
+  const pageBox = (await page.locator('.rd-page').boundingBox())!;
+  const pageId = Number(await page.locator('.rd-page').getAttribute('data-page-id'));
+  const detail = await api<{ regions: { points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`);
+  const natural = await page.locator('.rd-lettered').evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight]);
+  const pts = detail.regions[0].points;
+  const x = pageBox.x + ((pts.reduce((s, p) => s + p[0], 0) / pts.length) * pageBox.width) / natural[0];
+  const y = pageBox.y + ((pts.reduce((s, p) => s + p[1], 0) / pts.length) * pageBox.height) / natural[1];
+  await page.mouse.move(x, y);
+  await expect(page.locator('.rd-lines polygon')).toHaveCount(1);
+  await page.mouse.click(x, y);
+  await expect(sheet.getByRole('textbox', { name: '当前译文' })).toHaveValue('灯还亮着，我们再排一遍吧。');
+  await expect(sheet.getByRole('textbox', { name: '说话人' })).toHaveValue('阿明');
+  await sheet.getByRole('textbox', { name: '当前译文' }).fill(original);
+  await sheet.getByRole('button', { name: /保存并继续阅读/ }).click();
+  await expect(sheet).toHaveCount(0);
+});
+
+test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
+  const moved = path.join(READ, '搬走的第10话.comicproj');
+  renameSync(chapterPath(2), moved);
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-main').click();
+  await expect(book.locator('.chapters li', { hasText: '第10话 两句对白' })).toContainText('文件待定位');
+  await book.locator('.row-resume').click();
+  await page.locator('.rd-chapter').click();
+  await page.getByRole('menuitemcheckbox', { name: /第10话 两句对白/ }).click();
+  await expect(page.locator('.rd-empty')).toContainText('无法打开本章，请在书架核对工程路径。');
+  page.once('dialog', (dialog) => void dialog.accept(moved));
+  await page.getByRole('button', { name: '重新定位工程…' }).click();
+  await expect(status(page)).toContainText('已重新定位本章工程。');
+  await expect(odometer(page)).toHaveText('01/01');
+  await expect(page.locator('.rd-empty')).toHaveCount(0);
+});

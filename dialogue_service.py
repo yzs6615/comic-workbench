@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from auto_dialogue import box_overlap, polygon_box
+from auto_dialogue import box_overlap, lettering_pixels, polygon_box
 
 
 @dataclass(frozen=True)
@@ -95,8 +95,15 @@ def commit_found_dialogue(
         removed_snapshot = project.delete_regions(page_id, to_remove) if to_remove else None
         added_ids = []
         for item in fresh:
-            bubble = project.add_bubble(page_id, item.points)
-            project.update_bubble(replace(bubble, source=item.text, source_origin="ocr"))
+            # The translation starts as large as the original lettering; it shrinks only if it must to fit.
+            # It also runs the way the original does: vertical originals get columns read right to left.
+            # Lettering drawn on the artwork stays as drawn; its translation goes, small, in the box beside it.
+            beside = getattr(item, "beside", None)
+            size = getattr(item, "caption_size", None) if beside else None
+            bubble = project.add_bubble(page_id, item.points, size or lettering_pixels(getattr(item, "glyph", 0.0)),
+                                        writing="vertical" if getattr(item, "vertical", False) else "horizontal")
+            project.update_bubble(replace(bubble, source=item.text, source_origin="ocr", layout_points=beside))
+            project.mark_found(bubble.id)   # as found: a later re-find may still replace it
             added_ids.append(bubble.id)
 
         project.mark_scanned(page_id, version_id=expected_version)

@@ -10,6 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# How machine drafts are proofread (the web window's 校对方式; the desktop window always uses "every"):
+#   "every"      逐句定稿 — every line waits to be made final, one by one;
+#   "anomalies"  只看异常 — only 原文疑点 wait for the person; the other drafts can go out as they are;
+#   "accept"     全按建议 — doubts take the model's suggested reading by themselves, nothing waits.
+REVIEW_MODES = ("anomalies", "accept", "every")
+
+
 @dataclass(frozen=True)
 class Task:
     title: str
@@ -41,6 +48,7 @@ def next_task(
     failed: int = 0,
     needs_rescan: int = 0,
     cancelled: int = 0,
+    review_mode: str = "every",
 ) -> Task:
     remaining = n["pages"] - n["scanned"]
     missing = n["regions"] - n["translated"]
@@ -80,9 +88,16 @@ def next_task(
     if blank and blank == missing:
         return Task(f"{blank} 处缺少原文", "先定位空白气泡，填写原文或识别选区，再翻译。", "定位空白气泡", "source")
     if missing:
-        return Task(f"还有 {missing} 句待翻译", "先看有没有漏掉的对白，按 N 可以补画。翻译后逐句检查。", "翻译整章", "translate")
+        after = {"every": "翻译后逐句检查。", "accept": "翻译后原文疑点会自动按建议改正。"}.get(
+            review_mode, "翻译后只需看模型标出的原文疑点。")
+        return Task(f"还有 {missing} 句待翻译", f"先看有没有漏掉的对白，按 N 可以补画。{after}", "翻译整章", "translate")
     if n["doubts"]:
         return Task(f"{n['doubts']} 处原文存疑", "对照画面核实识别结果，再校对译文和排版。", "核对原文", "doubt")
+    if review and review_mode != "every":
+        doubts = ("原文疑点会自动按建议改正。" if review_mode == "accept"
+                  else "原文疑点出现时才需要你过目。")
+        return Task("译文已就绪，可以导出", f"{review} 句机器稿不必逐句定稿；想改哪句，点开直接改。{doubts}",
+                    "选择导出格式", "export")
     if review:
         if draft:
             return Task(f"还剩 {review} 句待定稿", "在右侧改译文，画面会同步更新。按 Ctrl+Enter 确认并跳到下一句。", "定稿并继续", "confirm")
@@ -98,18 +113,21 @@ def compute_workflow_state(
     selected_bubble=None,
     last_output: Path | None = None,
     output_revision=None,
+    review_mode: str = "every",
 ) -> WorkflowSnapshot:
     """Single source of truth for chapter progress, next task, and export freshness."""
     n = project.progress()
     scan = project.scan_summary()
     rev = project.edit_revision()
+    # Outside 逐句定稿 a translated line is ready as it is; only 原文疑点 hold the chapter back.
+    ready = n["final"] if review_mode == "every" else n["translated"]
     export_up_to_date = bool(
         not running
         and last_output is not None
         and last_output.is_dir()
         and output_revision == rev
         and n["pages"]
-        and n["final"] == n["regions"]
+        and ready == n["regions"]
         and not n["doubts"]
         and n["scanned"] == n["pages"]
         and scan["failed"] == 0
@@ -137,6 +155,7 @@ def compute_workflow_state(
             failed=scan["failed"],
             needs_rescan=scan["needs_rescan"],
             cancelled=scan["cancelled"],
+            review_mode=review_mode,
         )
 
     pages, regions = n["pages"], n["regions"]
@@ -144,7 +163,7 @@ def compute_workflow_state(
         pages > 0,
         pages > 0 and n["scanned"] >= pages and scan["failed"] == 0,
         regions > 0 and n["translated"] >= regions,
-        regions > 0 and n["final"] >= regions and n["doubts"] == 0,
+        regions > 0 and ready >= regions and n["doubts"] == 0,
         export_up_to_date,
     ]
     if pages and done[1] and regions == 0:

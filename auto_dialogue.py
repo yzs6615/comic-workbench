@@ -57,6 +57,11 @@ SIZE_APART = 1.6
 LEAK_SOLIDITY = 0.76
 LEAK_LOOSE = 0.9
 LEAK_FAR = 0.05
+# Lettering written on the artwork beside a figure can sit in a white area that is almost convex
+# and has no neck: the open background of the panel, running on round the figure. Over 254 balloons
+# in 3 chapters, at most 9% of a balloon's area lay over 3 glyphs from its text (a caption on a
+# plain panel background); such a background held 32%.
+OPEN_FAR = 0.2
 # A balloon cut free of a leak keeps its own inked border almost all the way round; a shape carved
 # out of an open panel background would be cut everywhere.
 SEAL_CUT = 0.4
@@ -80,6 +85,12 @@ LINE_REACH = 2.0
 HALO_ROOM = 0.1
 # Lettering drawn at a slant gets boxes turned with it once it leans this many degrees.
 SLANT_MIN = 3.0
+# Leaning lettering (a phone message drawn at an angle) can come out of the line head as one box
+# over several lines, overlapping the boxes of single lines. Leaning boxes this close in angle that
+# overlap are one block; when one of them is too square to be a line, or two share this much of the
+# smaller one, the block's lines are found again from the text mask, stood upright.
+RESTACK_ANGLE = 6.0
+RESTACK_SHARED = 0.25
 # Plain boxes that still cover this share of the smaller one are pieces of one line of speech.
 PLAIN_MERGE = 0.25
 # Horizontal lettering this much larger than the dialogue, lying on the artwork of a vertical page,
@@ -87,6 +98,7 @@ PLAIN_MERGE = 0.25
 # ("誰かたおれてるぞー！") or on a drawn-out vowel in hiragana ("うままー"; a katakana word such as
 # パーティー on a sign ends in ー too).
 DISPLAY_SIZE = 1.4
+ARTWORK_CONFIDENCE = 0.5   # lettering on the artwork read less surely than this is likely texture
 SPEECH_END = re.compile(r"[！？!?…‥]$")
 DRAWL_END = re.compile(r"[ー〜～]$")
 HIRAGANA = re.compile(r"[\u3041-\u309f]")
@@ -134,6 +146,23 @@ class FoundDialogue:
     vertical: bool
     confidence: float
     in_balloon: bool
+    glyph: float = 0.0       # the original lettering's line width across the writing (page pixels); 0 unknown
+    artwork: bool = False    # lettering drawn on the artwork (a title, sign or print), kept only when asked
+    beside: list | None = None   # where its translation is lettered instead, beside it (see margin_notes)
+    caption_size: int | None = None
+
+
+# A detected line is wider than its ink (measured on real chapters: 1.37 times the widest glyph's ink across
+# the column), and a CJK glyph's ink fills about 0.92 of its em. So the em of the original lettering is
+# about 0.8 of the detected line width; translations are set at that size, then fitted to the balloon.
+GLYPH_TO_PIXELS = 0.8
+
+
+def lettering_pixels(glyph: float) -> int | None:
+    """The font size, in page pixels, that matches original lettering of this detected line width."""
+    if not glyph or glyph <= 0:
+        return None
+    return max(10, min(400, round(glyph * GLYPH_TO_PIXELS)))
 
 
 def missing_models() -> list[Path]:
@@ -189,6 +218,54 @@ def plain_outline(quads, pad: float, size) -> list[tuple[float, float]]:
     corners = turned([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], cv2.invertAffineTransform(matrix))
     width, height = size
     return [(min(max(float(x), 0.0), width - 1.0), min(max(float(y), 0.0), height - 1.0)) for x, y in corners]
+
+
+PAPER_LEAST = 170       # paper is at least this light
+PAPER_TRIM_LEAST = 0.03 # a trim that takes less than this share of the box is not worth a new outline
+PAPER_KEEP = 0.55       # nor one that leaves less than this share: the lettering is not on paper
+
+
+def on_paper(gray: np.ndarray, outline, quads, glyph: float) -> list[tuple[float, float]] | None:
+    """The box round lettering on paper, cut back to the paper round its lines: drawing that reaches into
+    a corner of the box (a head over the edge of the balloon, the balloon's own border) left out. None
+    when that changes little, or the lettering is not on paper after all."""
+    pts = np.asarray(outline, np.float32)
+    height, width = gray.shape
+    x0, y0 = np.maximum(np.floor(pts.min(axis=0)).astype(int) - 2, 0)
+    x1, y1 = np.minimum(np.ceil(pts.max(axis=0)).astype(int) + 3, (width, height))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    local = gray[y0:y1, x0:x1]
+    box = np.zeros(local.shape, np.uint8)
+    cv2.fillPoly(box, [np.round(pts - (x0, y0)).astype(np.int32)], 1)
+    paper = float(np.percentile(local[box > 0], 90))
+    if paper < PAPER_LEAST:
+        return None
+    # Ink, thickened so the hatching and tone of a drawing read as one dark patch.
+    reach = max(1, round(glyph * 0.04))
+    ink = cv2.dilate((local < paper - 60).astype(np.uint8), np.ones((2 * reach + 1, 2 * reach + 1), np.uint8))
+    lines = np.zeros_like(box)
+    for quad in quads:
+        cv2.fillPoly(lines, [np.round(np.asarray(quad, np.float32) - (x0, y0)).astype(np.int32)], 1)
+    open_paper = ((1 - ink) | lines) & box
+    count, labels = cv2.connectedComponents(open_paper, connectivity=4)
+    touching = np.unique(labels[(lines > 0) & (open_paper > 0)])
+    kept = np.isin(labels, touching[touching > 0]).astype(np.uint8)
+    # Smooth: specks of ink in the paper (marks, dots) stay inside; the outline is one piece.
+    close = max(3, round(glyph * 0.3)) | 1
+    kept = cv2.morphologyEx(kept, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8)) & box
+    contours, _ = cv2.findContours(kept, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    biggest = max(contours, key=cv2.contourArea)
+    whole = float(box.sum())
+    area = cv2.contourArea(biggest)
+    if area > (1 - PAPER_TRIM_LEAST) * whole or area < PAPER_KEEP * whole:
+        return None
+    shape = cv2.approxPolyDP(biggest, 1.5, True)[:, 0]
+    if len(shape) < 3:
+        return None
+    return [(float(x + x0), float(y + y0)) for x, y in shape]
 
 
 def hug_lines(quads, pad: float, outline) -> list[tuple[float, float]] | None:
@@ -1085,6 +1162,22 @@ class DialogueFinder:
         return float((distance > 2 * glyph).mean()) > LEAK_FAR
 
     @staticmethod
+    def open_background(shape: np.ndarray, box, glyph: float) -> bool:
+        """Whether a white area, leaks and spills cut off, is still the open background of the panel."""
+        _ys, _xs, distance = DialogueFinder.text_distance(shape, box)
+        return float((distance > 3 * glyph).mean()) > OPEN_FAR
+
+    @staticmethod
+    def open_outline(outline, box, glyph: float) -> bool:
+        """open_background for a balloon's outline on the page."""
+        pts = np.asarray(outline, np.float32)
+        x0, y0 = (np.floor(pts.min(axis=0)) - 2).astype(int)
+        x1, y1 = (np.ceil(pts.max(axis=0)) + 3).astype(int)
+        shape = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(shape, [np.round(pts - (x0, y0)).astype(np.int32)], 1)
+        return DialogueFinder.open_background(shape, (box[0] - x0, box[1] - y0, box[2] - x0, box[3] - y0), glyph)
+
+    @staticmethod
     def fill_specks(shape: np.ndarray, glyph: float) -> np.ndarray:
         """A white area with the small holes glyphs and marks leave filled in.
 
@@ -1301,13 +1394,13 @@ class DialogueFinder:
         cv2.fillPoly(shape, [np.round(pts - (x0, y0)).astype(np.int32)], 1)
         local = (box[0] - x0, box[1] - y0, box[2] - x0, box[3] - y0)
         if not DialogueFinder.leaks(shape, local, glyph):
-            return list(points)
+            return None if DialogueFinder.open_background(shape, local, glyph) else list(points)
         sealed = DialogueFinder.seal(shape, local, glyph)
         if sealed is None:
             return None
         bx0, by0 = max(0, int(local[0])), max(0, int(local[1]))
         covered = sealed[by0:int(math.ceil(local[3])), bx0:int(math.ceil(local[2]))]
-        if covered.size == 0 or covered.mean() < TEXT_COVERED:
+        if covered.size == 0 or covered.mean() < TEXT_COVERED or DialogueFinder.open_background(sealed, local, glyph):
             return None
         return DialogueFinder.outline_points(sealed, x0, y0)
 
@@ -1558,6 +1651,108 @@ class DialogueFinder:
         return (x0, new_start, x1, new_end) if vertical else (new_start, y0, new_end, y1)
 
     @staticmethod
+    def restack_slanted(lines, ink: np.ndarray, page_vertical: bool) -> list:
+        """The detected lines, with leaning blocks the line head lumped together split into their lines.
+
+        lines: (quad, score) pairs; ink: the 0/1 text mask.
+        """
+        quads = [np.asarray(q, np.float32).reshape(4, 2) for q, _ in lines]
+        slants = [quad_slant(q) for q in quads]
+        leaning = [i for i, slant in enumerate(slants) if abs(slant) >= SLANT_MIN]
+        parent = {i: i for i in leaning}
+
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for k, a in enumerate(leaning):
+            for b in leaning[k + 1:]:
+                if abs(slants[a] - slants[b]) <= RESTACK_ANGLE and shared_area(quads[a], quads[b]) > 0:
+                    parent[root(a)] = root(b)
+        blocks: dict[int, list[int]] = {}
+        for i in leaning:
+            blocks.setdefault(root(i), []).append(i)
+        dropped, added = set(), []
+        for members in blocks.values():
+            if len(members) < 2:
+                continue
+            directions = [DialogueFinder.orientation(quads[i]) for i in members]
+            areas = {i: float(cv2.contourArea(quads[i])) for i in members}
+            lumped = None in directions or any(
+                shared_area(quads[a], quads[b]) > RESTACK_SHARED * min(areas[a], areas[b])
+                for k, a in enumerate(members) for b in members[k + 1:])
+            if not lumped:
+                continue
+            known = [v for v in directions if v is not None]
+            vertical = sum(known) * 2 >= len(known) if known else page_vertical
+            found = DialogueFinder.stacked_lines([quads[i] for i in members], ink, vertical)
+            if found is None or len(found) < max(2, len(known)):
+                continue
+            score = max(lines[i][1] for i in members)
+            dropped.update(members)
+            added.extend((quad, score) for quad in found)
+        if not dropped:
+            return list(lines)
+        return [line for i, line in enumerate(lines) if i not in dropped] + added
+
+    @staticmethod
+    def stacked_lines(quads, ink: np.ndarray, vertical: bool) -> list[np.ndarray] | None:
+        """The lines of leaning lettering inside these boxes, found in the text mask stood upright.
+
+        Rows (columns, written vertically) of mask with clear gaps between them are the lines; each
+        is boxed with the margin the line head leaves round its own lines. None when the mask shows
+        fewer than two lines.
+        """
+        height, width = ink.shape
+        slant = float(np.median([quad_slant(q) for q in quads]))
+        points = np.concatenate(quads)
+        x0, y0 = np.maximum(np.floor(points.min(axis=0)).astype(int) - 2, 0)
+        x1, y1 = np.minimum(np.ceil(points.max(axis=0)).astype(int) + 3, (width, height))
+        inside = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        for q in quads:                 # one at a time: filled together, overlaps would cancel out
+            cv2.fillConvexPoly(inside, np.round(q - (x0, y0)).astype(np.int32), 1)
+        local = ink[y0:y1, x0:x1] & inside
+        matrix = cv2.getRotationMatrix2D(tuple(float(v) for v in points.mean(axis=0) - (x0, y0)), slant, 1.0)
+        corners = turned([(0, 0), (x1 - x0, 0), (x1 - x0, y1 - y0), (0, y1 - y0)], matrix)
+        ux0, uy0 = np.floor(corners.min(axis=0)).astype(int)
+        ux1, uy1 = np.ceil(corners.max(axis=0)).astype(int)
+        matrix[:, 2] -= (ux0, uy0)
+        upright = cv2.warpAffine(local, matrix, (int(ux1 - ux0 + 1), int(uy1 - uy0 + 1)), flags=cv2.INTER_NEAREST)
+        if vertical:
+            upright = upright.T
+        profile = upright.sum(axis=1)
+        if not profile.any():
+            return None
+        filled = profile > 0.04 * profile.max()
+        runs, start = [], None
+        for k, on in enumerate([*filled, False]):
+            if on and start is None:
+                start = k
+            elif not on and start is not None:
+                runs.append((start, k))
+                start = None
+        thickest = max(b - a for a, b in runs)
+        runs = [(a, b) for a, b in runs if b - a >= 0.3 * thickest]
+        if len(runs) < 2:
+            return None
+        pad = 0.25 * float(np.median([b - a for a, b in runs]))
+        back = cv2.invertAffineTransform(matrix)
+        found = []
+        for a, b in runs:
+            along = np.nonzero(upright[a:b].any(axis=0))[0]
+            c0, c1 = float(along[0]) - pad, float(along[-1] + 1) + pad
+            r0, r1 = a - pad, b + pad
+            corners = [(c0, r0), (c1, r0), (c1, r1), (c0, r1)]
+            if vertical:
+                corners = [(r, c) for c, r in corners]
+            quad = turned(corners, back) + np.array([x0, y0], np.float32)
+            quad[:, 0] = quad[:, 0].clip(0, width - 1)
+            quad[:, 1] = quad[:, 1].clip(0, height - 1)
+            found.append(quad.astype(np.float32))
+        return found
+
+    @staticmethod
     def extend_quad(quad, ink: np.ndarray, vertical: bool, others=()) -> np.ndarray | None:
         """extend_line for a detected line box, which may lean; None when nothing was taken in.
 
@@ -1644,6 +1839,13 @@ class DialogueFinder:
         return glyph >= DISPLAY_SIZE * dialogue_glyph and not said
 
     @staticmethod
+    def worth_translating(text: str, confidence: float) -> bool:
+        """Whether lettering on the artwork says something to translate: words, not a clock or stray marks."""
+        written = len(WRITTEN.findall(text))
+        letters = len(re.findall(r"[A-Za-z]", text))
+        return confidence >= ARTWORK_CONFIDENCE and (written >= 2 or letters >= 3)
+
+    @staticmethod
     def join_plain(kept: list, shape) -> list:
         """Give lettering outside balloons its box, joining boxes that cover one another.
 
@@ -1701,14 +1903,21 @@ class DialogueFinder:
                     entry[4] = cut_away(entry[4], other[4]) or entry[4]
         return kept
 
-    def find(self, image: np.ndarray, skip_boxes=()) -> list[FoundDialogue]:
-        """Dialogue on one page, in reading order. image: BGR uint8. Boxes in skip_boxes are left alone."""
+    def find(self, image: np.ndarray, skip_boxes=(), artwork: bool = False) -> list[FoundDialogue]:
+        """Dialogue on one page, in reading order. image: BGR uint8. Boxes in skip_boxes are left alone.
+
+        artwork: also keep lettering drawn on the artwork (titles, signs, print) worth translating,
+        marked artwork, which is otherwise left out as no speech.
+        """
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         elif image.shape[2] == 4:
             image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
         blocks, lines, mask = self.detect(image)
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        ink = (mask > 0.3).astype(np.uint8)
+        directions = [v for v in (self.orientation(q) for q, _score in lines) if v is not None]
+        lines = self.restack_slanted(lines, ink, sum(directions) * 2 >= len(directions) if directions else True)
 
         quads = [quad for quad, _score in lines]
         line_boxes = [(*q.min(axis=0), *q.max(axis=0)) for q in quads]
@@ -1737,7 +1946,6 @@ class DialogueFinder:
         labels = self.balloon_labels(open_area, line_boxes)
         # Lettering outside any balloon has only its box to go by: take in the characters the line
         # head left off either end (widely spaced hand lettering). Lines in a balloon keep their own.
-        ink = (mask > 0.3).astype(np.uint8)
         known_page = [v for v in map(self.orientation, quads) if v is not None]
         page_upright = sum(known_page) * 2 >= len(known_page) if known_page else True
         grown_boxes, grown_quads = list(line_boxes), list(quads)
@@ -1762,6 +1970,7 @@ class DialogueFinder:
         known = [v for v in map(self.orientation, quads) if v is not None]
         page_vertical = sum(known) * 2 >= len(known) if known else True
         outlines: dict[int, list] = {}
+        papered: set[int] = set()       # entries whose lines lie in one white area of the page
         for members in by_balloon.values():
             votes = [v for v in (self.orientation(quads[i]) for i in members) if v is not None]
             vertical = sum(votes) * 2 >= len(votes) if votes else page_vertical
@@ -1769,6 +1978,7 @@ class DialogueFinder:
             split = self.split_balloon(open_area, [[line_boxes[i] for i in c] for c in clusters],
                                        vertical) if len(clusters) > 1 else None
             if split is None:
+                papered.add(len(entries))
                 entries.append((None, members))
                 continue
             for group, outline in split:
@@ -1778,6 +1988,7 @@ class DialogueFinder:
                 glyph = float(np.median([self.glyph(line_boxes[i]) for i in lines_in]))
                 # False: this part is no balloon, and its text gets a plain box.
                 outlines[len(entries)] = self.checked_outline(outline, box, glyph) or False
+                papered.add(len(entries))
                 entries.append((None, lines_in))
 
         kept = []
@@ -1794,11 +2005,14 @@ class DialogueFinder:
             outline = outlines.get(entry_index)
             outline = None if outline is False else outline or self.balloon(
                 open_area, box, glyph, [line_boxes[i] for i in members])
-            if outline is not None and self.halo(gray, outline, box, glyph):
-                outline = None      # the white rim round lettering on dark artwork, not a balloon
+            # The open white background of the panel round lettering beside a figure is no balloon;
+            # but the lettering lies on plain white, where the line head saw all of every line.
+            on_white = outline is not None and self.open_outline(outline, box, glyph)
+            if on_white or (outline is not None and self.halo(gray, outline, box, glyph)):
+                outline = None      # or the white rim round lettering on dark artwork, not a balloon
             entry_quads = [quads[i] for i in members]
             in_balloon = outline is not None
-            if not in_balloon:
+            if not in_balloon and not on_white:
                 entry_quads = [grown_quads[i] for i in members]
                 box = (min(box[0], *(grown_boxes[i][0] for i in members)),
                        min(box[1], *(grown_boxes[i][1] for i in members)),
@@ -1810,6 +2024,11 @@ class DialogueFinder:
             if not entry[5] and len(entry[1]) > 1:
                 pad = max(6.0, 0.25 * float(np.median([quad_glyph(q) for q in entry[1]])))
                 entry[4] = hug_lines(entry[1], pad, entry[4]) or entry[4]
+        # A balloon that could not be cut free of what runs into it (a head drawn over its edge) gets a
+        # box round its text; that box keeps to the balloon's paper and leaves the drawing in its corners.
+        for entry in kept:
+            if not entry[5] and entry[0] in papered:
+                entry[4] = on_paper(gray, entry[4], entry[1], entry[3]) or entry[4]
         reads = None if self.reader == "manga" else [self.read_group(image, k[1], page_vertical) for k in kept]
         if self.manga_reader([text for text, _, _ in reads or []]) is not None:
             reads = [self.read_group(image, k[1], page_vertical, "manga", (r[0], r[2]) if reads else None)
@@ -1822,13 +2041,14 @@ class DialogueFinder:
         boxes = []
         for (entry_index, _members_quads, box, glyph, outline, in_balloon), (text, vertical, confidence) \
                 in zip(kept, reads):
-            if self.on_artwork(text, vertical, in_balloon, page_vertical, glyph, dialogue_glyph):
+            drawn = self.on_artwork(text, vertical, in_balloon, page_vertical, glyph, dialogue_glyph)
+            if drawn and not (artwork and self.worth_translating(text, confidence)):
                 continue    # a title, author credit, sign or print drawn on the artwork
             if not meaningful(text) and not (in_balloon and re.search(r"[…！？!?]", text)):
                 continue    # stray marks from speed lines, screentone or panel borders
             if not in_balloon and confidence < 0.6 and len(text) <= 2:
                 continue
-            found.append(FoundDialogue(outline, text, vertical, confidence, in_balloon))
+            found.append(FoundDialogue(outline, text, vertical, confidence, in_balloon, float(glyph), drawn))
             boxes.append(polygon_box(outline))
         return [found[i] for i in reading_order(boxes)]
 

@@ -1,8 +1,12 @@
-"""Build text-only localization requests from the active version of each page."""
+"""Build localization requests from the active version of each page.
+
+The requests are text; each names the lines whose picture of the page may go with it.
+"""
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import atan2, degrees, hypot
 
 from font_catalog import model_font_catalog
 
@@ -10,6 +14,12 @@ from font_catalog import model_font_catalog
 class TranslationRequest:
     ids: list[int]
     messages: list[dict[str, str]]
+    # Lines found outside any balloon (a shirt's print, a sign, a monologue): a model that can see
+    # may be shown the page round them, to tell which they are and what a pun on the artwork means.
+    pictures: list[int] = field(default_factory=list)
+
+
+MAX_PICTURES = 12           # per batch: at most about 12 000 tokens of pictures
 
 
 _BRIEFS = {
@@ -59,12 +69,41 @@ _OUTPUT = (
     'dialogue 中带 "ocr":true 的原文由本机文字识别读出，偶有认错的字。翻译 target_ids 时结合上下文顺带核对：'
     '只有当某句原文明显是识别错误时（形近字认错、浊点或小字漏判、缺字多字，使这一处不成词、整句说不通），'
     '才在该条译文里加 source_check：{"quote":"原文中可疑的一小段，逐字照抄","fix":"按字形和上下文推断的正确写法",'
-    '"reason":"一句简短中文理由"}，译文按改正后的意思翻译。'
+    '"quote_meaning":"按识别出的原样读，这一小段在这里是什么意思，读不通就写读不通",'
+    '"fix_meaning":"换成建议写法后是什么意思","reason":"一句简短中文理由"}，'
+    '两种意思都用中文写，让不懂原文的人也能判断到底有没有认错。译文按改正后的意思翻译。'
     '漫画里故意的写法不是错误，照原文保留、不要标：口癖、方言、婴儿腔或醉话（如「いらちゃいまちぇ」）、'
     '拉长音和小字（如「ですぅ」）、用片假名或平假名写普通词（如「ベンリ」「スミっこ」）、口语省略（如「いいとこ」）、'
     '拟声词和人名。没有把握就不要加 source_check，大多数对白都不需要。'
+    '带 "outside_balloon":true 的原文不在对话气泡里，可能是内心独白、旁白、标题、拟声拟态词，'
+    '或印在物品上的字（衣服、招牌、包装、手机屏幕）。先按内容和上下文判断是哪一种：独白和旁白照常按语气翻译；'
+    '确定是印在物品上的字时，按标语或招牌的口吻译，不加对白语气词。'
+    '印字常被图案隔开，识别时容易漏字，可结合 source_check 核对。'
+    '遇到谐音、双关、文字游戏、俗语改写、图文呼应或故意无厘头的文字（如衣服上的怪标语）时，先想清楚原文好笑在哪，'
+    '在该条译文里先写 pun_note 再写 text：pun_note 用一两句中文说明原文字面意思、笑点在哪、译文怎么处理。'
+    'text 要让只懂目标语言、看不到原文的读者一看就懂、能会心一笑：逐词直译读起来不通或不好笑时就不要直译，'
+    '改用目标语言里现成的谐音、俗语或流行说法重新造一个笑点相近的梗，并和画面对得上；'
+    '宁可意译，也不要留下读者看不懂的硬译。没有梗的句子不加 pun_note。'
+    '原梗在译文里没能完整保留时（多数谐音梗都是这样），再加 reader_note：印在画框外给读者看的译注，'
+    '一句中文、不超过 50 字，只讲原文的梗是什么，不写译文怎么处理，'
+    '例如「日语“干物”既指鱼干，也指不打扮、窝在家的人。」。梗已经完整保留时不加 reader_note。'
 )
 _BATCH = {"quick": 24, "standard": 24, "fine": 48}
+
+
+def outside_balloon(points) -> bool:
+    """Whether a found region is the box drawn round lettering with no balloon round it.
+
+    Such a box has straight sides in two square directions (level, or turned with leaning
+    lettering); a balloon's outline follows its curve.
+    """
+    if not points or len(points) < 4:
+        return False
+    angles = []
+    for (x0, y0), (x1, y1) in zip(points, [*points[1:], points[0]]):
+        if hypot(x1 - x0, y1 - y0) >= 1:
+            angles.append(degrees(atan2(y1 - y0, x1 - x0)) % 90)
+    return len(angles) >= 4 and all(min(abs(a - angles[0]), 90 - abs(a - angles[0])) <= 2 for a in angles)
 
 
 def language_key(value):
@@ -81,6 +120,8 @@ def _chapter_lines(project, target_language):
             }
             if bubble.source_origin == "ocr":
                 line["ocr"] = True
+                if outside_balloon(getattr(bubble, "points", None)):
+                    line["outside_balloon"] = True
             if (bubble.translation_state in ("manual", "confirmed") and bubble.translation.strip()
                     and language_key(bubble.translation_language) == language_key(target_language)):
                 line["reference_translation"] = bubble.translation
@@ -154,6 +195,7 @@ def build_requests(project, metadata: dict, target_ids: list[int], tier: str,
                 neighbors = {j for i in batch for j in (i - 1, i, i + 1) if 0 <= j < len(lines)}
                 scope = [lines[j] for j in sorted(neighbors)]
             ids = [lines[i]["id"] for i in batch]
+            pictures = [lines[i]["id"] for i in batch if lines[i].get("outside_balloon")][:MAX_PICTURES]
             payload = {
                 "target_language": target_language, "target_ids": ids, "font_catalog": font_catalog,
                 **_notes(metadata, tier, scope, target_language), "dialogue": scope,
@@ -174,5 +216,5 @@ def build_requests(project, metadata: dict, target_ids: list[int], tier: str,
                 {"role": "system", "content": brief},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
             ]
-            requests.append(TranslationRequest(ids=ids, messages=messages))
+            requests.append(TranslationRequest(ids=ids, messages=messages, pictures=pictures))
     return requests

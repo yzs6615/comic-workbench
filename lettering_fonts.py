@@ -3,7 +3,8 @@
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtGui import QFontDatabase, QGuiApplication
+from PySide6.QtCore import QPointF
+from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QPainterPath
 
 
 FONT_DIR = Path(__file__).with_name("fonts")
@@ -62,3 +63,34 @@ FONT_MENU = {
     "泰语": (("手写对白 · Mali", "Mali"),),
     "阿拉伯语": (("手写书法 · Aref Ruqaa", "Aref Ruqaa"),),
 }
+
+
+# How much of its size an original's ideographs fill with ink: detected lines measure 1.37 times their ink
+# across, and the original's size is taken as 0.8 of a line (auto_dialogue.GLYPH_TO_PIXELS).
+REFERENCE_FILL = 0.91
+_fills: dict[str, float] = {}
+
+
+def face_fill(font: QFont) -> float:
+    """How much of the size this face's ideographs fill with ink: the ink of 国, over its size.
+
+    Faces differ a lot (Noto Sans 0.83, Smiley Sans 0.73, ZCOOL QingKe HuangYou 0.67), so at one size
+    some look a size or two smaller than others, and smaller than the original they replace.
+    """
+    key = font.family()                     # by the regular weight: turning words bold never resizes them
+    if key not in _fills:
+        probe = QFont(font)
+        probe.setBold(False)
+        probe.setPixelSize(100)
+        path = QPainterPath()
+        path.addText(QPointF(0, 100), probe, "国")
+        box = path.boundingRect()
+        # By area: a narrow, tall face looks as large as a square one of the same ink.
+        _fills[key] = (box.width() * box.height()) ** .5 / 100 if not box.isEmpty() else REFERENCE_FILL
+    return _fills[key]
+
+
+def size_adjust(font: QFont) -> float:
+    """How much larger to set this face than the size asked, so its ideographs look as large as an
+    original's of that size (as CSS font-size-adjust does by ideograph height)."""
+    return min(1.4, max(0.85, REFERENCE_FILL / face_fill(font)))

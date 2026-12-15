@@ -1,11 +1,13 @@
 from dataclasses import dataclass, replace
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import partial
 from time import perf_counter
 
 from font_catalog import resolve_model_font
 from storage import Bubble
 from translation_context import TranslationRequest, build_requests, language_key
+from translation_pictures import region_pictures
 from translation_provider import complete
 
 
@@ -77,8 +79,14 @@ def _adopt_emphasis(project, targets, ids, details):
     return chosen
 
 
-def run_translation(project, plan, config, progress, *, desktop_replies=None, started=None):
-    """Save each complete batch independently; a failed batch may be retried from the editor."""
+def run_translation(project, plan, config, progress, *, desktop_replies=None, started=None, on_reply=None,
+                    pictures=False):
+    """Save each complete batch independently; a failed batch may be retried from the editor.
+
+    on_reply(batch_size, received, thinking): how far the model's reply to the current batch has come.
+    pictures: show the model the page round each batch's lines found outside balloons (see
+    TranslationRequest.pictures); a service that cannot take pictures is sent the text alone.
+    """
     if not plan.targets:
         raise ValueError("范围内没有可翻译的原文。")
     start = perf_counter() if started is None else started
@@ -102,7 +110,11 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
             progress(f"{TIERS[plan.tier]} · 第 {index}/{len(plan.requests)} 批 · {len(request.ids)} 处对白")
             record["requests"] += 1
             try:
-                reply = (complete(config, request.messages, request.ids, language=plan.language) if desktop_replies is None
+                heard = None if on_reply is None else partial(on_reply, len(request.ids))
+                shown = region_pictures(project, request.pictures) if pictures and desktop_replies is None else []
+                reply = (complete(config, request.messages, request.ids, language=plan.language, on_reply=heard,
+                                  **({"pictures": shown} if shown else {}))
+                         if desktop_replies is None
                          else desktop_replies[request.ids[0]])
             except Exception as exc:
                 for field in ("input_tokens", "output_tokens"):
@@ -136,11 +148,11 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
                     check = details.get("source_check")
                     if not (check and bubble.source_origin == "ocr" and check["quote"] in bubble.source):
                         check = None
-                    project.set_source_check(bubble, check)
-                    batch_counts["source_check_count"] += check is not None
+                    batch_counts["source_check_count"] += project.set_source_check(bubble, check)
                     lettering = details["lettering"]
                     base = bubble.font_base_size or bubble.font_size
                     project.set_translation_advice(bubble, details, base_font_size=base)
+                    project.set_translation_note(bubble, details.get("pun_note"), details.get("reader_note"))
                     if "emphasis" in lettering or bubble.emphasis:
                         bubble = project.apply_model_emphasis(bubble, lettering["emphasis"] if key in emphasized else ())
                     if bubble.font_source == "manual":

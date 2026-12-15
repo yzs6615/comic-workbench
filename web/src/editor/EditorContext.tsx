@@ -1,0 +1,1443 @@
+// Editor state and actions. Each action is the web twin of a Workbench method in app.py; every
+// change goes through server/editor.py, and every reply carries the page as the server now has it.
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ApiError, openEvents, scopedApi, waitJob } from '../lib/api';
+import { flushAll, registerPending } from '../lib/pending';
+import { shell } from '../lib/shell';
+import type {
+  BubbleData, EditResponse, EditorState, EffectItem, EffectsView, ExportKind, InkLayer, Job, Lines, PageDetail, Point,
+  ReviewData, RoleConfirmed, StatusKey, TranslateScope, UndoState,
+  PageOcrFound, ReviewMode,
+} from '../lib/types';
+import { STATUS_HINTS, STATUS_LABELS } from '../lib/types';
+import { useWorkbench } from '../store';
+import { neighbourLine, nextPlace } from './geometry';
+
+export type Mode = 'normal' | 'cut' | 'delete';
+export type ShapeTarget = 'cut' | 'add' | 'points' | 'erase_points' | 'layout_points';
+export type DrawTarget =
+  | { kind: 'new' }
+  | { kind: 'shape'; id: number; target: ShapeTarget }
+  | { kind: 'split'; id: number; parts: Point[][] }
+  | { kind: 'merge'; id: number; other: number | null; ok: boolean }
+  /** 圈选并添加拟声词 / 重新圈定位置: the circled box becomes the effect's text box. */
+  | { kind: 'effect'; effect: EffectItem | null };
+
+/** SoundEffectDialog over the page: the effect being edited, previewed with the page's others. */
+export interface EffectEdit {
+  pageId: number;
+  version: number;
+  original: EffectItem | null;
+  draft: EffectItem;
+  others: EffectItem[];
+  fonts: EffectsView['fonts'];
+  stamp: number;
+}
+
+export interface CanvasHandle {
+  zoomBy(factor: number): void;
+  zoomTo(scale: number): void;
+  fit(): void;
+  reveal(id: number): void;
+  focus(): void;
+  isBusy(): boolean;
+  /** The last pointer position over the page, in page pixels (where Ctrl+V pastes). */
+  pointer(): Point | null;
+}
+
+export interface MenuRequest {
+  x: number;
+  y: number;
+  kind: 'region' | 'page' | 'rail';
+  id: number | null;
+  at?: Point | null;
+}
+
+const EMPTY_LINES: Lines = { lines: [], doubts: [], review: [], emptySources: [] };
+const EMPTY_UNDO: UndoState = { canUndo: false, canRedo: false, undoLabel: '', redoLabel: '' };
+
+const MODE_MESSAGES: Record<Mode, string> = {
+  cut: '切割模式：圈住气泡溢出的部分，松开就切掉，可以一直切。Esc 或 V 退出，Ctrl+Z 撤回。',
+  delete: '删除模式：点哪处对白就删哪处。Esc 或 V 退出，Ctrl+Z 撤回。',
+  normal: '已回到选择模式。',
+};
+
+const DRAW_MESSAGES: Record<ShapeTarget, string> = {
+  cut: '圈出要切掉的部分（可以圈到气泡外），松开即切掉。Esc 取消，Ctrl+Z 撤销。',
+  add: '圈出要补进气泡的部分，松开即补上。Esc 取消，Ctrl+Z 撤销。',
+  points: '沿新边界拖动，松开保存。Esc 取消。',
+  erase_points: '沿新边界拖动，松开保存。Esc 取消。',
+  layout_points: '沿新边界拖动，松开保存。Esc 取消。',
+};
+
+function useEditorState() {
+  const wb = useWorkbench();
+  const session = wb.session!;
+  // This opening of the chapter. Every request the editor makes carries it, and the server refuses
+  // one that arrives after another chapter was opened: an edit never lands in the wrong chapter,
+  // even if it leaves after the editor is gone (a typing delay, a request still queued).
+  const openId = useRef(session.openId).current;
+  const api = useMemo(() => scopedApi(openId), [openId]);
+  const [pageId, setPageId] = useState<number | null>(session.pages[0]?.id ?? null);
+  const [detail, setDetail] = useState<PageDetail | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [lines, setLines] = useState<Lines>(EMPTY_LINES);
+  const [undo, setUndo] = useState<UndoState>(EMPTY_UNDO);
+  const [clipboard, setClipboard] = useState(false);
+  const [mode, setModeState] = useState<Mode>('normal');
+  const [draw, setDraw] = useState<DrawTarget | null>(null);
+  const [peek, setPeek] = useState(false);
+  const [original, setOriginal] = useState(false);
+  const [zoom, setZoom] = useState({ scale: 1, fit: true });
+  const [menu, setMenu] = useState<MenuRequest | null>(null);
+  const [working, setWorking] = useState<string | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{ field: 'translation' | 'source'; stamp: number } | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [renaming, setRenaming] = useState<number | null>(null);
+  const [ocrResult, setOcrResult] = useState<{ pageId: number; id: number; text: string; current: string } | null>(null);
+  const [refindAsk, setRefindAsk] = useState<{ pages: number[] | null; replaceable: number; scope: string } | null>(null);
+  // id null: the whole page (Windows 文字识别 · 本页（逐条确认）).
+  const [ocrLanguage, setOcrLanguage] = useState<{ pageId: number; id: number | null } | null>(null);
+  // The translation sheet (TranslationDialog), and the 翻译记录 table.
+  const [translating, setTranslating] = useState<{
+    scope: TranslateScope; quick: boolean; stamp: number; ids?: number[]; language?: string;
+  } | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  // 整章校对: the scanned chapter, and the line to open on (else the first of 优先处理).
+  const [review, setReview] = useState<{ data: ReviewData; start: number | null; stamp: number } | null>(null);
+  // 导出整章: the format to show first, and whether to start at once (Ctrl+Shift+E · 存到导出文件夹).
+  const [exporting, setExporting] = useState<{ extension: string | null; start: boolean; stamp: number } | null>(null);
+  // 看图校对说话人与听话人 (review_roles), 角色与字体建议 (show_translation_advice), 章节资料 (edit_notes).
+  const [roleRoom, setRoleRoom] = useState<{ pageId: number; stamp: number } | null>(null);
+  const [advising, setAdvising] = useState<{ pageId: number; id: number; stamp: number } | null>(null);
+  const [notesOpen, setNotesOpen] = useState(false);
+  // 长短译文试排 (open_selected_variants), 字太小 · 检查整章 (review_text_sizes), 拟声词图层.
+  const [variantFor, setVariantFor] = useState<{ pageId: number; id: number; from: 'editor' | 'sizes'; stamp: number } | null>(null);
+  const [sizesOpen, setSizesOpen] = useState(false);
+  const [effectEdit, setEffectEdit] = useState<EffectEdit | null>(null);
+  // The edited effect, drawn in place of the page's layer while the dialog is open (and its text box).
+  const [effectsPreview, setEffectsPreview] = useState<{
+    pageId: number; layer: InkLayer | null; box: { x: number; y: number; width: number; height: number } | null;
+  } | null>(null);
+  // 页面处理: 裁边与超分 (prepare_image) and the page's recognised lines to confirm (OcrReviewDialog).
+  const [preparing, setPreparing] = useState<{ pageId: number; stamp: number } | null>(null);
+  const [pageOcr, setPageOcr] = useState<(PageOcrFound & { stamp: number }) | null>(null);
+  // 定稿并指定语言… (confirm_translation): the line asked about.
+  const [confirmAsFor, setConfirmAsFor] = useState<{ pageId: number; id: number; stamp: number } | null>(null);
+  const ocrTag = useRef<string | null>(null);          // Workbench.ocr_language: the last language chosen
+
+  const canvas = useRef<CanvasHandle | null>(null);
+  const copiedText = useRef<string | null>(null);   // what Ctrl+C put on the system clipboard
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const pageRequest = useRef(0);
+  const live = useRef({ pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode });
+  live.current = { pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode };
+
+  const { say, fail, setSession, setScan, setTranslate, toast } = wb;
+  const pageIds = session.pages.map((p) => p.id);
+  const selected: BubbleData | null = detail?.bubbles.find((b) => b.id === selectedId) ?? null;
+
+  // -- loading
+
+  const adoptState = useCallback(
+    (state: Partial<EditorState>) => {
+      if (state.session) setSession(state.session);
+      if (state.lines) setLines(state.lines);
+      if (state.undo) setUndo(state.undo);
+      if (state.scan) setScan(state.scan);
+      if (state.translate) setTranslate(state.translate);
+      if (state.clipboard !== undefined) setClipboard(state.clipboard);
+    },
+    [setScan, setSession, setTranslate],
+  );
+
+  const refreshState = useCallback(async () => {
+    try {
+      const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
+      if (state.session) adoptState(state);
+    } catch (error) {
+      fail(error);
+    }
+  }, [adoptState, fail]);
+
+  const loadPage = useCallback(
+    async (id: number | null, select: number | null | undefined = null) => {
+      const request = ++pageRequest.current;
+      setPageId(id);
+      if (id === null) {
+        setDetail(null);
+        setSelectedId(null);
+        return;
+      }
+      try {
+        const page = await api<PageDetail>('GET', `/api/session/pages/${id}`);
+        if (request !== pageRequest.current) return;
+        setDetail(page);
+        if (select !== undefined) setSelectedId(select !== null && page.bubbles.some((b) => b.id === select) ? select : null);
+      } catch (error) {
+        if (request === pageRequest.current) fail(error);
+      }
+    },
+    [fail],
+  );
+
+  /** Take in an edit's reply: the page, the chapter, the selection and the status message.
+   *  ``sent`` is the page-navigation count when the edit was made: if the user has moved to another
+   *  page since, the reply still updates the chapter but never pulls the view back to its page. */
+  const applyResponse = useCallback(
+    (response: EditResponse, { select = true, sent }: { select?: boolean; sent?: number } = {}) => {
+      adoptState(response);
+      const moved = sent !== undefined && sent !== pageRequest.current;
+      if (response.page) {
+        if (!moved || response.page.page.id === live.current.pageId) {
+          if (response.page.page.id !== live.current.pageId) pageRequest.current += 1;
+          setPageId(response.page.page.id);
+          setDetail(response.page);
+        }
+      } else if (response.pageId === null && live.current.pageId !== null
+                 && !response.session.pages.some((p) => p.id === live.current.pageId)) {
+        void loadPage(response.session.pages[0]?.id ?? null);
+      }
+      if (select && !moved) setSelectedId(response.selected ?? null);
+      if (response.message) say(response.message);
+    },
+    [adoptState, loadPage, say],
+  );
+
+  /** A request refused because another chapter is open now: said once, nothing reloaded. */
+  const failEdit = useCallback(
+    (error: unknown) => {
+      if (error instanceof ApiError && error.stale) {
+        toast(error.message, 'error');
+        return;
+      }
+      fail(error);
+    },
+    [fail, toast],
+  );
+
+  /** One edit at a time, in order: a reply never lands on a page newer than itself. */
+  const edit = useCallback(
+    (op: string, body: Record<string, unknown> = {}, { select = true, pageId: target }: { select?: boolean; pageId?: number } = {}) => {
+      const page = target ?? live.current.pageId;
+      if (page === null) return Promise.resolve(null);
+      const sent = pageRequest.current;
+      const run = queue.current.then(async () => {
+        try {
+          const response = await api<EditResponse>('POST', `/api/session/pages/${page}/edit`, { op, ...body });
+          applyResponse(response, { select, sent });
+          return response;
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) void loadPage(live.current.pageId, live.current.selectedId);
+          failEdit(error);
+          return null;
+        }
+      });
+      queue.current = run;
+      return run;
+    },
+    [api, applyResponse, failEdit, loadPage],
+  );
+
+  const post = useCallback(
+    (path: string, body?: unknown, method: 'POST' | 'PUT' = 'POST') => {
+      const sent = pageRequest.current;
+      const run = queue.current.then(async () => {
+        try {
+          const response = await api<EditResponse>(method, path, body);
+          applyResponse(response, { sent });
+          return response;
+        } catch (error) {
+          failEdit(error);
+          return null;
+        }
+      });
+      queue.current = run;
+      return run;
+    },
+    [api, applyResponse, failEdit],
+  );
+
+  // Leaving the chapter or closing the window waits for the edits already on their way.
+  useEffect(() => registerPending({ flush: () => queue.current.then(() => true, () => true), dirty: () => false }), []);
+
+  useEffect(() => {
+    void refreshState();
+    void loadPage(pageId, null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The practice chapter opens on its first line, cursor in the translation (start_practice).
+  useEffect(() => {
+    if (wb.intent !== 'practice' || !detail) return;
+    wb.setIntent(null);
+    const first = detail.bubbles[0];
+    if (first) {
+      setSelectedId(first.id);
+      setFocusRequest({ field: 'translation', stamp: Date.now() });
+    }
+  }, [detail, wb]);
+
+  // Pages just imported into this chapter: show the first of them (reload_pages(added[0])).
+  const seenAdded = useRef(wb.lastAdded?.stamp ?? 0);
+  useEffect(() => {
+    const added = wb.lastAdded;
+    if (!added || added.stamp === seenAdded.current) return;
+    seenAdded.current = added.stamp;
+    void loadPage(added.ids[0] ?? null, null);
+    void refreshState();
+  }, [loadPage, refreshState, wb.lastAdded]);
+
+  // Server-sent progress: scan state, pages the scan committed, chapter-wide changes.
+  useEffect(() => {
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const soon = (fn: () => void, ms = 250) => {
+      clearTimeout(pending);
+      pending = setTimeout(fn, ms);
+    };
+    const reloadCurrent = (attempt = 0) => {
+      if (canvas.current?.isBusy() && attempt < 20) {
+        setTimeout(() => reloadCurrent(attempt + 1), 400);   // refresh_page_regions waits for the edit in hand
+        return;
+      }
+      void loadPage(live.current.pageId, live.current.selectedId);
+    };
+    return openEvents({
+      scan: (data) => setScan(data),
+      // Each saved batch shows on the canvas as it lands (run_translation saves batch by batch).
+      translate: (data) => {
+        setTranslate(data);
+        if (data.landed) {
+          soon(() => void refreshState(), 150);
+          reloadCurrent();
+        }
+      },
+      page: (data) => {
+        soon(() => void refreshState());
+        if (data.pageId === live.current.pageId) reloadCurrent();
+      },
+      session: () => {
+        void refreshState();
+        reloadCurrent();
+      },
+      notice: (data) => (data.error ? toast(data.message, 'error') : say(data.message)),
+    });
+  }, [loadPage, refreshState, say, setScan, setTranslate, toast]);
+
+  // A scan's closing message, when it ends while this chapter is open (finish_auto_dialogue);
+  // the result of an earlier scan is not replayed on opening a chapter.
+  // With 自动接续 on, a scan that leaves every page found goes on to 翻译对白 (app.py
+  // finish_auto_dialogue → continue_workflow("translate"), which opens it only when the chapter's next
+  // step is translating): the sheet opens, and nothing is sent until it is confirmed there.
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    const scan = wb.scan;
+    if (wasRunning.current && !scan.running) {
+      if (scan.message) say(scan.message, scan.error ? 'warn' : 'info', 12000);
+      if (wb.prefs.autoContinue && !scan.cancelled && !scan.error && !scan.failed && !scan.queued) {
+        void refreshState().then(() =>
+          setTimeout(() => {
+            if (live.current.session.workflow.task.action === 'translate') continueRef.current.translate();
+          }, 300),
+        );
+      }
+    }
+    wasRunning.current = scan.running;
+  }, [refreshState, say, wb.prefs.autoContinue, wb.scan]);
+
+  // open_translation's finished(): the page again, the result in the status line or as an error,
+  // and after a whole chapter, on to its next step when 自动接续 is on.
+  const translateToken = useRef<number | null>(null);
+  const openReviewRef = useRef<() => void>(() => undefined);
+  /** Where 自动接续 goes next; set on every render so each opener sees the current state. */
+  const continueRef = useRef({ translate: () => {}, doubt: () => {}, export: () => {} });
+  useEffect(() => {
+    const t = wb.translate;
+    if (t.running) {
+      translateToken.current = t.token ?? null;
+      return;
+    }
+    if (translateToken.current === null || t.token !== translateToken.current) return;
+    translateToken.current = null;
+    void refreshState();
+    void loadPage(live.current.pageId, live.current.selectedId);
+    if (t.error) toast(t.detail ? `${t.detail}\n${t.error}` : t.error, 'error');
+    else if (t.detail) say(t.detail, 'info', 12000);
+    // resume_pending_continuation("check"), by 校对方式: the first 原文疑点 when there is one; 整章校对
+    // when every line waits for 定稿; 选择导出格式 when the chapter is ready to export.
+    if (t.continueCheck && wb.prefs.autoContinue) {
+      setTimeout(() => {
+        const action = live.current.session.workflow.task.action;
+        if (action === 'doubt') continueRef.current.doubt();
+        else if (action === 'review' || action === 'confirm') openReviewRef.current();
+        else if (action === 'export') continueRef.current.export();
+      }, 300);
+    }
+  }, [loadPage, refreshState, say, toast, wb.prefs.autoContinue, wb.translate]);
+
+  // -- selection and navigation
+
+  const select = useCallback((id: number | null) => {
+    setSelectedId(id);
+  }, []);
+
+  const goToPage = useCallback(
+    (id: number, selectId: number | null = null) => {
+      setMenu(null);
+      if (id === live.current.pageId) {
+        setSelectedId(selectId);
+        return Promise.resolve();
+      }
+      setDraw(null);
+      return loadPage(id, selectId);
+    },
+    [loadPage],
+  );
+
+  const goToLine = useCallback(
+    async (page: number, bubble: number, editField = false) => {
+      await goToPage(page, bubble);
+      setSelectedId(bubble);
+      requestAnimationFrame(() => canvas.current?.reveal(bubble));
+      if (editField) setFocusRequest({ field: 'translation', stamp: Date.now() });
+    },
+    [goToPage],
+  );
+
+  /** step_page / wheel_page: the next or previous page, with the boundary said out loud. */
+  const stepPage = useCallback(
+    (step: number, { wheel = false } = {}) => {
+      const ids = live.current.session.pages.map((p) => p.id);
+      const here = ids.indexOf(live.current.pageId ?? -1);
+      const target = here + step;
+      if (target < 0 || target >= ids.length) {
+        if (wheel || ids.length) say(step > 0 ? '已经是最后一页。' : '已经是第一页。', 'info', 2500);
+        return;
+      }
+      void goToPage(ids[target]);
+      if (wheel) {
+        const page = live.current.session.pages[target];
+        say(`第 ${target + 1} / ${ids.length} 页 · ${page.name}　滚轮或左右键翻页，Ctrl+滚轮缩放`, 'info', 4000);
+      }
+    },
+    [goToPage, say],
+  );
+
+  const stepRegion = useCallback(
+    (step: number, editField = false) => {
+      const { lines: l, pageId: p, selectedId: s } = live.current;
+      const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), p, s, step);
+      if (!place) {
+        if (l.lines.length) say(step > 0 ? '已经是本章最后一句。' : '已经是本章第一句。');
+        return;
+      }
+      void goToLine(place[0], place[1], editField);
+    },
+    [goToLine, say],
+  );
+
+  const jumpTo = useCallback(
+    (places: [number, number][], label: string, empty: string) => {
+      const { lines: l, pageId: p, selectedId: s } = live.current;
+      const found = nextPlace(places, l, live.current.session.pages.map((x) => x.id), p, s);
+      if (!found) {
+        say(empty);
+        return;
+      }
+      void goToLine(found.place[0], found.place[1]);
+      say(`${label} ${found.index}/${found.total}`);
+    },
+    [goToLine, say],
+  );
+
+  const nextDoubt = useCallback(() => jumpTo(live.current.lines.doubts, '原文疑点', '整章没有待处理的原文疑点。'), [jumpTo]);
+  const nextReview = useCallback(() => {
+    const l = live.current.lines;
+    if (l.doubts.length) return nextDoubt();
+    if (!l.review.length) {
+      const progress = live.current.session.workflow.progress;
+      const missing = progress.regions - progress.translated;
+      if (missing) return say(`还有 ${missing} 处没有译文，先翻译再校对。`);
+      // No machine drafts left, but lines corrected by hand may still wait to be made final.
+      const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), live.current.pageId,
+        live.current.selectedId, 1, { unfinished: true, wrap: true });
+      if (!place) return say('整章的译文都已定稿。');
+      void goToLine(place[0], place[1]);
+      say(`还有 ${l.lines.filter(([, , final]) => !final).length} 句改过但没定稿。`);
+      return;
+    }
+    jumpTo(l.review, '待校对的机器草稿', '');
+  }, [goToLine, jumpTo, nextDoubt, say]);
+
+  /** 采用 / 忽略 one 原文疑点. Unless every line is proofread (逐句定稿), the next doubt comes up at
+   *  once: with nothing else waiting, handling the doubts is the whole of proofreading. */
+  const resolveDoubt = useCallback(
+    async (op: 'adoptCheck' | 'dismissCheck', id: number) => {
+      const response = await edit(op, { id });
+      if (!response?.changed || live.current.review === 'every') return;
+      const l = response.lines;
+      const found = nextPlace(l.doubts, l, response.session.pages.map((x) => x.id), live.current.pageId, id);
+      if (!found) {
+        say(`${response.message} 原文疑点都处理完了，可以导出了。`);
+        return;
+      }
+      await goToLine(found.place[0], found.place[1]);
+      say(`${response.message} 下一处原文疑点 ${found.index}/${found.total}。`);
+    },
+    [edit, goToLine, say],
+  );
+
+  /** 校对方式, kept for every chapter. 全按建议 also takes every open doubt's suggestion right away. */
+  const setReviewMode = useCallback(
+    async (mode: ReviewMode) => {
+      await wb.savePrefs({ reviewMode: mode });
+      let adopted = '';
+      if (mode === 'accept' && live.current.lines.doubts.length) {
+        adopted = (await edit('adoptAllChecks', { id: live.current.selectedId }, { select: false }))?.message ?? '';
+      }
+      await refreshState();
+      const said = {
+        anomalies: '校对方式：只看异常。只有原文疑点需要你过目，其余译文可以直接导出。',
+        accept: '校对方式：全按建议。原文疑点自动按建议改正，翻完就能导出。',
+        every: '校对方式：逐句定稿。每句都要确认后才算校对完成。',
+      }[mode];
+      say(adopted ? `${said} ${adopted}` : said);
+    },
+    [edit, refreshState, say, wb.savePrefs],
+  );
+
+  /** jump_to_status: the next region of one state on this page. */
+  const jumpToStatus = useCallback(
+    (key: StatusKey) => {
+      const page = live.current.detail;
+      if (!page) return;
+      const ids = page.counts[key];
+      if (!ids.length) return;
+      const order = page.bubbles.map((b) => b.id);
+      const here = live.current.selectedId === null ? -1 : order.indexOf(live.current.selectedId);
+      const target = ids.find((id) => order.indexOf(id) > here) ?? ids[0];
+      setSelectedId(target);
+      canvas.current?.reveal(target);
+      say(`${STATUS_LABELS[key]} ${ids.indexOf(target) + 1}/${ids.length} · ${STATUS_HINTS[key]}`);
+    },
+    [say],
+  );
+
+  const editTranslation = useCallback(() => {
+    if (live.current.selectedId === null) return;
+    setFocusRequest({ field: 'translation', stamp: Date.now() });
+  }, []);
+
+  const activate = useCallback((id: number) => {
+    setSelectedId(id);
+    setFocusRequest({ field: 'translation', stamp: Date.now() });
+  }, []);
+
+  const focusCanvas = useCallback(() => canvas.current?.focus(), []);
+
+  // -- modes and drawing
+
+  const setMode = useCallback(
+    (next: Mode, quiet = false) => {
+      if (next !== 'normal') setDraw(null);
+      setModeState(next);
+      if (!quiet) say(MODE_MESSAGES[next]);
+      if (next !== 'normal') canvas.current?.focus();
+    },
+    [say],
+  );
+
+  const toggleMode = useCallback(
+    (next: Exclude<Mode, 'normal'>) => {
+      if (live.current.pageId === null) return;
+      setMode(live.current.mode === next ? 'normal' : next);
+    },
+    [setMode],
+  );
+
+  const startDraw = useCallback(() => {
+    if (live.current.pageId === null) return;
+    if (live.current.mode !== 'normal') setModeState('normal');
+    setDraw({ kind: 'new' });
+    say('沿对白区域按住并拖动鼠标，松开完成。Esc 取消。');
+    canvas.current?.focus();
+  }, [say]);
+
+  const drawShape = useCallback(
+    (target: ShapeTarget, id = live.current.selectedId) => {
+      if (id === null) return;
+      if (live.current.mode !== 'normal') setModeState('normal');
+      setDraw({ kind: 'shape', id, target });
+      say(DRAW_MESSAGES[target]);
+      canvas.current?.focus();
+    },
+    [say],
+  );
+
+  const cancelDraw = useCallback(() => {
+    setDraw(null);
+  }, []);
+
+  /** edit_group(False), on the canvas itself: circle the two new dialogues in turn. */
+  const startSplit = useCallback(() => {
+    const id = live.current.selectedId;
+    if (id === null) return;
+    if (live.current.mode !== 'normal') setModeState('normal');
+    setDraw({ kind: 'split', id, parts: [] });
+    say('拆分对白：依次圈出两条对白。第一条继承原文、译文和角色，第二条留空。Esc 取消。');
+    canvas.current?.focus();
+  }, [say]);
+
+  /** edit_group(True): pick the dialogue that follows the selected one. */
+  const startMerge = useCallback(() => {
+    const id = live.current.selectedId;
+    const page = live.current.detail;
+    if (id === null || !page) return;
+    if (page.bubbles.length < 2) {
+      say('本页至少需要两处对白才能合并。');
+      return;
+    }
+    if (live.current.mode !== 'normal') setModeState('normal');
+    setDraw({ kind: 'merge', id, other: null, ok: false });
+    say('合并对白：点选要接在当前对白之后的区域。两段原文与译文按此顺序换行拼接。Esc 取消。');
+  }, [say]);
+
+  // -- 拟声词图层 (SoundEffectControls): add, edit, move, hide, delete; no chapter undo, as before.
+
+  const effectsUrl = (page: number) => `/api/session/pages/${page}/effects`;
+
+  const startEffectDraw = useCallback(
+    (effect: EffectItem | null) => {
+      if (live.current.pageId === null) return;
+      if (live.current.mode !== 'normal') setModeState('normal');
+      setMenu(null);
+      setDraw({ kind: 'effect', effect });
+      say('沿拟声词要放的位置圈一圈，松开后使用外接文字框。Esc 取消。');
+      canvas.current?.focus();
+    },
+    [say],
+  );
+
+  const editEffect = useCallback(
+    async (effect: EffectItem | null, box?: Pick<EffectItem, 'x' | 'y' | 'width' | 'height'>) => {
+      const page = live.current.pageId;
+      if (page === null) return;
+      try {
+        const view = await api<EffectsView>('GET', effectsUrl(page));
+        const original = effect && (view.effects.find((e) => e.id === effect.id) ?? null);
+        if (effect && !original) {
+          say('拟声词或页面版本已经变化，请刷新后重试。', 'warn');
+          return;
+        }
+        const draft: EffectItem = original ?? {
+          id: 0, text: '', family: 'Noto Sans CJK SC', size: 50, color: '#151515', visible: true,
+          x: box?.x ?? 0, y: box?.y ?? 0, width: box?.width ?? 1, height: box?.height ?? 1,
+        };
+        setMenu(null);
+        setEffectEdit({
+          pageId: page, version: view.version, original, draft,
+          others: view.effects.filter((e) => e.id !== original?.id), fonts: view.fonts, stamp: Date.now(),
+        });
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [fail, say],
+  );
+
+  /** The new box from 重新圈定位置 (saved at once) or from 圈选并添加 (the dialog opens on it). */
+  const effectDrawn = useCallback(
+    async (effect: EffectItem | null, points: Point[]) => {
+      const page = live.current.pageId;
+      if (page === null) return;
+      const xs = points.map((p) => p[0]);
+      const ys = points.map((p) => p[1]);
+      const box = { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+      if (Math.min(box.width, box.height) <= 0) return;
+      if (effect) await post(`${effectsUrl(page)}/${effect.id}`, { base: effect, change: box }, 'PUT');
+      else {
+        say('已圈定拟声词位置，在右侧填写文字和样式。');
+        await editEffect(null, box);
+      }
+    },
+    [editEffect, post, say],
+  );
+
+  const saveEffect = useCallback(
+    async (edit: EffectEdit, effect: EffectItem) => {
+      const fields = { ...effect, id: undefined };
+      const result = edit.original
+        ? await post(`${effectsUrl(edit.pageId)}/${edit.original.id}`, { base: edit.original, change: fields }, 'PUT')
+        : await post(effectsUrl(edit.pageId), { draft: fields, version: edit.version });
+      return Boolean(result);
+    },
+    [post],
+  );
+
+  const toggleEffect = useCallback(
+    (effect: EffectItem) => {
+      const page = live.current.pageId;
+      if (page !== null) void post(`${effectsUrl(page)}/${effect.id}`, { base: effect, change: { visible: !effect.visible } }, 'PUT');
+    },
+    [post],
+  );
+
+  const deleteEffect = useCallback(
+    (effect: EffectItem) => {
+      const page = live.current.pageId;
+      if (page !== null) void post(`${effectsUrl(page)}/${effect.id}/delete`, { base: effect });
+    },
+    [post],
+  );
+
+  const setEffectsLayer = useCallback(
+    (visible: boolean, version: number) => {
+      const page = live.current.pageId;
+      if (page !== null) void post(`${effectsUrl(page)}/layer`, { visible, version });
+    },
+    [post],
+  );
+
+  const strokeDone = useCallback(
+    async (points: Point[]) => {
+      const { draw: target, mode: m, selectedId: s } = live.current;
+      if (target?.kind === 'split') {
+        const parts = [...target.parts, points];
+        const check = await edit('splitCheck', { id: target.id, parts }, { select: false });
+        if (check) setDraw({ ...target, parts });
+        return;
+      }
+      if (!target && m === 'cut') {
+        await edit('cutCircled', { stroke: points });
+        return;
+      }
+      setDraw(null);
+      if (target?.kind === 'effect') {
+        void effectDrawn(target.effect, points);
+        return;
+      }
+      if (target?.kind === 'shape') {
+        await edit('shape', { id: target.id, target: target.target, stroke: points });
+        return;
+      }
+      const result = await edit('create', { points });
+      if (result?.changed && result.selected !== s) setFocusRequest({ field: 'translation', stamp: Date.now() });
+    },
+    [edit, effectDrawn],
+  );
+
+  const confirmSplit = useCallback(async () => {
+    const target = live.current.draw;
+    if (target?.kind !== 'split' || target.parts.length !== 2) return;
+    const result = await edit('split', { id: target.id, parts: target.parts });
+    if (result) setDraw(null);
+  }, [edit]);
+
+  const pickMerge = useCallback(
+    async (other: number | null) => {
+      const target = live.current.draw;
+      if (target?.kind !== 'merge') return;
+      if (other === null || other === target.id) {
+        setDraw({ ...target, other: null, ok: false });
+        return;
+      }
+      setDraw({ ...target, other, ok: false });
+      const check = await edit('mergeCheck', { id: target.id, other }, { select: false });
+      setDraw((d) => (d?.kind === 'merge' && d.other === other ? { ...d, ok: Boolean(check && !check.changed) } : d));
+    },
+    [edit],
+  );
+
+  const confirmMerge = useCallback(async () => {
+    const target = live.current.draw;
+    if (target?.kind !== 'merge' || target.other === null) return;
+    const result = await edit('merge', { id: target.id, other: target.other });
+    if (result) setDraw(null);
+  }, [edit]);
+
+  // -- edits
+
+  const deleteSelected = useCallback(
+    async (id = live.current.selectedId) => {
+      if (id === null) return;
+      await edit('delete', { ids: [id] });
+    },
+    [edit],
+  );
+
+  /** canvas_picked: in delete mode a click removes what it hits; otherwise it selects. */
+  const pick = useCallback(
+    (id: number | null) => {
+      if (live.current.draw?.kind === 'merge') {
+        void pickMerge(id);
+        return;
+      }
+      if (live.current.mode === 'delete') {
+        if (id !== null) void deleteSelected(id);
+        return;
+      }
+      setSelectedId(id);
+    },
+    [deleteSelected, pickMerge],
+  );
+
+  const reshape = useCallback((id: number, points: Point[]) => void edit('reshape', { id, points }), [edit]);
+  const moveRegion = useCallback((step: number) => {
+    if (live.current.selectedId !== null) void edit('move', { id: live.current.selectedId, step });
+  }, [edit]);
+  const resetMasks = useCallback(() => {
+    if (live.current.selectedId !== null) void edit('resetMasks', { id: live.current.selectedId });
+  }, [edit]);
+
+  /** confirm_and_next: this line is final; on to the next one that is not, across pages.
+   *  ``flush`` saves the field first: if that save is refused nothing is made final, the line stays
+   *  and the cursor stays in the field. ``text`` is the wording on screen: the server makes final only
+   *  that wording, never an older saved one. */
+  const confirmNext = useCallback(
+    async (flush?: () => Promise<boolean>, text?: string) => {
+      // From the canvas (no field of its own): everything typed anywhere is saved first.
+      if (!(await (flush ?? flushAll)())) {
+        say('这句的新译文没能保存，所以没有定稿，也没有跳到下一句。按提示改好后再按 Ctrl+Enter。', 'warn', 12000);
+        setFocusRequest({ field: 'translation', stamp: Date.now() });
+        return;
+      }
+      const { selectedId: id, detail: page } = live.current;
+      let confirmedNow = false;
+      if (id !== null) {
+        const bubble = page?.bubbles.find((b) => b.id === id);
+        if (bubble && !bubble.translation.trim()) {
+          say('这句还没有译文，写好后再定稿。');
+          setFocusRequest({ field: 'translation', stamp: Date.now() });
+          return;
+        }
+        if (bubble && bubble.state !== 'confirmed') {
+          const result = await edit('confirm', text === undefined ? { id } : { id, text });
+          if (!result || !result.confirmed) {
+            if (!result) setFocusRequest({ field: 'translation', stamp: Date.now() });
+            return;
+          }
+          confirmedNow = true;
+        }
+      }
+      const { lines: l, pageId: p } = live.current;
+      const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), p, id, 1, { unfinished: true, wrap: true });
+      if (!place) {
+        say('整章的对白都已定稿。');
+        return;
+      }
+      await goToLine(place[0], place[1], true);
+      const left = live.current.lines.lines.filter(([, , final]) => !final).length;
+      say(confirmedNow ? `已定稿。还有 ${left} 句没定稿，Ctrl+Z 可撤回刚才的定稿。` : `还有 ${left} 句没定稿。`);
+    },
+    [edit, goToLine, say],
+  );
+
+  const confirmPage = useCallback(() => void edit('confirmPage', { id: live.current.selectedId }), [edit]);
+
+  const history = useCallback(
+    async (reverse: boolean) => {
+      if (live.current.draw || canvas.current?.isBusy()) return;
+      await post(reverse ? '/api/session/undo' : '/api/session/redo');
+    },
+    [post],
+  );
+
+  const copyBubble = useCallback(async () => {
+    const id = live.current.selectedId;
+    if (id === null) {
+      say('先单击画布上的对白，再复制。');
+      return;
+    }
+    const result = await edit('copy', { id });
+    if (result?.text !== undefined) {
+      try {
+        await navigator.clipboard.writeText(result.text);
+      } catch {
+        /* the dialogue is copied inside the workbench either way */
+      }
+      copiedText.current = result.text;
+    }
+  }, [edit, say]);
+
+  const duplicateBubble = useCallback(() => {
+    const id = live.current.selectedId;
+    if (id === null) {
+      say('先单击画布上的对白，再复制。');
+      return;
+    }
+    void edit('duplicate', { id }).then((r) => r && requestAnimationFrame(() => canvas.current?.reveal(r.selected ?? -1)));
+  }, [edit, say]);
+
+  const pasteBubble = useCallback(
+    (at: Point | null = canvas.current?.pointer() ?? null) => {
+      void edit('paste', { at }).then((r) => {
+        if (r?.changed) {
+          setDraw(null);
+          setModeState('normal');
+          requestAnimationFrame(() => canvas.current?.reveal(r.selected ?? -1));
+          canvas.current?.focus();
+        }
+      });
+    },
+    [edit],
+  );
+
+  // -- pages
+
+  const renamePage = useCallback(
+    async (id: number, name: string) => {
+      const result = await post(`/api/session/pages/${id}/rename`, { name });
+      if (result && live.current.pageId !== id) void loadPage(live.current.pageId, live.current.selectedId);
+    },
+    [loadPage, post],
+  );
+
+  const orderPages = useCallback(
+    async (ids: number[], current: number, label: string) => {
+      if (wb.scan.running) {
+        say('正在导入或找对白，完成后再调整页序。');
+        return;
+      }
+      const result = await post('/api/session/pages/order', { ids, current, label });
+      if (result && current !== live.current.pageId) void loadPage(current, null);
+    },
+    [loadPage, post, say, wb.scan.running],
+  );
+
+  const movePage = useCallback(
+    (id: number, step: number) => {
+      const ids = live.current.session.pages.map((p) => p.id);
+      const index = ids.indexOf(id);
+      const target = index + step;
+      if (index < 0 || target < 0 || target >= ids.length) return;
+      ids.splice(target, 0, ids.splice(index, 1)[0]);
+      void orderPages(ids, id, '调整页序');
+    },
+    [orderPages],
+  );
+
+  const deletePage = useCallback(
+    (id = live.current.pageId) => {
+      if (id === null) return;
+      void post(`/api/session/pages/${id}/delete`);
+    },
+    [post],
+  );
+
+  // -- finding dialogue
+
+  const startScan = useCallback(
+    async (pages: number[] | null, mode: 'find' | 'refind' = 'find') => {
+      try {
+        const result = await api<{ queued: boolean; message: string; scan: EditorState['scan']; session: EditorState['session'] }>(
+          'POST', '/api/session/scan', { pages, mode },
+        );
+        setScan(result.scan);
+        setSession(result.session);
+        say(result.message);
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [fail, say, setScan, setSession],
+  );
+
+  /** refind_dialogue: ask first when unchanged automatic regions would be replaced. */
+  const refind = useCallback(
+    async (pages: number[] | null) => {
+      if (wb.scan.running) {
+        say('自动找对白正在进行，完成后再重新找。');
+        return;
+      }
+      try {
+        const plan = await api<{ pages: number; replaceable: number }>('POST', '/api/session/scan/plan', { pages });
+        if (!plan.pages) return;
+        if (plan.replaceable) setRefindAsk({ pages, replaceable: plan.replaceable, scope: pages ? '本页' : '整章' });
+        else void startScan(pages, 'refind');
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [fail, say, startScan, wb.scan.running],
+  );
+
+  const stopScan = useCallback(async () => {
+    try {
+      setScan(await api('POST', '/api/session/scan/stop'));
+    } catch (error) {
+      fail(error);
+    }
+  }, [fail, setScan]);
+
+  // -- translating
+
+  /** translate_dialog / open_translation: the sheet decides; quick sends at once when settings are complete. */
+  const openTranslation = useCallback(
+    (scope: TranslateScope = 'chapter', quick = false, roles?: { ids: number[]; language: string }) => {
+      if (live.current.pageId === null) {
+        say('请先导入漫画，并填写或识别原文。');
+        return;
+      }
+      if (wb.translate.running) {
+        say('翻译仍在进行，可在状态栏查看进度或停止。');
+        return;
+      }
+      if (wb.scan.running) {
+        say('正在找对白，完成或停止后再翻译。');
+        return;
+      }
+      setMenu(null);
+      setTranslating({ scope, quick, stamp: Date.now(), ...(roles ?? {}) });
+    },
+    [say, wb.scan.running, wb.translate.running],
+  );
+
+  // -- 角色 (translation_actions.review_roles / retry_role_translations / show_translation_advice / edit_notes)
+
+  /** review_roles: the page's lines, judged against the page itself. */
+  const openRoles = useCallback(() => {
+    const page = live.current.pageId;
+    if (page === null || !live.current.detail?.bubbles.length) {
+      say('请先圈选或识别本页的对白。');
+      return;
+    }
+    if (wb.translate.running) {
+      say('翻译仍在进行，完成或停止后再校对角色。');
+      return;
+    }
+    setMenu(null);
+    setRoleRoom({ pageId: page, stamp: Date.now() });
+  }, [say, wb.translate.running]);
+
+  /** The room's exits: confirmed changes reload the page, then the lines they queued are offered for retranslation. */
+  const closeRoles = useCallback(
+    (confirmed?: RoleConfirmed) => {
+      setRoleRoom(null);
+      if (!confirmed) return;
+      applyResponse(confirmed, { select: false });
+      if (confirmed.affected.length) openTranslation('roles', false, { ids: confirmed.affected, language: confirmed.language });
+    },
+    [applyResponse, openTranslation],
+  );
+
+  /** retry_role_translations: the lines of this page still waiting since their roles changed. */
+  const retryRoles = useCallback(async () => {
+    const page = live.current.pageId;
+    if (page === null) return;
+    try {
+      const pending = await api<{ affected: number[]; language: string; message: string }>(
+        'GET', `/api/roles/pending?pageId=${page}`,
+      );
+      if (pending.affected.length) openTranslation('roles', false, { ids: pending.affected, language: pending.language });
+      else say(pending.message);
+    } catch (error) {
+      fail(error);
+    }
+  }, [fail, openTranslation, say]);
+
+  const openAdvice = useCallback((id = live.current.selectedId) => {
+    const page = live.current.pageId;
+    const region = live.current.detail?.bubbles.find((b) => b.id === id);
+    if (page === null || !region?.hasAdvice) return;
+    setMenu(null);
+    setAdvising({ pageId: page, id: region.id, stamp: Date.now() });
+  }, []);
+
+  const openNotes = useCallback(() => {
+    setMenu(null);
+    setNotesOpen(true);
+  }, []);
+
+  /** open_selected_variants: only a line that has a translation to compare. */
+  const openVariants = useCallback((id = live.current.selectedId) => {
+    const page = live.current.pageId;
+    const region = live.current.detail?.bubbles.find((b) => b.id === id);
+    if (page === null || !region?.translation.trim()) return;
+    setMenu(null);
+    setVariantFor({ pageId: page, id: region.id, from: 'editor', stamp: Date.now() });
+  }, []);
+
+  /** 整章按原文方向排 (page by page, the original measured) / 整章改为横排; the status line offers to put them back.
+   * Lines whose direction was chosen by hand, and generated lettering, are left as they are. */
+  const writingRun = useRef(false);
+  const chapterWriting = useCallback(
+    async (how: 'original' | 'horizontal') => {
+      if (writingRun.current) return;
+      writingRun.current = true;
+      type Row = { pageId: number; bubbleId: number; writing: 'horizontal' | 'vertical'; to?: 'horizontal' | 'vertical' };
+      const changed: Row[] = [];
+      let kept = 0;
+      let failed: unknown = null;
+      try {
+        if (how === 'horizontal') {
+          const result = await api<{ changed: Row[]; kept: number }>('POST', '/api/writing/chapter', { writing: 'horizontal' });
+          changed.push(...result.changed);
+          kept = result.kept;
+        } else {
+          const pages = live.current.session.pages.map((p) => p.id);
+          for (const [n, id] of pages.entries()) {
+            say(`正在看原文的排版方向：第 ${n + 1} / ${pages.length} 页…`, 'info', 0);
+            try {
+              const page = await api<{ changed: Row[]; kept: number }>('POST', `/api/writing/original/pages/${id}`);
+              changed.push(...page.changed);
+              kept += page.kept;
+            } catch (error) {
+              failed = error;
+              break;
+            }
+          }
+        }
+      } catch (error) {
+        failed = error;
+      } finally {
+        writingRun.current = false;
+      }
+      if (failed && !changed.length) return fail(failed);
+      const note = kept ? `；${kept} 句是手动定的方向或生成字层，没动` : '';
+      const stopped = failed ? `（${failed instanceof Error ? failed.message : String(failed)}，后面的页没有处理）` : '';
+      if (!changed.length) {
+        return say(how === 'original' ? `整章的排版方向已经和原文一致${note}。` : `整章已经都是横排${note}。`);
+      }
+      const message =
+        how === 'original'
+          ? `已按原文方向排好：${changed.filter((r) => r.to === 'vertical').length} 句改为竖排，${changed.filter((r) => r.to === 'horizontal').length} 句改为横排${note}。${stopped}`
+          : `已把整章 ${changed.length} 句改为横排${note}。`;
+      say(message, failed ? 'warn' : 'info', 20000, {
+        label: '撤销',
+        run: () =>
+          void api<{ restored: number }>('POST', '/api/writing/restore', {
+            rows: changed.map(({ pageId, bubbleId, writing }) => ({ pageId, bubbleId, writing })),
+          })
+            .then((r) => say(`已恢复 ${r.restored} 句原来的排版方向。`))
+            .catch(fail),
+      });
+    },
+    [fail, say],
+  );
+
+  const openSizes = useCallback(() => {
+    if (live.current.pageId === null) return;
+    setMenu(null);
+    setSizesOpen(true);
+  }, []);
+
+  /** retranslate_selected: one line, with the desktop window's two refusals. */
+  const retranslateSelected = useCallback(
+    (id = live.current.selectedId) => {
+      const region = live.current.detail?.bubbles.find((b) => b.id === id);
+      if (!region) return;
+      if (!region.source.trim()) {
+        say('这句还没有原文，先识别或填写原文再翻译。');
+        return;
+      }
+      if (region.state === 'manual' || region.state === 'confirmed') {
+        say('这句是人工写的或已定稿的译文，不会被重译；要重译请先清空译文。');
+        return;
+      }
+      setSelectedId(region.id);
+      openTranslation('selected', true);
+    },
+    [openTranslation, say],
+  );
+
+  const stopTranslation = useCallback(async () => {
+    try {
+      setTranslate(await api('POST', '/api/translate/stop'));
+    } catch (error) {
+      fail(error);
+    }
+  }, [fail, setTranslate]);
+
+  // -- 整章校对
+
+  /** review_chapter / open_review: scan the chapter (a job with progress), then the review room. */
+  const openReview = useCallback(
+    async (start: number | null = null) => {
+      if (live.current.pageId === null) {
+        say('请先导入漫画，再开始整章校对。');
+        return;
+      }
+      if (wb.scan.running) {
+        say('识别结束后即可检查全章。');
+        return;
+      }
+      if (wb.translate.running) {
+        say('翻译仍在进行，完成或停止后再检查全章。');
+        return;
+      }
+      if (wb.busy || review) return;
+      setMenu(null);
+      wb.setBusy({ title: '正在检查整章…', message: '正在检查整章…', done: 0, total: 0 });
+      try {
+        const job = await api<Job<ReviewData & { empty?: boolean; message?: string }>>('POST', '/api/review/scan');
+        const result = await waitJob(job, (j) =>
+          wb.setBusy({ title: '正在检查整章…', message: j.message || j.title, done: j.done, total: j.total }),
+        );
+        if (result.empty) {
+          say(result.message ?? '本章还没有对白。');
+          return;
+        }
+        setReview({ data: result, start, stamp: Date.now() });
+        wb.setReviewing(true);
+      } catch (error) {
+        fail(error);
+      } finally {
+        wb.setBusy(null);
+      }
+    },
+    [fail, review, say, wb],
+  );
+  openReviewRef.current = () => void openReview();
+  continueRef.current = {
+    translate: () => openTranslation('chapter'),
+    doubt: () => nextDoubt(),
+    export: () => openExportRef.current(),
+  };
+
+  /** The dialog's exits: 回画布定位 goes to the line; a saved chapter reloads the page it left. */
+  const closeReview = useCallback(
+    async ({ saved, destination, exportAfter }: { saved: boolean; destination?: [number, number]; exportAfter?: boolean }) => {
+      setReview(null);
+      wb.setReviewing(false);
+      void api('POST', '/api/review/close').catch(() => undefined);
+      if (saved) await refreshState();
+      if (exportAfter) {
+        // ReviewDialog.export_requested → choose_export, after the pages it saved are reloaded.
+        if (saved) await loadPage(live.current.pageId, live.current.selectedId);
+        openExportRef.current();
+      } else if (destination) {
+        if (saved && destination[0] === live.current.pageId) await loadPage(destination[0], destination[1]);
+        await goToLine(destination[0], destination[1]);
+      } else if (saved) {
+        await loadPage(live.current.pageId, live.current.selectedId);
+        say('校改已保存，可继续校对或导出。');
+      }
+    },
+    [goToLine, loadPage, refreshState, say, wb],
+  );
+
+  // -- 导出 (export_actions.ExportActions)
+
+  /** The guards every export shares (run_job refused while another job ran). */
+  const exportBlocked = useCallback(() => {
+    if (live.current.pageId === null) return '请先导入漫画，再导出。';
+    if (wb.scan.running) return '正在找对白，完成或停止后再导出。';
+    if (wb.translate.running) return '翻译仍在进行，完成或停止后再导出。';
+    return '';
+  }, [wb.scan.running, wb.translate.running]);
+
+  /** choose_export (Ctrl+Alt+E); with ``start`` the chosen format goes at once (export_all, export_book_here). */
+  const openExport = useCallback(
+    (extension: string | null = null, start = false) => {
+      const blocked = exportBlocked();
+      if (blocked) {
+        say(blocked);
+        return;
+      }
+      if (wb.busy) return;
+      setMenu(null);
+      setExporting({ extension, start, stamp: Date.now() });
+    },
+    [exportBlocked, say, wb.busy],
+  );
+  const openExportRef = useRef(openExport);
+  openExportRef.current = openExport;
+
+  /** open_export_folder: the last output, else the folder beside the project once it exists. */
+  const openOutput = useCallback(async () => {
+    if (live.current.pageId === null) return;
+    try {
+      const out = await api<{ path: string | null; message: string }>('GET', '/api/export/output');
+      if (out.path) await wb.reveal(out.path);
+      else say(out.message);
+    } catch (error) {
+      fail(error);
+    }
+  }, [fail, say, wb]);
+
+  /** export_current, export_sound_effects, export_book: a save dialog, then one file. */
+  const exportFile = useCallback(
+    async (kind: ExportKind) => {
+      const blocked = exportBlocked();
+      if (blocked) {
+        say(blocked);
+        return;
+      }
+      if (wb.busy) return;
+      setMenu(null);
+      const pageId = kind === 'book' ? null : live.current.pageId;
+      try {
+        const query = new URLSearchParams({ kind, ...(pageId !== null ? { pageId: String(pageId) } : {}) });
+        const suggestion = await api<{ folder: string; name: string }>('GET', `/api/export/suggest?${query}`);
+        const chosen = await shell.pickSave(suggestion.folder, suggestion.name, kind);
+        if (!chosen) return;
+        const target = await api<{ path: string; exists: boolean }>('POST', '/api/export/exists', { kind, path: chosen, pageId });
+        // The system dialog already asked before replacing; the browser preview asks here.
+        if (target.exists && !shell.hasDialogs()
+          && !window.confirm(`「${target.path.split(/[\\/]/).pop()}」已经存在，要替换它吗？`)) return;
+        const title = '正在导出…';
+        wb.setBusy({ title, message: title, done: 0, total: 0 });
+        const job = await api<Job<{ path: string; message: string }>>('POST', '/api/export/file', { kind, path: target.path, pageId });
+        const result = await waitJob(job, (j) => wb.setBusy({ title, message: j.message || title, done: j.done, total: j.total }));
+        say(result.message, 'info', 15000, { label: '打开位置', run: () => void wb.reveal(result.path) });
+      } catch (error) {
+        fail(error);
+      } finally {
+        wb.setBusy(null);
+      }
+    },
+    [exportBlocked, fail, say, wb],
+  );
+
+  /** start_ocr(True): read the selected region, then confirm the text before it replaces the source. */
+  const recognize = useCallback(
+    async (language: string | null = null, target = { pageId: live.current.pageId, id: live.current.selectedId }) => {
+      if (target.pageId === null || target.id === null) return;
+      const models = live.current.session.modelsAvailable;
+      if (!models && language === null) {
+        setOcrLanguage({ pageId: target.pageId, id: target.id });
+        return;
+      }
+      if (language !== null) ocrTag.current = language;
+      setWorking('正在识别选区原文…');
+      try {
+        const result = await api<{ text: string; current: string }>(
+          'POST', `/api/session/pages/${target.pageId}/bubbles/${target.id}/recognize`, { language },
+        );
+        if (!result.text.trim()) say(models ? '选区内没有识别到文字，可调整轮廓后重试。' : '未识别到文字，可检查语言或重画选区后重试。');
+        else setOcrResult({ pageId: target.pageId, id: target.id, text: result.text, current: result.current });
+      } catch (error) {
+        fail(error);
+      } finally {
+        setWorking(null);
+      }
+    },
+    [fail, say],
+  );
+
+  // -- 页面处理 (the 页面处理 menu of the desktop window)
+
+  const openPrepare = useCallback(() => {
+    const page = live.current.pageId;
+    if (page === null || !live.current.detail) return;
+    setPreparing({ pageId: page, stamp: Date.now() });
+  }, []);
+
+  /** start_ocr(False): the language is asked each time, the last one chosen first. */
+  const openPageOcr = useCallback((pageId: number | null = live.current.pageId) => {
+    if (pageId !== null) setOcrLanguage({ pageId, id: null });
+  }, []);
+
+  /** recognize_page: Windows OCR over the whole page, then every line confirmed (OcrReviewDialog). */
+  const ocrPage = useCallback(
+    async (language: string, pageId: number) => {
+      ocrTag.current = language;
+      setWorking('正在本机识别原文…');
+      try {
+        const found = await api<PageOcrFound>('POST', `/api/session/pages/${pageId}/ocr`, { language });
+        if (!found.candidates.length) say('未识别到文字，可检查语言或重画选区后重试。');
+        else setPageOcr({ ...found, stamp: Date.now() });
+      } catch (error) {
+        fail(error);
+      } finally {
+        setWorking(null);
+      }
+    },
+    [fail, say],
+  );
+
+  const addOcrLines = useCallback(
+    async (found: PageOcrFound, lines: { points: [number, number][]; text: string }[]) => {
+      const result = await post(`/api/session/pages/${found.pageId}/ocr/add`, { version: found.version, lines });
+      if (result) setPageOcr(null);
+      return Boolean(result);
+    },
+    [post],
+  );
+
+  /** switch_version: the original or a processed version of this page. */
+  const switchVersion = useCallback(
+    async (version: number) => {
+      const page = live.current.pageId;
+      if (page === null || version === live.current.detail?.page.version) return;
+      await post(`/api/session/pages/${page}/version`, { version });
+    },
+    [post],
+  );
+
+  /** The selected line with a translation, or a word about choosing one. */
+  const translatedLine = useCallback(() => {
+    const { selectedId: id, detail: page } = live.current;
+    const bubble = id === null ? null : page?.bubbles.find((b) => b.id === id) ?? null;
+    if (!bubble) say('先在画布或右栏选中一句对白。');
+    else if (!bubble.translation.trim()) say('这句还没有译文，写好后再定稿。');
+    else return bubble;
+    return null;
+  }, [say]);
+
+  const openConfirmAs = useCallback(() => {
+    const bubble = translatedLine();
+    const page = live.current.pageId;
+    if (bubble && page !== null) setConfirmAsFor({ pageId: page, id: bubble.id, stamp: Date.now() });
+  }, [translatedLine]);
+
+  const confirmAs = useCallback(
+    async (target: { pageId: number; id: number }, language: string) => {
+      const result = await post(`/api/session/pages/${target.pageId}/edit`, { op: 'confirmAs', id: target.id, language });
+      if (result) setConfirmAsFor(null);
+    },
+    [post],
+  );
+
+  /** fallback_ink: a generated lettering layer back to local lettering. */
+  const localInk = useCallback(() => {
+    const { selectedId: id, detail: page } = live.current;
+    const bubble = id === null ? null : page?.bubbles.find((b) => b.id === id) ?? null;
+    if (!bubble) return say('先在画布或右栏选中一句对白。');
+    if (bubble.gen.mode !== 'generated') return say('这句没有生成字层，已在使用本地嵌字。');
+    void edit('localInk', { id: bubble.id });
+  }, [edit, say]);
+
+  /** mark_page_checked: this page's dialogue was looked for by hand. */
+  const markChecked = useCallback(() => {
+    const page = live.current.pageId;
+    if (page === null) return;
+    if (wb.scan.running) return say('自动找对白正在进行，完成后再标记。');
+    void post(`/api/session/pages/${page}/checked`);
+  }, [post, say, wb.scan.running]);
+
+  return {
+    confirmAsFor, setConfirmAsFor, openConfirmAs, confirmAs, localInk, markChecked,
+    preparing, setPreparing, openPrepare, pageOcr, setPageOcr, openPageOcr, ocrPage, addOcrLines, switchVersion,
+    ocrTag, applyEdit: applyResponse, api, openId,
+    session, pageIds, pageId, detail, selectedId, selected, lines, undo, clipboard, mode, draw, peek, original,
+    zoom, menu, working, focusRequest, helpOpen, renaming, ocrResult, refindAsk, ocrLanguage, canvas, copiedText,
+    translating, historyOpen, setTranslating, setHistoryOpen, openTranslation, retranslateSelected, stopTranslation,
+    review, setReview, openReview, closeReview,
+    exporting, setExporting, openExport, openOutput, exportFile,
+    roleRoom, openRoles, closeRoles, retryRoles, advising, setAdvising, openAdvice, notesOpen, setNotesOpen, openNotes,
+    variantFor, setVariantFor, openVariants, sizesOpen, setSizesOpen, openSizes, chapterWriting,
+    effectEdit, setEffectEdit, effectsPreview, setEffectsPreview, startEffectDraw, editEffect, saveEffect, toggleEffect,
+    deleteEffect, setEffectsLayer,
+    setPeek, setOriginal, setZoom, setMenu, setHelpOpen, setRenaming, setOcrResult, setRefindAsk, setOcrLanguage,
+    setFocusRequest, select, pick, activate, edit, post, loadPage, refreshState, goToPage, goToLine, stepPage,
+    stepRegion, nextDoubt, nextReview, resolveDoubt, setReviewMode, jumpTo, jumpToStatus, editTranslation, focusCanvas, setMode, toggleMode,
+    startDraw, drawShape, cancelDraw, startSplit, startMerge, strokeDone, confirmSplit, pickMerge, confirmMerge,
+    deleteSelected, reshape, moveRegion, resetMasks, confirmNext, confirmPage, history, copyBubble, duplicateBubble,
+    pasteBubble, renamePage, orderPages, movePage, deletePage, startScan, refind, stopScan, recognize,
+  };
+}
+
+export type Editor = ReturnType<typeof useEditorState>;
+const Context = createContext<Editor | null>(null);
+
+export function EditorProvider({ children }: { children: ReactNode }) {
+  const state = useEditorState();
+  return <Context.Provider value={state}>{children}</Context.Provider>;
+}
+
+export function useEditor(): Editor {
+  const value = useContext(Context);
+  if (!value) throw new Error('useEditor outside provider');
+  return value;
+}

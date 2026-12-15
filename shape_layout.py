@@ -1,5 +1,6 @@
 """Fit horizontal Qt-shaped dialogue to the interior of a drawn balloon."""
 
+from functools import lru_cache
 from math import ceil, floor
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -36,6 +37,45 @@ def paragraph_layout(paragraph, formats, font, option):
     if formats:
         layout.setFormats(formats)
     return layout
+
+
+# A line pulls its end back at most this many characters to keep a word whole; further, it breaks as Qt does.
+WORD_PULL = 4
+
+
+@lru_cache(maxsize=1024)
+def word_ends(paragraph: str):
+    """Where a line of this paragraph must not end: inside a word (jieba), before closing punctuation or
+    after an opening mark. None when every break Qt picks is acceptable.
+
+    Returns (blocked code-point positions, the code-point position of each UTF-16 offset).
+    """
+    from vertical_layout import OPENING, PAUSE, inside_words     # vertical_layout imports this module
+    inside = inside_words(paragraph)
+    if not inside:
+        return None
+    blocked = inside | {i for i in range(1, len(paragraph)) if paragraph[i] in PAUSE or paragraph[i - 1] in OPENING}
+    points = []
+    for index, c in enumerate(paragraph):
+        points.extend([index] * (2 if ord(c) > 0xFFFF else 1))
+    points.append(len(paragraph))
+    return frozenset(blocked), tuple(points)
+
+
+def set_line_width(line, width, ends):
+    """line.setLineWidth, then, where Qt ended the line inside a word, end it at the last break before."""
+    line.setLineWidth(width)
+    if not ends:
+        return
+    blocked, points = ends
+    start = points[line.textStart()]
+    end = points[min(len(points) - 1, line.textStart() + line.textLength())]
+    if end not in blocked:
+        return
+    for cut in range(end - 1, max(start, end - WORD_PULL - 1), -1):
+        if cut not in blocked:
+            line.setNumColumns(cut - start, width)        # counted in characters
+            return
 
 
 class _Interior:
@@ -120,6 +160,7 @@ def _at_top(paragraphs, font, option, interior, top, nominal_height):
     previous = None
     for paragraph, formats in paragraphs:
         layout = paragraph_layout(paragraph, formats, font, option)
+        blocked = word_ends(paragraph)
         layout.beginLayout()
         try:
             while (line := layout.createLine()).isValid():
@@ -133,7 +174,7 @@ def _at_top(paragraphs, font, option, interior, top, nominal_height):
                     # could technically fit there. Scale to narrow balloons.
                     if right - left < min(2 * height, .30 * interior.mean_width):
                         return None
-                    line.setLineWidth(right - left)
+                    set_line_width(line, right - left, blocked)
                     if line.naturalTextWidth() > right - left:
                         return None
                     # A mixed-script line can use a taller fallback face.

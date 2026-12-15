@@ -43,6 +43,7 @@ class ChapterSession:
         running: bool = False,
         models_available: bool = True,
         selected_bubble: Bubble | None = None,
+        review_mode: str = "every",
     ) -> WorkflowSnapshot:
         return compute_workflow_state(
             self.project,
@@ -51,6 +52,7 @@ class ChapterSession:
             selected_bubble=selected_bubble,
             last_output=self.last_output,
             output_revision=self.output_revision,
+            review_mode=review_mode,
         )
 
     def mark_exported(self, output_folder: Path, revision: tuple[int, int] | None = None):

@@ -1,0 +1,436 @@
+// App state and actions. Every action goes through server/app.py; nothing is simulated here.
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { api, ApiError, waitJob } from './lib/api';
+import { discardAll, settle } from './lib/pending';
+import { closeAsked, droppedPaths, inShell, previewChrome, shell, shellReady, windowState } from './lib/shell';
+import { currentTheme, paintLarge, paintTheme } from './lib/theme';
+import type { Bootstrap, ImportPlan, Job, Prefs, RecentCard, ScanState, Session, SettingsSection, ShelfBook, Theme, TranslateState } from './lib/types';
+import type { ToastItem } from './components/Chrome';
+
+export interface StatusLine {
+  text: string;
+  kind: 'info' | 'warn';
+  stamp: number;
+  action?: { label: string; run: () => void };
+}
+
+export type View = 'home' | 'project' | 'reader';
+export type HomeTab = 'recent' | 'shelf';
+
+export interface BusyState {
+  title: string;
+  message: string;
+  done: number;
+  total: number;
+}
+
+export interface PendingImport {
+  paths: string[];
+  plan: ImportPlan;
+  after?: number;
+}
+
+function useWorkbenchState() {
+  const [boot, setBoot] = useState<Bootstrap | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<Prefs>({
+    theme: currentTheme(), reviewMode: 'anomalies', autoContinue: false, autoFind: true, largeText: false, tint: true,
+    foldRoles: false, foldLettering: false, railOpen: true, inspectorOpen: true,
+  });
+  const [session, setSession] = useState<Session | null>(null);
+  const [view, setView] = useState<View>('home');
+  const [homeTab, setHomeTab] = useState<HomeTab>('recent');
+  const [recent, setRecent] = useState<RecentCard[] | null>(null);
+  const [shelf, setShelf] = useState<ShelfBook[] | null>(null);
+  const [shelfError, setShelfError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<BusyState | null>(null);
+  const [pending, setPending] = useState<PendingImport | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  /** 设置 is open, at this section (null: closed). */
+  const [settings, setSettings] = useState<SettingsSection | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [hasShell, setHasShell] = useState(false);
+  // Pages just added to the open chapter: the editor shows the first of them.
+  const [lastAdded, setLastAdded] = useState<{ ids: number[]; stamp: number } | null>(null);
+  // The status line (the desktop window's statusBar().showMessage) and the dialogue scan's progress.
+  const [status, setStatus] = useState<StatusLine | null>(null);
+  const [scan, setScan] = useState<ScanState>({ running: false, message: '' });
+  const [translate, setTranslate] = useState<TranslateState>({ running: false });
+  // 整章校对 open over the editor: the index shows 檢査 as the current place.
+  const [reviewing, setReviewing] = useState(false);
+  // The reader (ReaderDialog): which book, and the chapter asked for (null = where it was left).
+  const [reading, setReading] = useState<{ bookId: number; chapterId: number | null; stamp: number } | null>(null);
+  // What the editor should do once a chapter opens: the practice chapter starts on its first line.
+  const [intent, setIntent] = useState<'practice' | null>(null);
+  const statusTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const themeInstant = useRef(false);
+  const intoCurrent = view === 'project' && session !== null;
+  const toastId = useRef(0);
+
+  // -- feedback
+
+  const dismissToast = useCallback((id: number) => setToasts((all) => all.filter((t) => t.id !== id)), []);
+  const toast = useCallback(
+    (text: string, kind: ToastItem['kind'] = 'info') => {
+      const id = ++toastId.current;
+      setToasts((all) => [...all.slice(-2), { id, text, kind }]);
+      setTimeout(() => dismissToast(id), kind === 'error' ? 7000 : 4500);
+    },
+    [dismissToast],
+  );
+  /** The status bar's message; ``action`` is the offer beside it (statusBar().offer: 打开文件夹). */
+  const say = useCallback((text: string, kind: 'info' | 'warn' = 'info', ms = 8000, action?: StatusLine['action']) => {
+    clearTimeout(statusTimer.current);
+    if (!text) {
+      setStatus(null);
+      return;
+    }
+    const stamp = Date.now();
+    setStatus({ text, kind, stamp, action });
+    if (ms > 0) statusTimer.current = setTimeout(() => setStatus((s) => (s?.stamp === stamp ? null : s)), ms);
+  }, []);
+  const fail = useCallback((error: unknown) => {
+    toast(error instanceof ApiError || error instanceof Error ? error.message : String(error), 'error');
+  }, [toast]);
+
+  // -- leaving the open chapter
+
+  /** Before the chapter is left (home, another chapter, the reader, closing the window): every typed
+   *  change is saved and every save on its way has landed. A change the server refused keeps the user
+   *  where they are, with a word on how to go on; doing the same again soon after leaves without it. */
+  const leaveArmed = useRef(0);
+  const settleEdits = useCallback(async () => {
+    const settled = await settle();
+    if (settled === 'ok') return true;
+    if (Date.now() - leaveArmed.current < 10000) {
+      leaveArmed.current = 0;
+      discardAll();
+      return true;
+    }
+    leaveArmed.current = Date.now();
+    say(settled === 'slow'
+      ? '上一处修改还在保存，服务没有回应。稍等再离开；或在 10 秒内再操作一次，放弃这处修改。'
+      : '有一处修改没能保存（原因见错误提示），已留在当前页面。改好后再离开；或在 10 秒内再操作一次，放弃这处修改。',
+    'warn', 10000);
+    return false;
+  }, [say]);
+
+  // -- start-up
+
+  const refreshHome = useCallback(async () => {
+    try {
+      const [r, s] = await Promise.all([
+        api<{ items: RecentCard[] }>('GET', '/api/recent?limit=20'),
+        api<{ books: ShelfBook[]; error: string | null }>('GET', '/api/shelf'),
+      ]);
+      setRecent(r.items);
+      setShelf(s.books);
+      setShelfError(s.error);
+    } catch (error) {
+      fail(error);
+      setRecent((v) => v ?? []);
+      setShelf((v) => v ?? []);
+    }
+  }, [fail]);
+
+  useEffect(() => {
+    api<Bootstrap>('GET', '/api/bootstrap')
+      .then((data) => {
+        setBoot(data);
+        setPrefs(data.prefs);
+        paintTheme(data.prefs.theme);
+        paintLarge(data.prefs.largeText);
+        if (data.session) {
+          setSession(data.session);
+          setView('project');
+        }
+      })
+      .catch((error) => setBootError(error.message));
+    void refreshHome();
+    void shellReady.then(async (ready) => {
+      setHasShell(ready);
+      if (ready) setMaximized((await shell.info()).maximized);
+    });
+    const offState = windowState.on((state) => setMaximized(state === 'maximized'));
+    return offState;
+  }, [refreshHome]);
+
+  // -- preferences
+
+  const prefsRequest = useRef(0);
+  const savePrefs = useCallback(
+    async (patch: Partial<Prefs>) => {
+      setPrefs((p) => ({ ...p, ...patch }));
+      const request = ++prefsRequest.current;
+      try {
+        const saved = await api<Prefs>('PUT', '/api/prefs', patch);
+        // A quicker second toggle wins: an older reply never flips the switch back.
+        if (request === prefsRequest.current) setPrefs(saved);
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [fail],
+  );
+
+  const setTheme = useCallback(
+    (theme: Theme, viaKeyboard = false) => {
+      themeInstant.current = viaKeyboard;
+      paintTheme(theme); // same frame as the keypress / click
+      void shell.setTheme(theme);
+      void savePrefs({ theme });
+    },
+    [savePrefs],
+  );
+  const toggleTheme = useCallback(
+    (viaKeyboard = false) => setTheme(currentTheme() === 'light' ? 'dark' : 'light', viaKeyboard),
+    [setTheme],
+  );
+  const toggleLarge = useCallback(() => {
+    const next = !prefs.largeText;
+    paintLarge(next);
+    void savePrefs({ largeText: next });
+    toast(next ? '已放大提示与正文文字，导出字号不变。' : '已恢复默认文字大小。');
+  }, [prefs.largeText, savePrefs, toast]);
+
+  // -- opening projects
+
+  const enter = useCallback(
+    (summary: Session) => {
+      setSession(summary);
+      setView('project');
+      if (summary.added?.length) setLastAdded({ ids: summary.added, stamp: Date.now() });
+      if (summary.scan) setScan(summary.scan);
+      if (summary.notice) toast(summary.notice);
+      void refreshHome();
+    },
+    [refreshHome, toast],
+  );
+
+  const guard = useCallback(
+    async (title: string, work: () => Promise<void>) => {
+      if (busy) return;
+      setBusy({ title, message: title, done: 0, total: 0 });
+      try {
+        await work();
+      } catch (error) {
+        fail(error);
+      } finally {
+        setBusy(null);
+      }
+    },
+    [busy, fail],
+  );
+
+  const openProject = useCallback(
+    async (path: string) => {
+      if (!(await settleEdits())) return;
+      await guard('正在打开工程…', async () => enter(await api<Session>('POST', '/api/projects/open', { path })));
+    },
+    [enter, guard, settleEdits],
+  );
+
+  const chooseProject = useCallback(async () => {
+    const path = await shell.pickProject();
+    if (path) await openProject(path);
+  }, [openProject]);
+
+  const newProject = useCallback(async () => {
+    if (!(await settleEdits())) return;
+    const path = await shell.pickNewProject(boot?.folders.projects ?? '');
+    if (path === null) return;
+    await guard('正在新建工程…', async () =>
+      enter(await api<Session>('POST', '/api/projects/new', path ? { path } : { name: '未命名漫画' })),
+    );
+  }, [boot, enter, guard, settleEdits]);
+
+  const practice = useCallback(
+    async () => {
+      if (!(await settleEdits())) return;
+      await guard('正在准备示例…', async () => {
+        const summary = await api<Session>('POST', '/api/projects/practice');
+        setIntent('practice');
+        enter(summary);
+      });
+    },
+    [enter, guard, settleEdits],
+  );
+
+  const followJob = useCallback(
+    async (start: Promise<Job>) => {
+      const job = await start;
+      const summary = await waitJob(job, (j) =>
+        setBusy({ title: j.title, message: j.message || j.title, done: j.done, total: j.total }),
+      );
+      enter(summary);
+    },
+    [enter],
+  );
+
+  // -- importing
+
+  // Pages "into the open chapter" name that chapter: if another one was opened meanwhile, the server
+  // refuses instead of adding them there.
+  const openId = intoCurrent ? session?.openId ?? null : null;
+  const runImport = useCallback(
+    (paths: string[], choice?: number, chapterChoices?: Record<number, number>, after?: number) => {
+      setPending(null);
+      return guard('正在导入…', () =>
+        followJob(api<Job>('POST', '/api/import/run', { paths, choice, chapterChoices, intoCurrent, after }, { open: openId })),
+      );
+    },
+    [followJob, guard, intoCurrent, openId],
+  );
+
+  const importPaths = useCallback(
+    async (paths: string[], after?: number) => {
+      if (!paths.length || busy) return;
+      try {
+        const plan = await api<ImportPlan>('POST', '/api/import/plan', { paths, intoCurrent });
+        if (plan.kind === 'empty') {
+          toast(`${plan.title}。${plan.detail}`, 'error');
+        } else if (plan.kind === 'project' || (plan.kind === 'pages' && !plan.needsChoice)) {
+          await runImport(paths, undefined, undefined, after);
+        } else {
+          setPending({ paths, plan, after });
+        }
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [busy, fail, intoCurrent, runImport, toast],
+  );
+
+  const importImages = useCallback(async () => importPaths(await shell.pickImages()), [importPaths]);
+  /** The page list's 「在此页后插入图片…」. */
+  const insertAfter = useCallback(
+    async (pageId: number) => importPaths(await shell.pickImages(), pageId),
+    [importPaths],
+  );
+  const importFolder = useCallback(async () => {
+    const folder = await shell.pickFolder();
+    if (folder) await importPaths([folder]);
+  }, [importPaths]);
+
+  const pasteFiles = useCallback(
+    async (files: File[]) => {
+      const images = files.filter((f) => f.type.startsWith('image/'));
+      if (!images.length) {
+        toast('剪贴板里没有图片。先截图或复制图片文件，再按 Ctrl+V。', 'error');
+        return;
+      }
+      const stamp = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const items = await Promise.all(
+        images.map(async (file, i) => {
+          const buffer = new Uint8Array(await file.arrayBuffer());
+          let binary = '';
+          for (let o = 0; o < buffer.length; o += 0x8000) binary += String.fromCharCode(...buffer.subarray(o, o + 0x8000));
+          const generic = !file.name || file.name === 'image.png';
+          const name = generic
+            ? `粘贴 ${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())} ${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}${images.length > 1 ? `-${i + 1}` : ''}.png`
+            : file.name;
+          return { name, data: btoa(binary) };
+        }),
+      );
+      await guard('正在导入粘贴的图片…', () =>
+        followJob(api<Job>('POST', '/api/import/pasted', { items, intoCurrent }, { open: openId })));
+    },
+    [followJob, guard, intoCurrent, openId, toast],
+  );
+
+  const goHome = useCallback(async () => {
+    if (!(await settleEdits())) return;
+    setView('home');
+    void refreshHome();
+  }, [refreshHome, settleEdits]);
+
+  /** ShelfDialog → ReaderDialog: read a book from where it was left, or the chapter chosen. */
+  const openReader = useCallback(async (bookId: number, chapterId: number | null = null) => {
+    if (!(await settleEdits())) return;
+    setReading({ bookId, chapterId, stamp: Date.now() });
+    setView('reader');
+  }, [settleEdits]);
+
+  /** 返回书架: the shelf again, with the progress and read marks just made. */
+  const closeReader = useCallback(() => {
+    void api('POST', '/api/reader/close').catch(() => undefined);
+    setReading(null);
+    setHomeTab('shelf');
+    setView('home');
+    void refreshHome();
+  }, [refreshHome]);
+
+  /** The open chapter's summary again, after it was changed from somewhere else (the reader). */
+  const refreshSession = useCallback(async () => {
+    try {
+      const state = await api<{ session: Session | null }>('GET', '/api/session');
+      setSession(state.session);
+    } catch {
+      /* the next action reports it */
+    }
+  }, []);
+
+  const closeProject = useCallback(async () => {
+    if (!(await settleEdits())) return;
+    try {
+      await api('POST', '/api/session/close');
+      setSession(null);
+    } catch (error) {
+      fail(error);
+    }
+    void goHome();
+  }, [fail, goHome, settleEdits]);
+
+  /** The window's × and the system's close (Alt+F4): the last change is saved before it goes. */
+  const closeWindow = useCallback(async () => {
+    if (await settleEdits()) await shell.close();
+  }, [settleEdits]);
+  useEffect(() => closeAsked.on(() => void closeWindow()), [closeWindow]);
+
+  const reveal = useCallback(
+    async (path: string) => {
+      try {
+        await api('POST', '/api/reveal', { path });
+      } catch (error) {
+        fail(error);
+      }
+    },
+    [fail],
+  );
+
+  // Files dropped on the desktop window arrive with full paths from the shell.
+  useEffect(() => droppedPaths.on((paths) => {
+    setDragging(false);
+    void importPaths(paths);
+  }), [importPaths]);
+
+  return {
+    boot, bootError, prefs, session, view, homeTab, recent, shelf, shelfError, busy, pending, toasts,
+    paletteOpen, settings, setSettings, dragging, maximized, themeInstant, lastAdded, status, scan, translate, intent, reviewing,
+    showWindowControls: hasShell || previewChrome,
+    inShell: hasShell || inShell(),
+    setHomeTab, setPaletteOpen, setDragging, setPending, dismissToast, toast, fail,
+    savePrefs, setTheme, toggleTheme, toggleLarge, refreshHome,
+    openProject, chooseProject, newProject, practice, importImages, importFolder, importPaths, runImport,
+    insertAfter, pasteFiles, goHome, closeProject, closeWindow, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
+    setBusy, setReviewing, reading, openReader, closeReader, refreshSession,
+  };
+}
+
+export type Workbench = ReturnType<typeof useWorkbenchState>;
+
+const Context = createContext<Workbench | null>(null);
+
+export function WorkbenchProvider({ children }: { children: ReactNode }) {
+  const state = useWorkbenchState();
+  return <Context.Provider value={state}>{children}</Context.Provider>;
+}
+
+export function useWorkbench(): Workbench {
+  const value = useContext(Context);
+  if (!value) throw new Error('useWorkbench outside provider');
+  return value;
+}

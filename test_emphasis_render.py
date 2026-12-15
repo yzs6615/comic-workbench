@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from canvas import ComicCanvas, _layout, _outline, render_page
 from exports import export_chapter, export_page
-from lettering_fonts import register_fonts
+from lettering_fonts import qt_family, register_fonts, size_adjust
 from shape_layout import fit_shape_text
 from storage import Bubble, Project
 
@@ -35,10 +35,14 @@ class EmphasisRenderTests(unittest.TestCase):
         bold = render_page(image, [replace(bubble, font_bold=True)])
         selected = replace(bubble, emphasis=((2, 4),), font_bold=True)
         mixed = render_page(image, [selected])
-        center = QRect(158, 0, 84, 130)
+        # Size 42 is drawn as large as the face needs to look 42 (lettering_fonts.size_adjust): the six
+        # glyphs sit centred, and the middle two span from the start of the third to the end of the fourth.
+        glyph = round(42 * size_adjust(QFont(qt_family("Noto Sans CJK SC"))))
+        left = (400 - 6 * glyph) // 2 + 2 * glyph
+        center = QRect(left, 0, 2 * glyph, 130)
         self.assertNotEqual(mixed.copy(center), regular.copy(center))
         self.assertEqual(mixed.copy(center), bold.copy(center))
-        for side in (QRect(0, 0, 158, 130), QRect(242, 0, 158, 130)):
+        for side in (QRect(0, 0, left, 130), QRect(left + 2 * glyph, 0, 400 - left - 2 * glyph, 130)):
             self.assertEqual(mixed.copy(side), regular.copy(side))
             self.assertNotEqual(mixed.copy(side), bold.copy(side))
         self.assertEqual(mixed, render_page(image, [replace(selected, font_bold=False)]))

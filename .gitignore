@@ -1,22 +1,18 @@
 .venv/
 __pycache__/
 *.comicproj
-!样例/修锁铺的一天.comicproj
-!样例/WorkBuddy三档实测/*.comicproj
-!样例/WorkBuddy第二组/*.comicproj
-!样例/WorkBuddy全库自动选字/*.comicproj
-!样例/不规则气泡排版/*.comicproj
-!样例/WorkBuddy句内强调/*.comicproj
-!样例/独立拟声词图层/*.comicproj
-!样例/第四档生成式嵌字/*.comicproj
-!样例/长短译文校对/*.comicproj
-!样例/看图校对/*.comicproj
 *.comicproj-*
-# Recognition models are large downloads (see README «自动找对白»)
-models/ctd/*.onnx
-models/ppocr/*.onnx
 
-models/**/*.onnx
+# Large assets stay out of the repository; back them up with the working folder.
+# 样例/: sample chapters, renders and comparison sheets (about 83 MB).
+样例/
+# fonts/: the bundled font files (about 177 MB). Sources, versions and licences stay tracked
+# in fonts/README.md and each family's licence file.
+fonts/**/*.ttf
+fonts/**/*.ttc
+fonts/**/*.otf
+# Recognition models are large downloads (see README «自动找对白»); the whole folder stays local.
+models/
 *.sqlite*
 *.db
 *.env

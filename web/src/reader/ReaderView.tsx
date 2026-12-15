@@ -1,0 +1,998 @@
+// 双语阅读器 (reader_dialog.ReaderDialog): a chapter of a book on the shelf, page by page or as one
+// continuous strip, drawn as the exports deliver it. Hold the mouse or Space for the original;
+// click a bubble to correct its line in place. Where reading stopped, and the bookmarks, are kept
+// in the shelf like the desktop reader. Every keyboard action lands in 0ms: nothing here animates.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Icon } from '../components/Icon';
+import { InkSwitch } from '../components/InkSwitch';
+import { LeafTabs } from '../components/LeafTabs';
+import { Menu, type MenuEntry } from '../editor/Menu';
+import { api, ApiError, assetUrl } from '../lib/api';
+import { comboOf, isTyping } from '../lib/hotkeys';
+import { shell } from '../lib/shell';
+import type { ReaderBookmark, ReaderData, ReaderPage, ReaderPageDetail, ReadingMode } from '../lib/types';
+import { useWorkbench } from '../store';
+import { ReaderEdit, type EditTarget } from './ReaderEdit';
+
+export const ZOOMS = [50, 75, 100, 125, 150, 175, 200, 250, 300]; // 100 = 适合窗口
+const GAP = 10;               // between pages in continuous reading
+const PAD = 16;               // around the page turned to, in single-page reading…
+const FOOT = 76;              // …whose foot stays clear of the floating capsule
+const COLUMN = 1.1;           // the reading column of a strip: this many window heights wide…
+const COLUMN_MIN = 560;       // …and never narrower than this
+const TURN_NOTCH = 120;       // the wheel turns a page wholly in view after one notch…
+const TURN_PAST_END = 240;    // …and one scrolled to its end after two more
+const TURN_PAUSE_MS = 140;
+const HOLD_MS = 350;          // press and hold: the original
+const SAVE_MS = 220;          // where reading stopped is written this long after it settles
+export const CONTROLS =
+  '左右方向键翻页，Ctrl 加左右方向键切章。滚轮滚动或翻页，Ctrl 加滚轮缩放，放大后按 Shift 加左右方向键横移。' +
+  'Ctrl+0 恢复适合窗口。按住空格或鼠标查看原图，松开恢复。按回车选择本页对白。';
+export const HINT = '左右键翻页 · 滚轮滚动或翻页 · 点气泡改对白 · 按住空格看原图';
+
+interface Box { x: number; y: number; w: number; h: number }
+interface Layout { indices: number[]; rects: Box[]; width: number; height: number }
+type Place = (lay: Layout, el: HTMLDivElement) => void;
+type MenuKind = 'chapters' | 'bookmarks' | 'pages' | 'zoom' | 'lines';
+
+/** ReadingArea._layout: a normal page fits the window; a tall strip keeps the reading width. */
+function layoutOf(pages: ReaderPage[], mode: ReadingMode, index: number, zoom: number, vw: number, vh: number): Layout {
+  const width = Math.max(1, vw);
+  const paged = mode === 'paged';
+  const indices = paged ? (pages.length ? [Math.min(Math.max(0, index), pages.length - 1)] : []) : pages.map((_, i) => i);
+  const pad = paged ? PAD : 0;
+  const foot = paged ? FOOT : 0;
+  const fitHeight = vh - pad - foot;
+  const rects: Box[] = [];
+  let y = pad;
+  let content = width;
+  for (const i of indices) {
+    const pw = Math.max(1, pages[i].width);
+    const ph = Math.max(1, pages[i].height);
+    const room = width - (paged ? 2 * pad : 0);
+    // Strips are read in a column about as wide as the window is tall, not stretched edge to edge.
+    let w = Math.min(room, Math.max(COLUMN_MIN, Math.round(vh * COLUMN)));
+    if (paged && ph <= 2 * pw && fitHeight > 0) w = Math.min(room, Math.max(1, Math.floor((fitHeight * pw) / ph)));
+    w = Math.max(1, Math.round((w * zoom) / 100));
+    const h = Math.max(1, Math.round((w * ph) / pw));
+    content = Math.max(content, w + (paged ? 2 * pad : 0));
+    const top = paged && h < fitHeight ? pad + Math.floor((fitHeight - h) / 2) : y;
+    rects.push({ x: Math.max(paged ? pad : 0, (width - w) / 2), y: top, w, h });
+    y = top + h + GAP;
+  }
+  const last = rects.length ? rects[rects.length - 1].y : 0;
+  const height = paged ? Math.max(vh, y - GAP + foot) : Math.max(y - GAP, last + vh);
+  return { indices, rects, width: content, height };
+}
+
+/** ReadingArea.position: the page at the top edge, and how far down it the window is (0..1). */
+function positionOf(lay: Layout, top: number): [number, number] {
+  if (!lay.indices.length) return [0, 0];
+  let k = 0;
+  while (k + 1 < lay.rects.length && lay.rects[k + 1].y <= top) k++;
+  const r = lay.rects[k];
+  return [lay.indices[k], Math.min(1, Math.max(0, (top - r.y) / r.h))];
+}
+
+function placeAt(index: number, offset: number): Place {
+  return (lay, el) => {
+    const k = lay.indices.indexOf(index);
+    if (k < 0) return;
+    const r = lay.rects[k];
+    el.scrollTop = Math.round(r.y + offset * r.h);
+  };
+}
+
+function inside(points: [number, number][], x: number, y: number) {
+  let hit = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const [xi, yi] = points[i];
+    const [xj, yj] = points[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) hit = !hit;
+  }
+  return hit;
+}
+
+const two = (n: number) => String(n).padStart(2, '0');
+const message = (error: unknown) => (error instanceof ApiError || error instanceof Error ? error.message : String(error));
+const oneLine = (text: string) => text.split(/\s+/).join(' ').trim();
+
+export function ReaderView() {
+  const wb = useWorkbench();
+  const request = wb.reading;
+  const [data, setData] = useState<ReaderData | null>(null);
+  const [mode, setMode] = useState<ReadingMode>('paged');
+  const [zoom, setZoom] = useState(100);
+  const [index, setIndex] = useState(0);
+  const [jump, setJump] = useState(0);
+  const [box, setBox] = useState({ w: 0, h: 0 });
+  const [view, setView] = useState({ top: 0, page: 0 });
+  const [original, setOriginal] = useState(false);
+  const [held, setHeld] = useState(false);
+  const [space, setSpace] = useState(false);
+  const [details, setDetails] = useState<Record<number, ReaderPageDetail & { stamp: string }>>({});
+  const [hover, setHover] = useState<{ pageId: number; id: number } | null>(null);
+  const [menu, setMenu] = useState<{ kind: MenuKind; rect: DOMRect; owner: HTMLElement | null } | null>(null);
+  const [editing, setEditing] = useState<EditTarget | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const linesButton = useRef<HTMLButtonElement>(null);
+  const pending = useRef<Place | null>(null);
+  const generation = useRef(0);
+  const inflight = useRef(new Map<string, Promise<ReaderPageDetail | null>>());
+  const pages = useMemo(() => data?.pages ?? [], [data]);
+  // Images are cached by the browser: their address names the chapter, since page ids repeat.
+  const chapterKey = data?.chapter?.id ?? 0;
+  const layout = useMemo(() => layoutOf(pages, mode, index, zoom, box.w, box.h), [pages, mode, index, zoom, box]);
+  const live = useRef({ data, layout, mode, zoom, box, view, pages });
+  live.current = { data, layout, mode, zoom, box, view, pages };
+  // The store changes with every render: what outlives a render reads it through a ref.
+  const wbRef = useRef(wb);
+  wbRef.current = wb;
+  const fail = useCallback((error: unknown) => wbRef.current.say(message(error), 'warn', 6000), []);
+
+  // -- where reading stopped (ReaderDialog._save, 220ms after the position settles)
+
+  const saved = useRef('');
+  const saveTimer = useRef(0);
+  const saveNow = useCallback(async () => {
+    window.clearTimeout(saveTimer.current);
+    const { data: d, layout: lay, mode: m, box: b } = live.current;
+    const el = scroller.current;
+    if (!d?.chapter || !d.pages.length || !el || !b.w || pending.current) return;
+    const [i, offset] = positionOf(lay, el.scrollTop);
+    const body = { chapterId: d.chapter.id, pageId: d.pages[i].id, offset, mode: m };
+    const key = JSON.stringify(body);
+    if (key === saved.current) return;
+    saved.current = key;
+    try {
+      await api('POST', '/api/reader/progress', body);
+    } catch (error) {
+      saved.current = '';
+      wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
+    }
+  }, []);
+
+  const sync = useCallback(() => {
+    const el = scroller.current;
+    if (!el || pending.current) return;
+    const [page] = positionOf(live.current.layout, el.scrollTop);
+    setView((v) => (v.top === el.scrollTop && v.page === page ? v : { top: el.scrollTop, page }));
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => void saveNow(), SAVE_MS);
+  }, [saveNow]);
+
+  // Positions wait for the window's size; then each layout lands where it was asked to.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !box.w) return;
+    const run = pending.current;
+    pending.current = null;
+    run?.(layout, el);
+    sync();
+  }, [layout, jump, box.w, sync]);
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const before = live.current.box;
+      if (before.w === w && before.h === h) return;
+      if (!pending.current && before.w) {
+        const [i, offset] = positionOf(live.current.layout, el.scrollTop);
+        pending.current = placeAt(i, offset);
+      }
+      setBox({ w, h });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const focusArea = () => scroller.current?.focus({ preventScroll: true });
+
+  /** ReadingArea.go_to (with the mode it is read in). */
+  const goTo = useCallback((page: number, offset = 0, nextMode: ReadingMode = live.current.mode) => {
+    const count = live.current.pages.length;
+    if (!count) return;
+    const i = Math.min(Math.max(0, page), count - 1);
+    pending.current = placeAt(i, offset);
+    setMode(nextMode);
+    setIndex(i);
+    setJump((n) => n + 1);
+  }, []);
+
+  // -- chapters (ReaderDialog._chapter_changed / change_chapter)
+
+  const load = useCallback(
+    async (call: () => Promise<ReaderData>, edge?: 'first' | 'last') => {
+      await saveNow();
+      setLoading(true);
+      generation.current += 1; // what was asked of the chapter being left is dropped on arrival
+      inflight.current.clear();
+      try {
+        const d = await call();
+        const at = d.position;
+        let page = at ? Math.max(0, d.pages.findIndex((p) => p.id === at.pageId)) : 0;
+        let offset = at?.offset ?? 0;
+        if (edge) {
+          page = edge === 'first' ? 0 : Math.max(0, d.pages.length - 1);
+          offset = 0;
+        }
+        saved.current = '';
+        setData(d);
+        setDetails({});
+        setHover(null);
+        setOriginal(false);
+        pending.current = d.pages.length ? placeAt(page, offset) : null;
+        setMode(at?.mode ?? live.current.mode);
+        setIndex(page);
+        setJump((n) => n + 1);
+        requestAnimationFrame(focusArea);
+      } catch (error) {
+        fail(error);
+        if (error instanceof ApiError && error.status === 404) wbRef.current.closeReader();
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fail, saveNow],
+  );
+
+  useEffect(() => {
+    if (!request) return;
+    void load(() => api<ReaderData>('POST', '/api/reader/open', { bookId: request.bookId, chapterId: request.chapterId }));
+    wb.say(HINT, 'info', 6000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request?.stamp]);
+
+  // Leaving: write where reading stopped, then let go of the chapter.
+  useEffect(
+    () => () => {
+      void saveNow().finally(() => void api('POST', '/api/reader/close').catch(() => undefined));
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const openChapter = (chapterId: number, edge?: 'first' | 'last') =>
+    load(() => api<ReaderData>('POST', '/api/reader/go', { chapterId }), edge);
+
+  const chapterAt = data?.chapter ? data.chapters.findIndex((c) => c.id === data.chapter!.id) : -1;
+  const changeChapter = (delta: number) => {
+    const target = chapterAt + delta;
+    if (!data || target < 0 || target >= data.chapters.length) {
+      wb.say(delta < 0 ? '已经是第一章。' : '已经是最后一章。');
+      return;
+    }
+    void openChapter(data.chapters[target].id, delta > 0 ? 'first' : 'last');
+  };
+
+  const step = (delta: number) => {
+    const page = live.current.view.page + delta;
+    if (page >= 0 && page < pages.length) goTo(page);
+    else changeChapter(delta);
+    focusArea();
+  };
+
+  // -- zoom (ReadingArea.set_zoom: the point under the anchor stays put)
+
+  const zoomTo = (next: number, anchor?: { x: number; y: number }) => {
+    const el = scroller.current;
+    const lay = live.current.layout;
+    if (!el || !lay.indices.length || next === live.current.zoom) return;
+    const ax = anchor?.x ?? el.clientWidth / 2;
+    const ay = anchor?.y ?? el.clientHeight / 2;
+    const y = ay + el.scrollTop;
+    let k = 0;
+    while (k + 1 < lay.rects.length && lay.rects[k + 1].y <= y) k++;
+    const r = lay.rects[k];
+    const page = lay.indices[k];
+    const xr = (ax + el.scrollLeft - r.x) / r.w;
+    const yr = (y - r.y) / r.h;
+    pending.current = (after, target) => {
+      const b = after.rects[after.indices.indexOf(page)];
+      if (!b) return;
+      target.scrollLeft = Math.round(b.x + xr * b.w - ax);
+      target.scrollTop = Math.round(b.y + yr * b.h - ay);
+    };
+    setZoom(next);
+  };
+  const zoomStep = (delta: number, anchor?: { x: number; y: number }) => {
+    const at = ZOOMS.indexOf(live.current.zoom);
+    zoomTo(ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at + delta))], anchor);
+  };
+
+  // -- the wheel: scroll, turn the page at either end, Ctrl to zoom
+
+  const turn = useRef({ push: 0, at: -Infinity });
+  const wheelRef = useRef<(event: WheelEvent) => void>(() => undefined);
+  wheelRef.current = (event: WheelEvent) => {
+    const el = scroller.current;
+    if (!el || !live.current.layout.indices.length || !event.deltaY || menu || editing) return;
+    const rect = el.getBoundingClientRect();
+    if (event.ctrlKey) {
+      event.preventDefault();
+      turn.current.push = 0;
+      zoomStep(event.deltaY < 0 ? 1 : -1, { x: event.clientX - rect.left, y: event.clientY - rect.top });
+      return;
+    }
+    const max = el.scrollHeight - el.clientHeight;
+    const atEdge = event.deltaY < 0 ? el.scrollTop <= 0 : el.scrollTop >= max - 1;
+    if (event.shiftKey || event.altKey || !atEdge) {
+      turn.current.push = 0;
+      return;
+    }
+    event.preventDefault();
+    const now = performance.now();
+    const t = turn.current;
+    if (now - t.at < TURN_PAUSE_MS) return;
+    const delta = -event.deltaY * (event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1.2);
+    if (t.push * delta < 0) t.push = 0;
+    t.push += delta;
+    if (Math.abs(t.push) >= (max > 0 ? TURN_PAST_END : TURN_NOTCH)) {
+      t.push = 0;
+      t.at = now;
+      step(delta < 0 ? 1 : -1);
+    }
+  };
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => wheelRef.current(event);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // -- the lines of a page: what a click can land on, and 本页对白
+
+  // Page ids repeat from chapter to chapter: an answer is kept only for the chapter it was asked in,
+  // and a page already being asked for is not asked again.
+  const fetchDetail = useCallback(async (page: ReaderPage) => {
+    const asked = generation.current;
+    const key = `${page.id}:${page.stamp}`;
+    const pending = inflight.current.get(key);
+    if (pending) return pending;
+    const request = api<ReaderPageDetail>('GET', `/api/reader/pages/${page.id}`)
+      .then((detail) => {
+        if (asked !== generation.current) return null;
+        setDetails((all) => ({ ...all, [page.id]: { ...detail, stamp: page.stamp } }));
+        return detail;
+      })
+      .catch((error) => {
+        if (asked === generation.current) fail(error);
+        return null;
+      })
+      .finally(() => {
+        if (inflight.current.get(key) === request) inflight.current.delete(key);
+      });
+    inflight.current.set(key, request);
+    return request;
+  }, [fail]);
+
+  const top = view.top;
+  const visible = useMemo(() => {
+    const out: number[] = [];
+    layout.rects.forEach((r, k) => {
+      if (r.y + r.h >= top - box.h && r.y <= top + 2 * box.h) out.push(k);
+    });
+    return out;
+  }, [layout, top, box.h]);
+
+  useEffect(() => {
+    for (const k of visible) {
+      const page = pages[layout.indices[k]];
+      if (page && details[page.id]?.stamp !== page.stamp) void fetchDetail(page);
+    }
+  }, [visible, pages, layout, details, fetchDetail]);
+
+  // The neighbours of the page turned to are fetched ahead, so turning shows them at once.
+  useEffect(() => {
+    if (mode !== 'paged') return;
+    for (const i of [index + 1, index - 1]) {
+      const page = pages[i];
+      if (page) new Image().src = assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp });
+    }
+  }, [mode, index, pages, chapterKey]);
+
+  const hitAt = (clientX: number, clientY: number) => {
+    const el = scroller.current;
+    if (!el) return null;
+    const bounds = el.getBoundingClientRect();
+    const x = clientX - bounds.left + el.scrollLeft;
+    const y = clientY - bounds.top + el.scrollTop;
+    const lay = live.current.layout;
+    const k = lay.rects.findIndex((r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+    if (k < 0) return null;
+    const r = lay.rects[k];
+    const page = pages[lay.indices[k]];
+    const detail = details[page.id];
+    if (!detail) return null;
+    const px = ((x - r.x) * page.width) / r.w;
+    const py = ((y - r.y) * page.height) / r.h;
+    for (let n = detail.regions.length - 1; n >= 0; n--) {
+      if (inside(detail.regions[n].points, px, py)) return { pageId: page.id, id: detail.regions[n].id };
+    }
+    return null;
+  };
+
+  // -- press and hold for the original; a click on a bubble corrects its line
+
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const holdTimer = useRef(0);
+  const heldRef = useRef(false);
+  const cancelHold = () => {
+    window.clearTimeout(holdTimer.current);
+    press.current = null;
+    heldRef.current = false;
+    setHeld(false);
+  };
+
+  const edit = async (target: { pageId: number; id: number }) => {
+    await saveNow();
+    const page = pages.findIndex((p) => p.id === target.pageId);
+    const detail = details[target.pageId] ?? (await fetchDetail(pages[page]));
+    const line = detail?.lines.find((l) => l.id === target.id);
+    setHover(null);
+    setEditing({ pageId: target.pageId, bubbleId: target.id, page: page + 1, line: line?.number ?? 0 });
+  };
+
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    const bounds = el.getBoundingClientRect();
+    if (event.button !== 0 || event.clientX - bounds.left >= el.clientWidth || event.clientY - bounds.top >= el.clientHeight) return;
+    el.focus({ preventScroll: true });
+    if (!live.current.layout.indices.length) return;
+    el.setPointerCapture(event.pointerId);
+    press.current = { x: event.clientX, y: event.clientY };
+    window.clearTimeout(holdTimer.current);
+    holdTimer.current = window.setTimeout(() => {
+      heldRef.current = true;
+      setHeld(true);
+      setHover(null);
+    }, HOLD_MS);
+  };
+
+  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = press.current;
+    if (!start || event.button !== 0) return;
+    const click = !heldRef.current && Math.abs(event.clientX - start.x) + Math.abs(event.clientY - start.y) < 8;
+    cancelHold();
+    if (!click) return;
+    const target = hitAt(event.clientX, event.clientY);
+    if (target) void edit(target);
+  };
+
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (press.current || event.buttons) return;
+    const target = hitAt(event.clientX, event.clientY);
+    setHover((h) => (h?.id === target?.id && h?.pageId === target?.pageId ? h : target));
+  };
+
+  // -- the keyboard (ReadingArea.keyPressEvent), the reading area's own
+
+  const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
+  keys.current = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || editing || menu) return;
+    const target = event.target as HTMLElement | null;
+    const root = rootRef.current;
+    if (!root || isTyping(target)) return;
+    const inReader = target === document.body || (target !== null && root.contains(target));
+    if (!inReader) return;
+    const combo = comboOf(event);
+    if (combo === 'Escape') {
+      event.preventDefault();
+      void leave();
+      return;
+    }
+    const inArea = target === scroller.current || target === document.body || target === root;
+    if (!inArea) return;
+    const el = scroller.current;
+    const has = live.current.layout.indices.length > 0;
+    switch (combo) {
+      case 'ArrowLeft':
+      case 'PageUp':
+        step(-1);
+        break;
+      case 'ArrowRight':
+      case 'PageDown':
+        step(1);
+        break;
+      case 'Ctrl+ArrowLeft':
+        changeChapter(-1);
+        break;
+      case 'Ctrl+ArrowRight':
+        changeChapter(1);
+        break;
+      case 'Shift+ArrowLeft':
+      case 'Shift+ArrowRight':
+        if (el) el.scrollLeft += combo === 'Shift+ArrowRight' ? 80 : -80;
+        break;
+      case 'Ctrl+0':
+        zoomTo(100);
+        break;
+      case 'Ctrl+=':
+      case 'Ctrl++':
+      case 'Ctrl+Shift++':
+        zoomStep(1);
+        break;
+      case 'Ctrl+-':
+        zoomStep(-1);
+        break;
+      case 'Space':
+        if (has) setSpace(true);
+        break;
+      case 'Enter':
+        openLines();
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+  };
+  useEffect(() => {
+    const down = (event: KeyboardEvent) => keys.current(event);
+    const up = (event: KeyboardEvent) => {
+      if (event.key === ' ') setSpace(false);
+    };
+    const blur = () => {
+      setSpace(false);
+      cancelHold();
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', blur);
+    };
+  }, []);
+
+  // -- the controls
+
+  const leave = async () => {
+    await saveNow();
+    wb.closeReader();
+  };
+
+  const openMenu = (kind: MenuKind, element: HTMLElement | null) => {
+    if (!element) return;
+    setMenu((m) => (m?.kind === kind ? null : { kind, rect: element.getBoundingClientRect(), owner: element }));
+  };
+
+  const openLines = () => {
+    const page = pages[live.current.view.page];
+    if (!page) return;
+    const show = async () => {
+      const detail = details[page.id]?.stamp === page.stamp ? details[page.id] : await fetchDetail(page);
+      if (!detail) return;
+      if (!detail.lines.length) {
+        wb.say('本页没有对白，请先在编辑器中找对白。');
+        return;
+      }
+      openMenu('lines', linesButton.current);
+    };
+    void show();
+  };
+
+  const setRead = async (isRead: boolean) => {
+    if (!data?.chapter) return;
+    const id = data.chapter.id;
+    try {
+      await api('PUT', `/api/shelf/chapters/${id}/read`, { isRead });
+      setData((d) => d && {
+        ...d,
+        chapter: d.chapter && { ...d.chapter, isRead },
+        chapters: d.chapters.map((c) => (c.id === id ? { ...c, isRead } : c)),
+      });
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const addBookmark = async () => {
+    const el = scroller.current;
+    if (!el || !pages.length) return;
+    const [i, offset] = positionOf(layout, el.scrollTop);
+    try {
+      const result = await api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
+        pageId: pages[i].id,
+        offset,
+      });
+      setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      wb.say(result.message);
+    } catch (error) {
+      fail(error);
+    }
+    focusArea();
+  };
+
+  const removeBookmark = async (mark: ReaderBookmark) => {
+    try {
+      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`);
+      setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      wb.say(`已移出书签：${mark.label}`);
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  /** ReaderDialog._go_bookmark: a place part-way down a page is read as a strip. */
+  const goBookmark = (mark: ReaderBookmark) => {
+    if (mark.page === null) return;
+    goTo(mark.page - 1, mark.offset, mark.offset > 0 && mode === 'paged' ? 'continuous' : mode);
+    focusArea();
+  };
+
+  const relink = async () => {
+    const chapter = data?.chapter;
+    if (!chapter) return;
+    const path = await shell.pickProject();
+    if (!path) return;
+    try {
+      await api('POST', `/api/shelf/chapters/${chapter.id}/relink`, { path });
+      wb.say('已重新定位本章工程。');
+      await openChapter(chapter.id);
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const openInEditor = async () => {
+    const chapter = data?.chapter;
+    if (!chapter) return;
+    await saveNow();
+    await wb.openProject(chapter.path);
+  };
+
+  const onSaved = (result: { stamp: string; current: boolean; message: string }, pageId: number) => {
+    setEditing(null);
+    setData((d) => d && { ...d, pages: d.pages.map((p) => (p.id === pageId ? { ...p, stamp: result.stamp } : p)) });
+    setDetails((all) => {
+      const next = { ...all };
+      delete next[pageId];
+      return next;
+    });
+    if (result.current) void wb.refreshSession();
+    wb.say(result.message);
+    requestAnimationFrame(focusArea);
+  };
+
+  // -- what the bars say (ReaderDialog._position_changed)
+
+  const current = Math.min(view.page, Math.max(0, pages.length - 1));
+  const hasPages = pages.length > 0;
+  const chapters = data?.chapters ?? [];
+  const prevChapter = current === 0 && chapterAt > 0;
+  const nextChapter = current + 1 >= pages.length && chapterAt >= 0 && chapterAt + 1 < chapters.length;
+  const canBack = (hasPages && current > 0) || prevChapter;
+  const canNext = (hasPages && current + 1 < pages.length) || nextChapter;
+  const showOriginal = original || held || space;
+  const marks = data?.bookmarks ?? [];
+
+  const menuEntries = (kind: MenuKind): MenuEntry[] => {
+    if (!data) return [];
+    if (kind === 'chapters') {
+      return [
+        { heading: `《${data.book.title}》 · 共 ${data.chapters.length} 章` },
+        ...data.chapters.map((c, n) => ({
+          label: `${two(n + 1)}　${c.title}`,
+          checked: c.id === data.chapter?.id,
+          hint: !c.exists ? '待定位' : c.isRead ? '已读' : undefined,
+          onSelect: () => void openChapter(c.id),
+        })),
+      ];
+    }
+    if (kind === 'bookmarks') {
+      const reachable = marks.filter((m) => m.page !== null);
+      if (!marks.length) return [{ label: '本章还没有书签', onSelect: () => undefined, disabled: true }];
+      return [
+        { heading: '本章书签' },
+        ...reachable.map((m) => ({ label: m.label, onSelect: () => goBookmark(m) })),
+        'sep',
+        { heading: '移出书签' },
+        ...marks.map((m) => ({ label: m.label, danger: true, onSelect: () => void removeBookmark(m) })),
+      ];
+    }
+    if (kind === 'pages') {
+      return pages.map((p, n) => ({
+        label: `第 ${n + 1} 页`,
+        hint: p.name,
+        checked: n === current,
+        onSelect: () => {
+          goTo(n);
+          focusArea();
+        },
+      }));
+    }
+    if (kind === 'zoom') {
+      return ZOOMS.map((z) => ({
+        label: z === 100 ? '适合窗口' : `${z}%`,
+        hint: z === 100 ? 'Ctrl+0' : undefined,
+        checked: z === zoom,
+        onSelect: () => {
+          zoomTo(z);
+          focusArea();
+        },
+      }));
+    }
+    const page = pages[current];
+    const detail = page ? details[page.id] : undefined;
+    return [
+      { heading: `第 ${current + 1} 页 · 按阅读顺序` },
+      ...(detail?.lines ?? []).map((l) => {
+        const text = oneLine((showOriginal ? l.source : l.translation) || l.source || l.translation || '空白对白');
+        return {
+          label: `${l.number}　${text.length > 36 ? `${text.slice(0, 36)}…` : text}`,
+          onSelect: () => void edit({ pageId: page.id, id: l.id }),
+        };
+      }),
+    ];
+  };
+
+  const emptyLines = (data?.message || (loading ? '' : '这一章还没有页面。')).split('\n');
+  const missing = Boolean(data?.chapter) && !hasPages && emptyLines[0].startsWith('无法打开本章');
+
+  return (
+    <div className="reader" ref={rootRef} data-mode={mode}>
+      <header className="rd-bar">
+        <button type="button" className="rd-back" onClick={() => void leave()} title="返回书架　Esc">
+          <Icon name="arrowLeft" size={14} />
+          <span>书架</span>
+        </button>
+        <span className="rd-rule" />
+        <div className="rd-where">
+          <span className="rd-book serif" title={data?.book.title}>{data ? `《${data.book.title}》` : '　'}</span>
+          <button
+            type="button"
+            className="rd-chapter"
+            aria-haspopup="menu"
+            aria-expanded={menu?.kind === 'chapters'}
+            aria-label="章节目录"
+            disabled={!chapters.length}
+            title="章节目录。自动记住阅读位置；在阅读区按 Ctrl + 左右方向键切换章节。"
+            onClick={(event) => openMenu('chapters', event.currentTarget)}
+          >
+            <span className="rd-chapter-title">{data?.chapter?.title ?? '尚未添加章节'}</span>
+            {chapterAt >= 0 && <span className="num rd-chapter-no">{two(chapterAt + 1)}/{two(chapters.length)}</span>}
+            <Icon name="chevronDown" size={12} />
+          </button>
+        </div>
+        <div className="rd-tools">
+          <LeafTabs<ReadingMode>
+            label="阅读方式"
+            value={mode}
+            options={[
+              { value: 'paged', label: <><Icon name="pageSingle" size={13} />单页翻阅</>, title: '单页翻阅：适合普通漫画' },
+              { value: 'continuous', label: <><Icon name="pageScroll" size={13} />连续滚动</>, title: '连续滚动：适合长条漫画' },
+            ]}
+            onChange={(next) => {
+              const el = scroller.current;
+              if (!el || !hasPages) {
+                setMode(next);
+                return;
+              }
+              const [page, offset] = positionOf(layout, el.scrollTop);
+              goTo(page, offset, next);
+              focusArea();
+            }}
+          />
+          <span className="rd-rule" />
+          <label className="rd-switch" title="打开后一直看原图。只想临时对照，可在阅读区按住空格。">
+            <InkSwitch checked={original} label="看原图" disabled={!hasPages} onChange={(on) => { setOriginal(on); focusArea(); }} />
+            <span>看原图</span>
+          </label>
+          <label className="rd-switch">
+            <InkSwitch checked={Boolean(data?.chapter?.isRead)} label="本章已读" disabled={!data?.chapter} onChange={(on) => void setRead(on)} />
+            <span>本章已读</span>
+          </label>
+          <span className="rd-rule" />
+          <button type="button" className="rd-icon" aria-label="加书签" title="加书签：收藏当前位置" disabled={!hasPages} onClick={() => void addBookmark()}>
+            <Icon name="bookmarkPlus" size={15} />
+          </button>
+          <button
+            type="button"
+            className="rd-marks"
+            aria-haspopup="menu"
+            aria-expanded={menu?.kind === 'bookmarks'}
+            aria-label="本章书签"
+            disabled={!data?.chapter}
+            onClick={(event) => openMenu('bookmarks', event.currentTarget)}
+          >
+            <Icon name="bookmark" size={14} />
+            <span>书签</span>
+            <span className="num">{two(marks.length)}</span>
+          </button>
+          <span className="rd-rule" />
+          <button
+            type="button"
+            className="rd-icon"
+            aria-label="在编辑器中打开本章"
+            title="在编辑器中打开本章"
+            disabled={!data?.chapter || missing}
+            onClick={() => void openInEditor()}
+          >
+            <Icon name="pen" size={14} />
+          </button>
+        </div>
+      </header>
+
+      <div className="rd-stage screentone">
+        <div
+          ref={scroller}
+          className={`rd-scroll ${hover && !showOriginal ? 'over-line' : ''}`}
+          tabIndex={0}
+          role="document"
+          aria-label={hasPages ? `漫画阅读区，第 ${current + 1} 页，共 ${pages.length} 页` : emptyLines[0]}
+          aria-description={CONTROLS}
+          title={hasPages ? `点气泡改对白。${CONTROLS}` : undefined}
+          onScroll={sync}
+          onPointerDown={onPointerDown}
+          onPointerUp={onPointerUp}
+          onPointerCancel={cancelHold}
+          onPointerMove={onPointerMove}
+          onPointerLeave={() => setHover(null)}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          <div className="rd-sheet" style={{ width: layout.width, height: hasPages ? layout.height : 0 }}>
+            {visible.map((k) => {
+              const i = layout.indices[k];
+              const page = pages[i];
+              const r = layout.rects[k];
+              const lit = hover?.pageId === page.id && !showOriginal ? details[page.id]?.regions.find((g) => g.id === hover.id) : undefined;
+              return (
+                <div key={page.id} className="rd-page" style={{ left: r.x, top: r.y, width: r.w, height: r.h }} data-page={i + 1} data-page-id={page.id}>
+                  <img
+                    className="rd-source"
+                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { layer: 'source', c: chapterKey, k: page.stamp })}
+                    alt={showOriginal ? `第 ${i + 1} 页原图` : ''}
+                    draggable={false}
+                  />
+                  <img
+                    className="rd-lettered"
+                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp })}
+                    alt={showOriginal ? '' : `第 ${i + 1} 页`}
+                    draggable={false}
+                    data-hidden={showOriginal || undefined}
+                  />
+                  {lit && (
+                    <svg className="rd-lines" viewBox={`0 0 ${page.width} ${page.height}`} preserveAspectRatio="none" aria-hidden="true">
+                      <polygon points={lit.points.map((p) => p.join(',')).join(' ')} />
+                    </svg>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {!hasPages && !loading && (
+          <div className="rd-empty" role="status">
+            <Icon name="bookOpen" size={22} />
+            <p className="rd-empty-title">{emptyLines[0]}</p>
+            {emptyLines.slice(1).map((line) => (
+              <p key={line} className="rd-empty-detail">{line}</p>
+            ))}
+            <div className="rd-empty-actions">
+              {missing && (
+                <button type="button" className="btn btn-sm" onClick={() => void relink()}>
+                  <Icon name="folderOpen" size={13} />
+                  重新定位工程…
+                </button>
+              )}
+              <button type="button" className="btn btn-sm btn-quiet" onClick={() => void leave()}>
+                返回书架
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showOriginal && hasPages && <span className="rd-badge" aria-live="polite">原图</span>}
+
+        <div className="capsule-bar rd-capsule" role="toolbar" aria-label="阅读" onPointerDown={(event) => event.stopPropagation()}>
+          <div className="cap-pages" role="group" aria-label="翻页">
+            <button
+              type="button"
+              className={`cap-tool ${prevChapter ? 'rd-turn' : ''}`}
+              aria-label={prevChapter ? '上一章' : '上一页'}
+              title={prevChapter ? '前往上一章末页　Ctrl+←' : '上一页　← 或 Page Up'}
+              disabled={!canBack}
+              onClick={() => step(-1)}
+            >
+              <Icon name="chevronLeft" size={15} />
+              {prevChapter && <span>上一章</span>}
+            </button>
+            <button
+              type="button"
+              className="cap-odometer cap-jump num"
+              aria-label={hasPages ? `跳到页：第 ${current + 1} 页，共 ${pages.length} 页` : '跳到页'}
+              aria-haspopup="menu"
+              disabled={!hasPages}
+              onClick={(event) => openMenu('pages', event.currentTarget)}
+            >
+              <b>{hasPages ? two(current + 1) : '––'}</b>
+              <span>/</span>
+              {two(pages.length)}
+            </button>
+            <button
+              type="button"
+              className={`cap-tool ${nextChapter ? 'rd-turn' : ''}`}
+              aria-label={nextChapter ? '下一章' : '下一页'}
+              title={nextChapter ? '前往下一章首页　Ctrl+→' : '下一页　→ 或 Page Down'}
+              disabled={!canNext}
+              onClick={() => step(1)}
+            >
+              {nextChapter && <span>下一章</span>}
+              <Icon name="chevronRight" size={15} />
+            </button>
+          </div>
+          <span className="cap-rule" />
+          <div className="cap-zoom" role="group" aria-label="缩放">
+            <button type="button" className="cap-tool" aria-label="缩小（Ctrl+-）" title="缩小　Ctrl+-" disabled={!hasPages || zoom === ZOOMS[0]} onClick={() => { zoomStep(-1); focusArea(); }}>
+              <Icon name="zoomOut" size={15} />
+            </button>
+            <button
+              type="button"
+              className="cap-percent num"
+              aria-label="阅读缩放"
+              aria-haspopup="menu"
+              title="在阅读区按 Ctrl 加滚轮缩放，Ctrl+0 恢复适合窗口。"
+              disabled={!hasPages}
+              onClick={(event) => openMenu('zoom', event.currentTarget)}
+            >
+              {zoom === 100 ? '适合' : `${zoom}%`}
+            </button>
+            <button type="button" className="cap-tool" aria-label="放大（Ctrl+=）" title="放大　Ctrl+=" disabled={!hasPages || zoom === ZOOMS[ZOOMS.length - 1]} onClick={() => { zoomStep(1); focusArea(); }}>
+              <Icon name="zoomIn" size={15} />
+            </button>
+          </div>
+          <span className="cap-rule" />
+          <button
+            ref={linesButton}
+            type="button"
+            className="cap-lines"
+            aria-haspopup="menu"
+            title="在阅读区按回车，选择要查看或修改的对白。"
+            disabled={!hasPages}
+            onClick={openLines}
+          >
+            本页对白
+            <span className="kbd">Enter</span>
+          </button>
+        </div>
+      </div>
+
+      {menu && (
+        <Menu
+          x={menu.rect.left}
+          y={menu.rect.bottom}
+          anchor={menu.rect}
+          owner={menu.owner}
+          label={{ chapters: '章节目录', bookmarks: '本章书签', pages: '跳到页', zoom: '阅读缩放', lines: '按阅读顺序选择对白' }[menu.kind]}
+          entries={menuEntries(menu.kind)}
+          onClose={() => {
+            setMenu(null);
+            requestAnimationFrame(() => {
+              if (!document.activeElement || document.activeElement === document.body) focusArea();
+            });
+          }}
+        />
+      )}
+
+      {editing && (
+        <ReaderEdit
+          target={editing}
+          onClose={() => {
+            setEditing(null);
+            requestAnimationFrame(focusArea);
+          }}
+          onSaved={(result) => onSaved(result, editing.pageId)}
+        />
+      )}
+    </div>
+  );
+}

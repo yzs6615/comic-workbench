@@ -1,0 +1,195 @@
+// Phase 3c — 导出整章 against the real service: Ctrl+Alt+E opens the nine formats as a 3×3
+// plan-picker under the dialog's three headings, the download-ring folds and follows the pages
+// (in 0ms when started from the keyboard), a chapter file asks before it is replaced, Ctrl+Shift+E
+// exports the pages at once, EPUB asks the reading direction, the destination can move, one page
+// goes through its own save dialog, and 整章校对's 导出整章… opens the sheet. Screens go to shots/.
+import { expect, test, type Page } from '@playwright/test';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DATA } from './global-setup';
+import { api, openWorkbench } from './helpers';
+
+const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
+const ELSEWHERE = path.join(DATA, '交付 e2e');
+
+interface State { session: { path: string; name: string; pages: { id: number }[]; workflow: { exportUpToDate: boolean } } }
+interface Detail { page: { id: number }; bubbles: { id: number }[] }
+
+/** The practice chapter, both speakers named and every line final: nothing left but exporting. */
+async function practice(page: Page, theme: 'light' | 'dark') {
+  await api('PUT', '/api/prefs', { theme, largeText: false, autoFind: false, autoContinue: false, tint: true, railOpen: true, inspectorOpen: true });
+  await api('POST', '/api/projects/practice');
+  const s = await api<State>('GET', '/api/session/state');
+  const d = await api<Detail>('GET', `/api/session/pages/${s.session.pages[0].id}`);
+  for (const b of d.bubbles) {
+    await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'update', id: b.id, fields: { speaker: '阿明', listener: '小林' } });
+  }
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id });
+  await openWorkbench(page);
+  await page.locator('.cv-page').waitFor();
+  const project = s.session.path;
+  const stem = path.basename(project, '.comicproj');
+  return { stem, folder: path.join(path.dirname(project), `${stem} 导出`) };
+}
+
+const recordMoves = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as { __moves?: string[] };
+  if (!w.__moves) {
+    w.__moves = [];
+    const note = (e: Event) => w.__moves!.push(`${(e as TransitionEvent).propertyName}@${(e.target as Element).getAttribute('class')}`);
+    document.addEventListener('transitionstart', note, true);
+    document.addEventListener('animationstart', note, true);
+  }
+  w.__moves.length = 0;
+});
+const recordedMoves = (page: Page) => page.evaluate(() => (window as unknown as { __moves: string[] }).__moves.slice());
+const ringMoves = (moves: string[]) => moves.filter((m) => /@(btn btn-primary dl|dl-|track|bar)/.test(m));
+
+/** 打开文件夹 / 打开位置 ask the service to open Explorer: caught here, so nothing opens. */
+async function catchReveal(page: Page) {
+  const opened: string[] = [];
+  await page.route('**/api/reveal', async (route) => {
+    opened.push(JSON.parse(route.request().postData() ?? '{}').path);
+    await route.fulfill({ json: { ok: true } });
+  });
+  return opened;
+}
+
+test.describe.configure({ mode: 'serial' });
+
+const before = new Set(readdirSync(path.join(DATA, 'projects')));
+
+test.afterAll(async () => {
+  await api('POST', '/api/session/close');
+  for (const name of readdirSync(path.join(DATA, 'projects'))) {
+    if (!before.has(name) && name.startsWith('初次练习')) rmSync(path.join(DATA, 'projects', name), { force: true, recursive: true });
+  }
+  rmSync(ELSEWHERE, { force: true, recursive: true });
+  await api('PUT', '/api/prefs', { theme: 'light', autoFind: true });
+});
+
+test('Ctrl+Alt+E: nine formats in three rows; the ring follows the pages; a chapter file asks before it is replaced', async ({ page }) => {
+  const { stem, folder } = await practice(page, 'light');
+  const opened = await catchReveal(page);
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toContainText(/共 1 页\s+·\s+按当前版本和页序/);
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await expect(cards.locator('b')).toHaveText(['PNG', 'JPEG', 'WebP', 'CBZ', 'PDF', 'EPUB', 'PSD', 'JSON', 'TXT']);
+  await expect(sheet.locator('.ex-groups span')).toHaveText(['成品图片', '阅读分享', '继续编辑']);
+  await expect(cards.first()).toHaveAttribute('aria-checked', 'true');
+  await expect(cards.first()).toBeFocused();
+  await expect(sheet.locator('.ex-desc')).toHaveText('保留清晰线条和透明背景，适合交稿或继续处理。');
+  await expect(sheet.locator('.ex-path')).toHaveAttribute('title', folder);
+  await expect(sheet.locator('.ex-note')).toHaveText(/每页一份\s+·\s+1 个文件/);
+  await expect(sheet.locator('.dl')).toHaveAccessibleName('导出 PNG');
+  await page.screenshot({ path: path.join(SHOTS, '23-export-light.png') });
+
+  // From the keyboard the frame is on the next card at once; JPEG goes to its own folder.
+  await page.keyboard.press('ArrowRight');
+  await expect(cards.nth(1)).toHaveAttribute('aria-checked', 'true');
+  await expect(sheet.locator('.plans')).toHaveAttribute('data-instant', '');
+  await expect(sheet.locator('.ex-path')).toHaveAttribute('title', path.join(folder, 'JPEG'));
+  await expect(sheet.locator('.ex-desc')).toHaveText('用白色填充透明区域，适合快速分享。');
+
+  // PDF with the mouse: the button folds round the ring, draws its check, the file is there.
+  await cards.nth(4).click();
+  await expect(sheet.locator('.ex-note')).toHaveText('整章合并为 1 个文件');
+  await recordMoves(page);
+  await sheet.locator('.dl').click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  await expect(sheet.locator('.ex-note')).toHaveText(`已导出到「${stem} 导出」：${stem}.pdf`);
+  expect(ringMoves(await recordedMoves(page)).length).toBeGreaterThan(0);
+  expect(existsSync(path.join(folder, `${stem}.pdf`))).toBe(true);
+  await sheet.getByRole('button', { name: '打开文件夹' }).click();
+  expect(opened).toEqual([folder]);
+
+  // CBZ from the keyboard: Enter exports it, and nothing on the button moves (0ms).
+  await cards.nth(4).focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(cards.nth(3)).toHaveAttribute('aria-checked', 'true');
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'idle');
+  await page.waitForTimeout(600);
+  await recordMoves(page);
+  await page.keyboard.press('Enter');
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  await expect(sheet.locator('.ex-note')).toHaveText(`已导出到「${stem} 导出」：${stem}.cbz`);
+  await page.waitForTimeout(400);
+  expect(ringMoves(await recordedMoves(page))).toEqual([]);
+
+  // Again: the book is there, so it asks first. Esc keeps it; 替换 writes it anew.
+  await cards.nth(3).focus();
+  await page.keyboard.press('Enter');
+  const ask = sheet.getByRole('alertdialog', { name: '替换导出文件' });
+  await expect(ask).toContainText(`「${stem}.cbz」已经存在，要替换它吗？`);
+  await page.keyboard.press('Escape');
+  await expect(ask).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+  await cards.nth(3).focus();
+  await page.keyboard.press('Enter');
+  await ask.getByRole('button', { name: '替换' }).click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(page.locator('.sb-message')).toHaveText(`已导出到「${stem} 导出」：${stem}.cbz`);
+  await expect(page.locator('.sb-offer')).toHaveText('打开文件夹');
+});
+
+test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere; one page; from 整章校对 (night)', async ({ page }) => {
+  const { stem, folder } = await practice(page, 'dark');
+  const opened = await catchReveal(page);
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Shift+E');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  await expect(sheet.locator('.ex-note')).toHaveText(`已导出 1 页到「${stem} 导出」。`);
+  expect(readdirSync(folder).filter((n) => n.endsWith('.png'))).toHaveLength(1);
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: path.join(SHOTS, '24-export-done-dark.png') });
+
+  // The whole chapter is out and matches: 导出 lights, the capsule offers the folder.
+  expect((await api<State>('GET', '/api/session/state')).session.workflow.exportUpToDate).toBe(true);
+  await expect(page.locator('.cap-main')).toContainText('打开文件夹');
+
+  // EPUB asks the reading direction; the destination moves and comes back.
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(5).click();
+  const direction = sheet.getByLabel('翻页方向');
+  await expect(direction.locator('option')).toHaveText(['翻页方向 · 根据原文自动判断', '从右向左翻页', '从左向右翻页']);
+  page.once('dialog', (dialog) => void dialog.accept(ELSEWHERE));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  await expect(sheet.locator('.ex-path')).toHaveAttribute('title', path.join(ELSEWHERE, `${stem}.epub`));
+  await direction.selectOption('ltr');
+  await sheet.locator('.dl').click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  expect(existsSync(path.join(ELSEWHERE, `${stem}.epub`))).toBe(true);
+  await sheet.getByRole('button', { name: /改回工程旁的/ }).click();
+  await expect(sheet.locator('.ex-path')).toHaveAttribute('title', path.join(folder, `${stem}.epub`));
+
+  // One page through its own save dialog (the browser preview asks for the path).
+  page.once('dialog', (dialog) => {
+    expect(dialog.defaultValue()).toMatch(/-译文\.png$/);
+    void dialog.accept(path.join(ELSEWHERE, '一页.webp'));
+  });
+  await sheet.getByRole('button', { name: /当前页图片/ }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect(page.locator('.sb-message')).toHaveText(`已导出到 ${path.join(ELSEWHERE, '一页.webp')}`);
+  expect(existsSync(path.join(ELSEWHERE, '一页.webp'))).toBe(true);
+  await page.locator('.sb-offer').click();
+  expect(opened).toEqual([path.join(ELSEWHERE, '一页.webp')]);
+
+  // 整章校对's 导出整章… leaves the room for this sheet.
+  await page.locator('.v-index button', { hasText: '檢査' }).click();
+  const room = page.getByRole('dialog', { name: '整章校对' });
+  await expect(room).toBeVisible();
+  await room.getByRole('button', { name: '导出整章…' }).click();
+  await expect(room).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+  await expect(page.locator('.v-index button', { hasText: '頁次' })).toHaveAttribute('aria-current', 'true');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+});

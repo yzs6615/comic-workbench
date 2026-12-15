@@ -13,7 +13,8 @@ from pathlib import Path
 from emphasis import validate_ranges
 
 APPLICATION_ID = int.from_bytes(b"CMWB", "big")
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
+WRITINGS = ("horizontal", "vertical")
 SCAN_STATUSES = ("unscanned", "scanning", "done", "no_dialogue", "failed", "cancelled", "needs_rescan")
 
 _METADATA_ROWS = {
@@ -128,6 +129,8 @@ class Bubble:
     # A review edit belongs to the snapshot the caller opened. Ordinary canvas
     # comparisons intentionally ignore independent changes to review metadata.
     review_revision: int = field(default=0, repr=False, compare=False)
+    writing: str = "horizontal"     # horizontal lines, or vertical columns read right to left
+    writing_manual: bool = False    # chosen by hand, so following the original's direction leaves it alone
 
 
 def _validate_ink_png(ink: bytes):
@@ -173,10 +176,27 @@ def _metadata(values):
     return data
 
 
+_GENERATED_INPUTS = ("points", "erase_points", "layout_points", "source", "translation", "translation_language",
+                     "speaker", "listener", "font_family", "font_size", "font_bold", "emphasis")
+
+
+def _generated_trigger(columns) -> str:
+    """Generated lettering falls back to local lettering once anything it was drawn from changes."""
+    changed = " OR ".join(f"NEW.{c} IS NOT OLD.{c}" for c in columns)
+    return f"""CREATE TRIGGER invalidate_generated_lettering
+            AFTER UPDATE OF {",".join(columns)} ON bubbles
+            WHEN OLD.gen_mode='generated' AND ({changed})
+            BEGIN
+                UPDATE bubbles SET gen_mode='local', generated_ink=NULL,
+                    gen_note='对白或排版已修改，当前使用本地嵌字。' WHERE id=NEW.id;
+            END"""
+
+
 def _bubble_from_row(row):
     values = dict(row)
     del values["reading_position"]
     values["font_bold"] = bool(values["font_bold"])
+    values["writing_manual"] = bool(values["writing_manual"])
     values["emphasis"] = validate_ranges(values["translation"], json.loads(values["emphasis"]))
     for key in ("points", "erase_points", "layout_points"):
         if values[key] is not None:
@@ -295,6 +315,7 @@ class Project:
                 project._add_source_checks()
                 project._add_page_positions()
                 project._add_v14_tables()
+                project._add_writing()
             return project
         except BaseException:
             if db is not None:
@@ -378,6 +399,8 @@ class Project:
                     # Never treat ambiguous old OCR geometry as replaceable.
                     db.execute("""INSERT OR IGNORE INTO bubble_lineage(bubble_id,logical_id,shape_manual)
                                   SELECT id,id,1 FROM bubbles WHERE source_origin='ocr'""")
+                if 1 <= current_version <= 14:
+                    project._add_writing()
                 if current_version < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 db.commit()
@@ -631,30 +654,76 @@ class Project:
             WHEN NEW.source<>OLD.source
             BEGIN DELETE FROM source_checks WHERE bubble_id=NEW.id; END""")
 
-    def set_source_check(self, bubble: Bubble, check: dict | None):
-        """Record the doubt about this bubble's saved source text; None clears it."""
+    def set_source_check(self, bubble: Bubble, check: dict | None) -> bool:
+        """Record the doubt about this bubble's saved source text; None clears it.
+
+        A doubt about source text the person already looked at and kept (dismiss_source_check) is
+        not recorded again. check may carry quote_meaning and fix_meaning: what the stretch means as
+        read and as corrected. Returns whether a doubt was recorded.
+        """
         db = self._connection
         db.execute("DELETE FROM source_checks WHERE bubble_id=?", (bubble.id,))
         if not check:
-            return
+            return False
         quote, fix, reason = check["quote"], check["fix"], check["reason"]
         if not all(isinstance(v, str) for v in (quote, fix, reason)) or not quote or quote == fix:
             raise ValueError("原文疑点需要可疑片段和不同的建议写法。")
-        row = db.execute("""
-            INSERT INTO source_checks(bubble_id,source,quote,fix,reason)
-            SELECT id,source,?,?,? FROM bubbles WHERE id=? AND page_id=? AND version_id=? AND source=?
+        if self._source_kept(bubble):
+            return False
+        meanings = tuple(check.get(key) or "" for key in ("quote_meaning", "fix_meaning"))
+        columns, values = "", ""
+        if any(meanings):
+            self._add_check_meanings()
+            columns, values = ",quote_meaning,fix_meaning", ",?,?"
+        row = db.execute(f"""
+            INSERT INTO source_checks(bubble_id,source,quote,fix,reason{columns})
+            SELECT id,source,?,?,?{values} FROM bubbles WHERE id=? AND page_id=? AND version_id=? AND source=?
               AND instr(source,?)>0
             RETURNING bubble_id""",
-            (quote, fix, reason, bubble.id, bubble.page_id, bubble.version_id, bubble.source, quote)).fetchone()
+            (quote, fix, reason, *(meanings if columns else ()), bubble.id, bubble.page_id, bubble.version_id,
+             bubble.source, quote)).fetchone()
         if row is None:
             raise ValueError("原文已经变化，或可疑片段不在原文里。")
+        return True
+
+    def dismiss_source_check(self, bubble: Bubble):
+        """忽略: the person read the doubt and keeps the source text as it is. The doubt goes, and no
+        new one is recorded for this exact text (retranslating would raise it again) until it changes."""
+        db = self._connection
+        db.execute("DELETE FROM source_checks WHERE bubble_id=?", (bubble.id,))
+        db.execute("""CREATE TABLE IF NOT EXISTS source_checks_kept (
+            bubble_id INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE, source TEXT NOT NULL)""")
+        db.execute("""INSERT INTO source_checks_kept(bubble_id,source) SELECT id,source FROM bubbles WHERE id=?
+            ON CONFLICT(bubble_id) DO UPDATE SET source=excluded.source""", (bubble.id,))
+
+    def _source_kept(self, bubble: Bubble) -> bool:
+        db = self._connection
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_checks_kept'").fetchone() is None:
+            return False
+        return db.execute("""SELECT 1 FROM source_checks_kept k JOIN bubbles b ON b.id=k.bubble_id
+            WHERE k.bubble_id=? AND k.source=b.source""", (bubble.id,)).fetchone() is not None
+
+    def _has_check_meanings(self) -> bool:
+        return any(row[1] == "quote_meaning" for row in self._connection.execute("PRAGMA table_info(source_checks)"))
+
+    def _add_check_meanings(self):
+        """Columns for what each reading means; added on first use, so older files need no new version."""
+        if not self._has_check_meanings():
+            self._connection.execute("ALTER TABLE source_checks ADD COLUMN quote_meaning TEXT NOT NULL DEFAULT ''")
+            self._connection.execute("ALTER TABLE source_checks ADD COLUMN fix_meaning TEXT NOT NULL DEFAULT ''")
 
     def source_check(self, bubble: Bubble) -> dict | None:
-        row = self._connection.execute("""
-            SELECT c.quote,c.fix,c.reason FROM source_checks c JOIN bubbles b ON b.id=c.bubble_id
+        extra = ",c.quote_meaning,c.fix_meaning" if self._has_check_meanings() else ""
+        row = self._connection.execute(f"""
+            SELECT c.quote,c.fix,c.reason{extra} FROM source_checks c JOIN bubbles b ON b.id=c.bubble_id
             WHERE b.id=? AND b.version_id=? AND c.source=b.source AND b.source=?""",
             (bubble.id, bubble.version_id, bubble.source)).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        check = {key: row[key] for key in ("quote", "fix", "reason")}
+        if extra:
+            check.update({key: row[key] for key in ("quote_meaning", "fix_meaning") if row[key]})
+        return check
 
     def source_check_places(self) -> list[tuple[int, int]]:
         """(page id, bubble id) of every open doubt on the active versions, in reading order."""
@@ -663,6 +732,56 @@ class Project:
             JOIN bubbles b ON b.id=c.bubble_id AND c.source=b.source
             JOIN pages p ON p.id=b.page_id AND b.version_id=p.active_version
             ORDER BY p.position,p.id,b.reading_position,b.id""")]
+
+    def set_translation_note(self, bubble: Bubble, note: str | None, reader: str | None = None):
+        """The model's note on a pun in this bubble's saved translation (what the original says and
+        how the joke was carried over); None clears it. reader is the short note for readers, to be
+        printed outside the frames when the translation could not carry the whole joke.
+
+        It holds only for the exact translation it was about. The table is made on first use, so
+        files written before it need no schema change.
+        """
+        db = self._connection
+        note = note or reader
+        if not note:
+            if self._has_notes():
+                db.execute("DELETE FROM translation_notes WHERE bubble_id=?", (bubble.id,))
+            return
+        db.execute("""CREATE TABLE IF NOT EXISTS translation_notes (
+            bubble_id INTEGER PRIMARY KEY REFERENCES bubbles(id) ON DELETE CASCADE,
+            translation TEXT NOT NULL, note TEXT NOT NULL CHECK(note<>''), reader TEXT NOT NULL DEFAULT '')""")
+        if not any(row[1] == "reader" for row in db.execute("PRAGMA table_info(translation_notes)")):
+            db.execute("ALTER TABLE translation_notes ADD COLUMN reader TEXT NOT NULL DEFAULT ''")
+        row = db.execute("""
+            INSERT INTO translation_notes(bubble_id,translation,note,reader)
+            SELECT id,translation,?,? FROM bubbles WHERE id=? AND version_id=? AND translation=? AND translation<>''
+            ON CONFLICT(bubble_id) DO UPDATE SET translation=excluded.translation, note=excluded.note,
+                reader=excluded.reader
+            RETURNING bubble_id""", (note, reader or "", bubble.id, bubble.version_id, bubble.translation)).fetchone()
+        if row is None:
+            raise ValueError("译文已经变化，请刷新后查看。")
+
+    def translation_note(self, bubble: Bubble) -> str | None:
+        notes = self.translation_notes(bubble)
+        return notes["note"] if notes else None
+
+    def translation_notes(self, bubble: Bubble) -> dict | None:
+        """{"note": the model's note, "reader": the note for readers or ""} for this exact translation."""
+        if not self._has_notes():
+            return None
+        db = self._connection
+        reader = ",n.reader" if any(row[1] == "reader" for row in db.execute("PRAGMA table_info(translation_notes)")) else ""
+        row = db.execute(f"""
+            SELECT n.note{reader} FROM translation_notes n JOIN bubbles b ON b.id=n.bubble_id
+            WHERE b.id=? AND b.version_id=? AND n.translation=b.translation AND b.translation=?""",
+            (bubble.id, bubble.version_id, bubble.translation)).fetchone()
+        if row is None:
+            return None
+        return {"note": row[0], "reader": row[1] if reader else ""}
+
+    def _has_notes(self) -> bool:
+        return self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='translation_notes'").fetchone() is not None
 
     def get_translation_advice(self, bubble: Bubble) -> dict | None:
         row = self._connection.execute("""
@@ -707,20 +826,34 @@ class Project:
                       CHECK(gen_mode IN ('','generated','local'))""")
         db.execute("ALTER TABLE bubbles ADD COLUMN gen_model TEXT NOT NULL DEFAULT ''")
         db.execute("ALTER TABLE bubbles ADD COLUMN gen_note TEXT NOT NULL DEFAULT ''")
-        db.execute("""CREATE TRIGGER invalidate_generated_lettering
-            AFTER UPDATE OF points,erase_points,layout_points,source,translation,translation_language,speaker,listener,
-                            font_family,font_size,font_bold,emphasis ON bubbles
-            WHEN OLD.gen_mode='generated' AND
-                (NEW.points IS NOT OLD.points OR NEW.erase_points IS NOT OLD.erase_points
-                 OR NEW.layout_points IS NOT OLD.layout_points OR NEW.source IS NOT OLD.source
-                 OR NEW.translation IS NOT OLD.translation OR NEW.translation_language IS NOT OLD.translation_language
-                 OR NEW.speaker IS NOT OLD.speaker OR NEW.listener IS NOT OLD.listener
-                 OR NEW.font_family IS NOT OLD.font_family OR NEW.font_size IS NOT OLD.font_size
-                 OR NEW.font_bold IS NOT OLD.font_bold OR NEW.emphasis IS NOT OLD.emphasis)
-            BEGIN
-                UPDATE bubbles SET gen_mode='local', generated_ink=NULL,
-                    gen_note='对白或排版已修改，当前使用本地嵌字。' WHERE id=NEW.id;
-            END""")
+        db.execute(_generated_trigger(_GENERATED_INPUTS))
+
+    def set_writing(self, bubble_ids, writing: str) -> list[int]:
+        """Set these regions to horizontal lines or vertical columns, as not chosen by hand; the ids that changed."""
+        if writing not in WRITINGS:
+            raise ValueError("排版方向只能是横排或竖排。")
+        changed = []
+        with self.transaction():
+            for bubble_id in dict.fromkeys(bubble_ids):
+                row = self._connection.execute(
+                    "UPDATE bubbles SET writing=? WHERE id=? AND writing<>? RETURNING id",
+                    (writing, bubble_id, writing)).fetchone()
+                if row is not None:
+                    changed.append(row[0])
+        return changed
+
+    def _add_writing(self):
+        db = self._connection
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(bubbles)")}
+        if "writing" not in columns:
+            db.execute("""ALTER TABLE bubbles ADD COLUMN writing TEXT NOT NULL DEFAULT 'horizontal'
+                          CHECK(writing IN ('horizontal','vertical'))""")
+        if "writing_manual" not in columns:
+            db.execute("""ALTER TABLE bubbles ADD COLUMN writing_manual INTEGER NOT NULL DEFAULT 0
+                          CHECK(writing_manual IN (0,1))""")
+        # Turning generated lettering to columns needs fresh lettering, like any other change of layout.
+        db.execute("DROP TRIGGER IF EXISTS invalidate_generated_lettering")
+        db.execute(_generated_trigger(_GENERATED_INPUTS + ("writing",)))
 
     def set_generated_lettering(self, original: Bubble, ink: bytes | None, *, model: str, note: str = "") -> Bubble:
         if not isinstance(model, str) or not isinstance(note, str):
@@ -806,6 +939,51 @@ class Project:
                     font_base_size=COALESCE(font_base_size,font_size),font_source='model'
                 WHERE id=? RETURNING *""", (family, bold, size, bubble.id)).fetchone()
             return self._bubble_after_edit(row)
+
+    def set_lettering_base(self, bubble: Bubble, base: int) -> dict | None:
+        """Base this region's size on the original lettering, keeping the model's relative size.
+
+        A size chosen by hand, and generated lettering, are left alone (None). Otherwise the region's
+        size before and after is returned, so restore_lettering_size can put it back.
+        """
+        if type(base) is not int or not 1 <= base <= 1000:
+            raise ValueError("字号须为 1 至 1000 像素。")
+        with self.transaction():
+            self._check_active_bubble(bubble)
+            row = self._connection.execute("""
+                SELECT b.font_size,b.font_base_size,b.font_source,b.gen_mode,a.size_percent,a.base_font_size
+                FROM bubbles b LEFT JOIN translation_advice a ON a.bubble_id=b.id WHERE b.id=?""",
+                (bubble.id,)).fetchone()
+            if row["font_source"] == "manual" or row["gen_mode"] == "generated":
+                return None
+            percent = row["size_percent"] if row["font_source"] == "model" and row["size_percent"] else 100
+            size = max(1, min(1000, (base * percent + 50) // 100))
+            if size == row["font_size"] and row["font_base_size"] in (None, base):
+                return {"size": size, "changed": False}
+            self._connection.execute("""
+                UPDATE bubbles SET font_size=?,
+                    font_base_size=CASE WHEN font_source='model' THEN ? ELSE font_base_size END WHERE id=?""",
+                (size, base, bubble.id))
+            if row["base_font_size"] is not None:
+                self._connection.execute("UPDATE translation_advice SET base_font_size=? WHERE bubble_id=?",
+                                         (base, bubble.id))
+            return {"size": size, "changed": True, "before": {
+                "size": row["font_size"], "base": row["font_base_size"], "adviceBase": row["base_font_size"]}}
+
+    def restore_lettering_size(self, bubble: Bubble, set_size: int, before: dict) -> bool:
+        """Undo set_lettering_base, unless the region's size has been changed again since."""
+        with self.transaction():
+            self._check_active_bubble(bubble)
+            row = self._connection.execute("SELECT font_size,font_source FROM bubbles WHERE id=?",
+                                           (bubble.id,)).fetchone()
+            if row["font_size"] != set_size or row["font_source"] == "manual":
+                return False
+            self._connection.execute("UPDATE bubbles SET font_size=?,font_base_size=? WHERE id=?",
+                                     (before["size"], before["base"], bubble.id))
+            if before.get("adviceBase") is not None:
+                self._connection.execute("UPDATE translation_advice SET base_font_size=? WHERE bubble_id=?",
+                                         (before["adviceBase"], bubble.id))
+            return True
 
     def apply_translation_advice(self, original: Bubble, edited: Bubble, advice: dict):
         """Save a reviewed edit only while both the dialogue and suggestion are current."""
@@ -1124,16 +1302,45 @@ class Project:
                 db.execute("INSERT OR REPLACE INTO review_pairs(anchor, reveal, secret) VALUES (?,?,?)",
                            (new_id, mapped_reveal, pair["secret"]))
 
+    def mark_found(self, bubble_id: int):
+        """The dialogue scan made this region: remember how it left it — the starting size it gave (the
+        original lettering's), the writing direction, and the box beside lettering drawn on the artwork —
+        so re-find and undo can still tell the region is untouched. A table of its own without a foreign
+        key, so undo snapshots of regions keep their shape; region ids are never reused."""
+        with self.transaction():
+            db = self._connection
+            db.execute("""CREATE TABLE IF NOT EXISTS found_regions (
+                bubble_id INTEGER PRIMARY KEY, font_size INTEGER NOT NULL,
+                writing TEXT NOT NULL, layout_points TEXT)""")
+            db.execute("""INSERT OR REPLACE INTO found_regions(bubble_id, font_size, writing, layout_points)
+                SELECT id, font_size, writing, layout_points FROM bubbles WHERE id=?""", (bubble_id,))
+
+    def _as_found(self, bubble_id: int) -> bool | None:
+        """Whether the region's size, direction and beside-box are still what the scan gave it; None
+        for a region the scan did not record (made before mark_found, or by hand)."""
+        db = self._connection
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='found_regions'").fetchone() is None:
+            return None
+        row = db.execute("""SELECT f.font_size=b.font_size AND f.writing=b.writing
+                AND f.layout_points IS b.layout_points
+            FROM found_regions f JOIN bubbles b ON b.id=f.bubble_id WHERE f.bubble_id=?""", (bubble_id,)).fetchone()
+        return None if row is None else bool(row[0])
+
     def is_bubble_replaceable(self, bubble: Bubble) -> bool:
         """True only for untouched machine OCR regions with zero human edits or attached review data."""
         if (bubble.source_origin != "ocr" or bubble.translation.strip()
                 or bubble.translation_state != "empty" or bubble.translation_language
                 or bubble.speaker.strip() or bubble.listener.strip()
-                or bubble.erase_points is not None or bubble.layout_points is not None
+                or bubble.erase_points is not None or bubble.writing_manual
                 or bubble.font_source != "default" or bubble.font_family != "Noto Sans CJK SC"
-                or bubble.font_size != 24 or bubble.font_bold or bubble.font_base_size is not None
+                or bubble.font_bold or bubble.font_base_size is not None
                 or bubble.emphasis or bubble.emphasis_source != "default"
                 or bubble.gen_mode or bubble.generated_ink is not None):
+            return False
+        # Size, direction and the box beside drawn lettering: as the scan left them; a region it did not
+        # record must still have the plain defaults.
+        found = self._as_found(bubble.id)
+        if found is False or (found is None and (bubble.font_size != 24 or bubble.layout_points is not None)):
             return False
         if self.is_shape_manual(bubble.id):
             return False
@@ -1460,21 +1667,31 @@ class Project:
         ).fetchall()
         return [_bubble_from_row(row) for row in rows]
 
-    def add_bubble(self, page_id: int, points: list[tuple[float, float]]) -> Bubble:
+    def add_bubble(self, page_id: int, points: list[tuple[float, float]], font_size: int | None = None,
+                   writing: str = "horizontal") -> Bubble:
+        """A new empty region. font_size: its starting size (still the default, not a manual choice)."""
         points = _polygon(points)
         try:
             version = self.active_version(page_id)
         except KeyError as exc:
             raise sqlite3.IntegrityError("找不到气泡所属页面。") from exc
         bubble = Bubble(0, page_id, points, version_id=version)
+        if font_size is not None:
+            if type(font_size) is not int or not 1 <= font_size <= 1000:
+                raise ValueError("字号必须是 1 到 1000 之间的整数。")
+            bubble.font_size = font_size
+        if writing not in WRITINGS:
+            raise ValueError("排版方向只能是横排或竖排。")
+        bubble.writing = writing
         with self.transaction():
             cursor = self._connection.execute("""
                 INSERT INTO bubbles(page_id, points, source, translation, speaker, listener,
-                                    font_family, font_size, version_id, reading_position)
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(reading_position),0)+1
+                                    font_family, font_size, writing, version_id, reading_position)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(reading_position),0)+1
                 FROM bubbles WHERE page_id=? AND version_id=?
                 """, (page_id, json.dumps(bubble.points), bubble.source, bubble.translation,
-                      bubble.speaker, bubble.listener, bubble.font_family, bubble.font_size, version, page_id, version))
+                      bubble.speaker, bubble.listener, bubble.font_family, bubble.font_size, bubble.writing,
+                      version, page_id, version))
             bubble.id = cursor.lastrowid
             row = self._connection.execute(
                 "SELECT status FROM page_scan_states WHERE page_id=? AND version_id=?",
@@ -1503,6 +1720,8 @@ class Project:
             raise ValueError("字号必须为正整数。")
         if bubble.source_origin not in ("ocr", "manual"):
             raise ValueError("未知原文来源。")
+        if bubble.writing not in WRITINGS:
+            raise ValueError("排版方向只能是横排或竖排。")
         masks = [json.dumps(_polygon(p)) if p is not None else None
                  for p in (bubble.erase_points, bubble.layout_points)]
         if preserve_translation_state:
@@ -1541,14 +1760,14 @@ class Project:
             row = self._connection.execute("""
                 UPDATE bubbles SET points=?, source=?, translation=?, speaker=?, listener=?,
                                    font_family=?, font_size=?, font_bold=?, font_source=?, font_base_size=?,
-                                   emphasis=?, emphasis_source=?,
+                                   emphasis=?, emphasis_source=?, writing=?, writing_manual=?,
                                    source_origin=?, erase_points=?, layout_points=?,
                                    translation_state=COALESCE(?,CASE WHEN translation<>? THEN ? ELSE translation_state END),
                                    translation_language=CASE WHEN ?='empty' THEN '' ELSE COALESCE(?,translation_language) END
                 WHERE id=? AND page_id=? AND version_id=?
                 RETURNING translation_state,translation_language
                 """, (points_json, bubble.source, bubble.translation, bubble.speaker,
-                      bubble.listener, *appearance, font_source, base, json.dumps(ranges), emphasis_source, bubble.source_origin, *masks,
+                      bubble.listener, *appearance, font_source, base, json.dumps(ranges), emphasis_source, bubble.writing, int(bool(bubble.writing_manual)), bubble.source_origin, *masks,
                       state, bubble.translation, manual_state, manual_state, language, *identity)).fetchone()
             if not preserve_translation_state and points_json != saved["points"]:
                 self.set_shape_manual(bubble.id, True)

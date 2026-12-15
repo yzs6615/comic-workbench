@@ -1,0 +1,309 @@
+// 导出整章 (export_dialog.ExportDialog + export_actions.export_to): the nine formats as a 3×3
+// plan-picker under the dialog's three headings, the destination with a copy-morph, and a
+// download-ring that follows the pages as exports.py writes them. Every word the dialog and the
+// status bar said comes from the server (export_dialog.FORMATS, export_actions).
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Eyebrow, Sheet } from '../components/Chrome';
+import { CopyMorph } from '../components/CopyMorph';
+import { DownloadRing, type RingState } from '../components/DownloadRing';
+import { Icon } from '../components/Icon';
+import { PlanPicker } from '../components/PlanPicker';
+import { waitJob } from '../lib/api';
+import { keyedLast } from '../lib/hotkeys';
+import { shell } from '../lib/shell';
+import type { ExportKind, ExportPlan, ExportResult, Job } from '../lib/types';
+import { useWorkbench } from '../store';
+import { useEditor } from './EditorContext';
+
+/** One line under each card's name: what the dialog's tooltip says, in four or five characters. */
+const NOTES: Record<string, string> = {
+  PNG: '透明 · 无损',
+  JPEG: '白底 · 轻巧',
+  WebP: '网页 · 透明',
+  CBZ: '漫画阅读器',
+  PDF: '电脑与手机',
+  EPUB: '固定版式电子书',
+  PSD: '原画与嵌字分层',
+  JSON: '对白与排版数据',
+  TXT: '原文译文对照',
+};
+
+const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+function elide(path: string, max: number) {
+  if (path.length <= max) return path;
+  const head = Math.ceil((max - 1) * 0.4);
+  return `${path.slice(0, head)}…${path.slice(path.length - (max - 1 - head))}`;
+}
+
+/** The dialog elided the path in the middle (Qt.ElideMiddle), to the width it has: the drive and
+ *  the folder or file it ends in both stay readable. */
+function MiddlePath({ path }: { path: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [max, setMax] = useState(path.length);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ctx = document.createElement('canvas').getContext('2d');
+    const fit = () => {
+      if (!ctx || !el.clientWidth) return;
+      // The shorthand reads back empty when it cannot carry tabular figures: build it from its parts.
+      const css = getComputedStyle(el);
+      ctx.font = `${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+      let n = path.length;
+      while (n > 12 && ctx.measureText(elide(path, n)).width > el.clientWidth) n -= 1;
+      setMax(n);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [path]);
+  return <span ref={ref} className="ex-path num" title={path}>{elide(path, max)}</span>;
+}
+
+interface Run {
+  state: RingState;
+  done: number;
+  total: number;
+  message: string;
+  result: ExportResult | null;
+  instant: boolean;
+}
+const IDLE: Run = { state: 'idle', done: 0, total: 0, message: '', result: null, instant: false };
+
+export function ExportSheet() {
+  const wb = useWorkbench();
+  const ed = useEditor();
+  const { api } = ed;
+  const request = ed.exporting!;
+  const [folder, setFolder] = useState('');
+  const [plan, setPlan] = useState<ExportPlan | null>(null);
+  const [extension, setExtension] = useState(request.extension ?? '.png');
+  const [direction, setDirection] = useState('auto');
+  const [run, setRun] = useState<Run>(IDLE);
+  const [ask, setAsk] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const root = useRef<HTMLDivElement>(null);
+  const live = useRef({ wb, ed });
+  live.current = { wb, ed };
+  const autoStarted = useRef(false);
+  const focused = useRef(false);
+
+  const load = async (where: string) => {
+    try {
+      const query = where ? `?folder=${encodeURIComponent(where)}` : '';
+      const next = await api<ExportPlan>('GET', `/api/export/plan${query}`);
+      setPlan(next);
+      return next;
+    } catch (failure) {
+      live.current.wb.fail(failure);
+      if (!plan) live.current.ed.setExporting(null);
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    void load(folder);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [folder]);
+
+  const format = plan?.formats.find((f) => f.extension === extension) ?? null;
+  const loading = run.state === 'loading';
+
+  const close = () => {
+    if (!loading) ed.setExporting(null);
+  };
+
+  const choose = (next: string) => {
+    setExtension(next);
+    setAsk(null);
+    setError('');
+    if (!loading) setRun({ ...IDLE, instant: keyedLast() });
+  };
+
+  /** export_to: a chapter file that is already there is replaced only after asking. */
+  const start = async (replace = false) => {
+    if (!plan || !format || loading) return;
+    const keyed = keyedLast();
+    if (!format.perPage && format.exists && !replace) {
+      setAsk(`「${baseName(format.target)}」已经存在，要替换它吗？`);
+      return;
+    }
+    setAsk(null);
+    setError('');
+    setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在导出整章…', result: null, instant: keyed });
+    try {
+      const job = await api<Job<ExportResult>>('POST', '/api/export/start', { extension, folder, direction, replace });
+      const result = await waitJob(job, (j) =>
+        setRun((r) => ({ ...r, done: j.done, total: j.total || r.total, message: j.message || r.message })),
+      );
+      setRun((r) => ({ ...r, state: 'done', done: r.total, result, message: result.message }));
+      const { wb: workbench, ed: editor } = live.current;
+      workbench.say(result.message, 'info', 15000, { label: '打开文件夹', run: () => void workbench.reveal(result.folder) });
+      void editor.refreshState();
+      void load(folder);
+    } catch (failure) {
+      const text = failure instanceof Error ? failure.message : String(failure);
+      setRun(IDLE);
+      if (text.includes('要替换它吗')) setAsk(text);
+      else setError(text);
+    }
+  };
+
+  // Ctrl+Shift+E (export_all) and 存到导出文件夹 (export_book_here) start as soon as the plan is in.
+  useEffect(() => {
+    if (!plan) return;
+    if (!focused.current) {
+      focused.current = true;
+      root.current?.querySelector<HTMLElement>('.plan-card[aria-checked="true"]')?.focus();
+    }
+    if (request.start && !autoStarted.current) {
+      autoStarted.current = true;
+      void start();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plan]);
+
+  const changeFolder = async () => {
+    const chosen = await shell.pickFolder('请输入导出位置的完整路径：');
+    if (!chosen) return;
+    setRun(IDLE);
+    setAsk(null);
+    setFolder(chosen);
+  };
+
+  /** export_current / export_sound_effects / export_book: their own save dialogs. */
+  const single = (kind: ExportKind) => {
+    ed.setExporting(null);
+    void ed.exportFile(kind);
+  };
+
+  // Enter on a format card exports it (the dialog's default button); Ctrl+Enter from anywhere;
+  // Ctrl+E, as its key says, saves the current page alone.
+  const onKey = (event: React.KeyboardEvent) => {
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'e') {
+      event.preventDefault();
+      if (!loading) single('page');
+      return;
+    }
+    if (event.key !== 'Enter' || event.altKey || event.shiftKey) return;
+    const target = event.target as HTMLElement;
+    if (event.ctrlKey || target.closest('.plans')) {
+      event.preventDefault();
+      void start();
+    }
+  };
+
+  const groups = plan ? [...new Set(plan.formats.map((f) => f.group))] : [];
+  const destination = format?.target ?? plan?.folder ?? '';
+
+  return (
+    <Sheet
+      eyebrow={<Eyebrow no="05" zh="導出" en="EXPORT" />}
+      title="导出整章"
+      detail={plan?.heading}
+      labelledBy="export-title"
+      onClose={ask ? () => setAsk(null) : loading ? undefined : close}
+      wide
+      footer={
+        ask ? (
+          <div className="ex-ask" role="alertdialog" aria-label="替换导出文件" aria-describedby="ex-ask-text">
+            <Icon name="alert" size={14} />
+            <span id="ex-ask-text" className="mr-auto">{ask}</span>
+            <button type="button" className="btn btn-quiet" autoFocus onClick={() => setAsk(null)}>保留</button>
+            <button type="button" className="btn btn-primary" onClick={() => void start(true)}>替换</button>
+          </div>
+        ) : (
+          <>
+            <span className="sheet-foot-note ex-note" data-state={error ? 'error' : run.state} aria-live="polite">
+              {run.state === 'done' && <Icon name="check" size={13} />}
+              {error || (run.state === 'idle' ? format?.summary : run.message)}
+            </span>
+            {run.state === 'done' && run.result && (
+              <button type="button" className="btn btn-quiet" onClick={() => void wb.reveal(run.result!.folder)}>
+                <Icon name="folderOpen" size={14} />
+                打开文件夹
+              </button>
+            )}
+            <button type="button" className="btn btn-quiet" disabled={loading} onClick={close}>
+              {run.state === 'done' ? '关闭' : '取消'}
+            </button>
+            <DownloadRing
+              state={run.state}
+              progress={run.total ? run.done / run.total : 0}
+              label={`导出 ${format?.name ?? ''}`}
+              busyLabel={`正在导出 ${run.done}/${run.total}`}
+              doneLabel={`${format?.name ?? ''} 已导出，再按一次重新导出`}
+              title="导出（Enter）"
+              disabled={!format}
+              instant={run.instant}
+              onClick={() => void start()}
+            />
+          </>
+        )
+      }
+    >
+      <div className="ex" ref={root} onKeyDown={onKey} aria-busy={loading || undefined}>
+        {plan ? (
+          <>
+            <div className="ex-picker">
+              <div className="ex-groups" aria-hidden="true">
+                {groups.map((g) => <span key={g}>{g}</span>)}
+              </div>
+              <PlanPicker
+                label="导出格式"
+                columns={3}
+                value={extension}
+                onChange={choose}
+                className="ex-plans"
+                options={plan.formats.map((f) => ({
+                  value: f.extension,
+                  name: f.name,
+                  note: NOTES[f.name],
+                  mark: <span className="ex-ext">{f.extension}</span>,
+                  title: `${f.group} · ${f.description}`,
+                }))}
+              />
+            </div>
+            <p className="ex-desc" aria-live="polite">{format?.description}</p>
+            {extension === '.epub' && (
+              <select className="field ex-direction" aria-label="翻页方向" value={direction} disabled={loading}
+                onChange={(e) => setDirection(e.target.value)}>
+                {plan.directions.map((d) => <option key={d.value} value={d.value}>{d.label}</option>)}
+              </select>
+            )}
+            <div className="ex-dest">
+              <span className="field-label">保存到</span>
+              <MiddlePath path={destination} />
+              <CopyMorph text={destination} label="复制路径" className="btn-sm btn-quiet" />
+              <button type="button" className="btn btn-sm btn-quiet" disabled={loading} onClick={() => void changeFolder()}>
+                更改位置…
+              </button>
+            </div>
+            {folder && folder !== plan.default && (
+              <button type="button" className="link ex-reset" disabled={loading} onClick={() => setFolder('')}>
+                改回工程旁的「{baseName(plan.default)}」
+              </button>
+            )}
+            <div className="ex-single">
+              <span className="ex-single-head">单独一份</span>
+              <button type="button" className="link" disabled={loading} onClick={() => single('page')}>
+                当前页图片…
+                <kbd>Ctrl E</kbd>
+              </button>
+              <button type="button" className="link" disabled={loading} onClick={() => single('effects')}>
+                当前页拟声词透明层…
+              </button>
+              <button type="button" className="link" disabled={loading} onClick={() => single('book')}>
+                整章漫画包 CBZ · 另存到…
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="ex-desc">正在读取导出位置…</p>
+        )}
+      </div>
+    </Sheet>
+  );
+}

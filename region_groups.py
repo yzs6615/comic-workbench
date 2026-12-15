@@ -97,7 +97,7 @@ def split_region_with_undo(project, region, parts):
         version = project.active_version(region.page_id)
         before_snapshot = project.snapshot_regions(region.page_id, [region.id], version_id=version)
         project.update_bubble(replace(region, points=parts[0], erase_points=None, layout_points=None))
-        second = project.add_bubble(region.page_id, parts[1])
+        second = project.add_bubble(region.page_id, parts[1], writing=region.writing)
         project.set_shape_manual(second.id, True)
         if region.gen_mode:
             project.set_generated_lettering(second, None, model=region.gen_model, note="拆分后使用本地嵌字。")

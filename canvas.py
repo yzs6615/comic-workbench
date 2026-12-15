@@ -1,17 +1,19 @@
 """Comic page editing in original image coordinates, shared with the PNG exporter."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, hypot, isfinite
 
 from PySide6.QtCore import QElapsedTimer, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
-    QTextOption,
+    QTextOption, QTransform,
 )
 from PySide6.QtWidgets import QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QToolTip
 
-from lettering_fonts import qt_family, register_fonts
-from shape_layout import fit_shape_text, lettering_paragraphs, paragraph_layout
+from lettering_fonts import qt_family, register_fonts, size_adjust
+from lettering_ink import draw_lettering
+from shape_layout import fit_shape_text, lettering_paragraphs, paragraph_layout, set_line_width, word_ends
+from vertical_layout import fit_vertical_text
 from storage import Bubble
 from generated_pixels import erase_marked_ink, extracted_ink, fit_ink, from_rgba, rgba, strict_mask
 import cv2
@@ -90,9 +92,71 @@ def reshape_points(points, stroke, mode: str):
     return best
 
 
+def caption_path(bubble, outline=None):
+    """The box a translation is lettered in beside lettering drawn on the artwork; None for a balloon.
+
+    A layout area wholly off its region, which lettering inside the region could never use, marks the
+    region as lettering on the artwork (a title, sign or print) that stays as drawn: its translation
+    goes in that box instead, small and with nothing whited out.
+    """
+    if not bubble.layout_points:
+        return None
+    outline = _outline(bubble.points) if outline is None else outline
+    box = _outline(bubble.layout_points)
+    return None if box.isEmpty() or outline.intersects(box) else box
+
+
 def _mask_paths(bubble, outline):
+    room = caption_room(bubble, outline)
+    if room is not None:
+        erase = outline.intersected(_outline(bubble.erase_points)) if bubble.erase_points else QPainterPath()
+        caption = QPainterPath()
+        caption.addRect(room)
+        return erase, caption
     return tuple(outline.intersected(_outline(mask)) if mask else None
                  for mask in (bubble.erase_points, bubble.layout_points))
+
+
+CAPTION_EDGE = 0.14     # the white edge round a caption's glyphs, as a share of its size
+CAPTION_SLACK = 0.3     # room left under a caption's last line, as a share of its size
+
+
+def caption_room(bubble, outline=None) -> QRectF | None:
+    """The rectangle a caption is lettered in: its box, grown to hold the whole translation at the
+    caption's own size (a caption is not shrunk to fit), growing away from the lettering it translates."""
+    outline = _outline(bubble.points) if outline is None else outline
+    caption = caption_path(bubble, outline)
+    if caption is None:
+        return None
+    box = caption.boundingRect()
+    if not bubble.translation.strip() or box.width() < 1:
+        return box
+    font = QFont(qt_family(bubble.font_family))
+    pixels = max(1, round(bubble.font_size * size_adjust(font)))
+    _layouts, needed, _widest = _layout(bubble.translation, font, pixels, box.width(), bubble.emphasis)
+    grow = needed + pixels * CAPTION_SLACK - box.height()
+    if grow > 0:
+        if box.center().y() < outline.boundingRect().center().y():
+            box.setTop(box.top() - grow)
+        else:
+            box.setBottom(box.bottom() + grow)
+    return box
+
+
+def _with_edge(layer: QImage, radius: int) -> QImage:
+    """The glyphs of layer over a white edge radius pixels wide, so they read over the drawing too."""
+    edged = QImage(layer.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    edged.fill(Qt.GlobalColor.transparent)
+    steps = sorted({(round(r * np.cos(a)), round(r * np.sin(a)))
+                    for r in range(1, radius + 1) for a in np.linspace(0, 2 * np.pi, 24, endpoint=False)})
+    with QPainter(edged) as painter:
+        for dx, dy in steps:
+            painter.drawImage(QPoint(dx, dy), layer)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+        painter.fillRect(edged.rect(), Qt.GlobalColor.white)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.drawImage(QPoint(0, 0), layer)
+    return edged
 
 
 def _lettering_rect(path, bounds):
@@ -137,12 +201,13 @@ def _layout(text, font, pixels, width, emphasis=()):
     height = widest = 0.0
     for paragraph, formats in lettering_paragraphs(text, emphasis):
         layout = paragraph_layout(paragraph, formats, font, option)
+        blocked = word_ends(paragraph)
         layout.beginLayout()
         while True:
             line = layout.createLine()
             if not line.isValid():
                 break
-            line.setLineWidth(width)
+            set_line_width(line, width, blocked)
             line.setPosition(QPointF(0, height))
             height += line.height()
             widest = max(widest, line.naturalTextWidth())
@@ -154,8 +219,11 @@ def _layout(text, font, pixels, width, emphasis=()):
 @dataclass(frozen=True)
 class LetteringFit:
     pixels: int
-    lines: int
+    lines: int                  # lines, or columns when set vertically
     complete: bool
+    columns: bool = False
+    lean: float = 0.0           # degrees the lines are turned (clockwise) to follow a tilted region
+    pivot: tuple[float, float] = (0.0, 0.0)
 
 
 def _fit_rectangle(text, font, max_size, rect, emphasis=()):
@@ -172,13 +240,83 @@ def _fit_rectangle(text, font, max_size, rect, emphasis=()):
     return selected
 
 
+# Horizontal lines follow a region that is a tilted rectangle (a phone message, a caption set at an
+# angle): the region fills at least LEAN_FILL of the smallest rectangle round it, which an oval
+# balloon (about 0.79) or a jagged one never does, and leans LEAN_MIN to LEAN_MAX degrees.
+LEAN_FILL = 0.88
+LEAN_MIN = 4.0
+LEAN_MAX = 35.0
+
+
+def text_lean(bubble, path) -> float:
+    """Degrees (clockwise) to turn a region's horizontal lines so they run along its tilt; 0 for none."""
+    if getattr(bubble, "writing", "horizontal") == "vertical" or path.isEmpty():
+        return 0.0
+    polygon = np.array([(p.x(), p.y()) for p in path.toFillPolygon()], np.float32)
+    if len(polygon) < 4:
+        return 0.0
+    area = abs(cv2.contourArea(polygon))
+    (_cx, _cy), (width, height), _ = rect = cv2.minAreaRect(polygon)
+    if width * height <= 0 or area < LEAN_FILL * width * height:
+        return 0.0
+    corners = cv2.boxPoints(rect)
+    leans = []
+    for a, b in ((corners[0], corners[1]), (corners[1], corners[2])):
+        angle = np.degrees(np.arctan2(b[1] - a[1], b[0] - a[0]))
+        angle = (angle + 90.0) % 180.0 - 90.0          # a side's direction, in (-90, 90]
+        leans.append(angle)
+    lean = min(leans, key=abs)                         # the side nearer level carries the lines
+    return float(lean) if LEAN_MIN <= abs(lean) <= LEAN_MAX else 0.0
+
+
+def _turn(pivot: QPointF, degrees: float) -> QTransform:
+    return QTransform().translate(pivot.x(), pivot.y()).rotate(degrees).translate(-pivot.x(), -pivot.y())
+
+
 def _plan_text(bubble, path, bounds):
+    lean = text_lean(bubble, path)
+    if not lean:
+        return _plan_level_text(bubble, path, bounds)
+    pivot = path.boundingRect().center()
+    level = _turn(pivot, -lean).map(path)
+    layouts, origin, fit = _plan_level_text(bubble, level, level.boundingRect())
+    return layouts, origin, replace(fit, lean=lean, pivot=(pivot.x(), pivot.y()))
+
+
+def _draw_planned(painter, layouts, origin, fit):
+    """draw_lettering, turned with the region when its lines lean."""
+    if not fit.lean:
+        draw_lettering(painter, layouts, origin)
+        return
+    painter.save()
+    try:
+        painter.setTransform(_turn(QPointF(*fit.pivot), fit.lean), True)
+        draw_lettering(painter, layouts, origin)
+    finally:
+        painter.restore()
+
+
+def _plan_level_text(bubble, path, bounds):
+    font = QFont(qt_family(bubble.font_family))
+    font.setBold(bubble.font_bold and not bubble.emphasis)
+    # A size means how large the ideographs look, whatever the face: a face that fills less of its size
+    # is set larger, so it matches the original lettering measured at that size. Sizes are reported
+    # back in the same terms as the size asked.
+    adjust = size_adjust(font)
+    largest = max(1, round(bubble.font_size * adjust))
+
+    def asked(pixels):
+        return bubble.font_size if pixels >= largest else max(1, min(bubble.font_size, round(pixels / adjust)))
+
+    if getattr(bubble, "writing", "horizontal") == "vertical" and bubble.translation.strip():
+        # Columns right to left; a balloon too low for even one column falls back to lines.
+        vertical = fit_vertical_text(bubble.translation, font, largest, path, bounds, emphasis=bubble.emphasis)
+        if vertical is not None:
+            return vertical, QPointF(), LetteringFit(asked(vertical.pixels), vertical.columns, True, True)
     rect = _lettering_rect(path, bounds)
     if rect.isEmpty():
         return [], QPointF(), LetteringFit(0, 0, False)
-    font = QFont(qt_family(bubble.font_family))
-    font.setBold(bubble.font_bold and not bubble.emphasis)
-    selected = _fit_rectangle(bubble.translation, font, bubble.font_size, rect, bubble.emphasis)
+    selected = _fit_rectangle(bubble.translation, font, largest, rect, bubble.emphasis)
     # The grid can miss a very narrow interior. In that case the fallback rectangle
     # gives a drawing position but cannot establish that the whole text fits.
     inside = path.contains(rect)
@@ -189,14 +327,14 @@ def _plan_text(bubble, path, bounds):
         size = 1
         layouts, height, _ = _layout(bubble.translation, font, size, rect.width(), bubble.emphasis)
     lines = sum(layout.lineCount() for layout in layouts)
-    if (not complete or size < bubble.font_size) and not path.contains(bounds.adjusted(0.01, 0.01, -0.01, -0.01)):
-        shaped = fit_shape_text(bubble.translation, font, bubble.font_size, path, bounds,
+    if (not complete or size < largest) and not path.contains(bounds.adjusted(0.01, 0.01, -0.01, -0.01)):
+        shaped = fit_shape_text(bubble.translation, font, largest, path, bounds,
                                 baseline_pixels=size + 1 if complete else 1, emphasis=bubble.emphasis)
         if shaped:
             layouts, origin, size = shaped
-            return layouts, origin, LetteringFit(size, sum(layout.lineCount() for layout in layouts), True)
+            return layouts, origin, LetteringFit(asked(size), sum(layout.lineCount() for layout in layouts), True)
     origin = QPointF(rect.left(), rect.top() + max(0, (rect.height() - height) / 2))
-    return layouts, origin, LetteringFit(size, lines, complete)
+    return layouts, origin, LetteringFit(asked(size), lines, complete)
 
 
 def _text_zone(bubble, image_rect):
@@ -217,9 +355,7 @@ def _local_ink(bubble, zone, bounds):
     with QPainter(layer) as painter:
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.translate(-bounds.x(), -bounds.y())
-        painter.setPen(QColor("#151515"))
-        for layout in layouts:
-            layout.draw(painter, origin)
+        _draw_planned(painter, layouts, origin, fit)
     return rgba(layer), fit
 
 
@@ -281,10 +417,15 @@ def _render_overlay(bubble, path, image_rect, masks, source=None):
     """Return a transparent, page-aligned layer. Preview and export use identical pixels."""
     if not bubble.translation.strip() or path.isEmpty():
         return None
-    bounds = path.boundingRect().toAlignedRect().intersected(image_rect)
+    caption = caption_path(bubble, path)
+    if caption is not None:
+        edge = max(2, round(bubble.font_size * CAPTION_EDGE))
+        bounds = masks[1].boundingRect().toAlignedRect().adjusted(-edge, -edge, edge, edge).intersected(image_rect)
+    else:
+        bounds = path.boundingRect().toAlignedRect().intersected(image_rect)
     if bounds.isEmpty():
         return None
-    if bubble.gen_mode in ("generated", "local"):
+    if bubble.gen_mode in ("generated", "local") and caption is None:
         return _protected_overlay(bubble, path, bounds, masks, source)
     layer = QImage(bounds.size(), QImage.Format.Format_ARGB32_Premultiplied)
     if layer.isNull():
@@ -296,15 +437,16 @@ def _render_overlay(bubble, path, image_rect, masks, source=None):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.translate(-bounds.left(), -bounds.top())
         erase, layout_path = (mask if mask is not None else path for mask in masks)
-        painter.setClipPath(erase)
-        painter.fillRect(bounds, Qt.GlobalColor.white)
+        if not erase.isEmpty():
+            painter.setClipPath(erase)
+            painter.fillRect(bounds, Qt.GlobalColor.white)
         painter.setClipPath(layout_path)
         layouts, origin, fit = _plan_text(bubble, layout_path, layout_path.boundingRect().intersected(QRectF(bounds)))
-        painter.setPen(QColor("#151515"))
-        for layout in layouts:
-            layout.draw(painter, origin)
+        _draw_planned(painter, layouts, origin, fit)
     finally:
         painter.end()
+    if caption is not None:
+        layer = _with_edge(layer, edge)
     return bounds.topLeft(), layer, fit
 
 

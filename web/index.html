@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-large="false" data-shell="browser">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>漫译工作台</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/cw-serif.woff" as="font" type="font/woff" crossorigin />
+    <style>
+      /* First frame before the stylesheet: the paper colour of the saved theme. */
+      html { background: #F5F2EB; }
+      html[data-theme="dark"] { background: #111113; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,99 @@
+/* Design tokens — 06a 交接文档 §3.2, verbatim. Root attribute data-theme="light" | "dark". */
+
+/* 日间原稿风（Manuscript Light · 默认） */
+:root, [data-theme="light"] {
+  --bg-app: #F5F2EB;
+  --bg-panel: #FAF8F4;
+  --bg-surface: #FFFFFF;
+  --bg-surface-hover: #EFECE4;
+  --bg-canvas: #F2EFE7;
+  --bg-capsule: #1C1C1E;
+  --fg-capsule: #F5F2EB;
+  --border-subtle: #D8D3C8;
+  --border-strong: #1C1C1E;
+  --border-active: #1C1C1E;       /* 选中态 1.5px 墨黑 */
+  --text-primary: #18181A;
+  --text-secondary: #666560;
+  --text-muted: #8E8B83;
+  --accent-primary: #C93B2B;      /* 唯一视觉锚点：朱砂印泥红 */
+  --accent-primary-hover: #B53122;
+  --accent-gold: #8C7355;
+  --guide-line: rgba(107, 158, 190, 0.48);  /* 非感光青蓝原稿参考线 */
+  --screentone-dot: rgba(24, 24, 26, 0.07);
+  /* 业务 6 态语义色 */
+  --status-doubt: #C93B2B;
+  --status-overflow: #9B3B78;
+  --status-check: #B86D14;
+  --status-todo: #3A769B;
+  --status-machine: #8C7355;
+  --status-done: #2D6E4E;
+
+  /* derived (not in the handoff table, built from it) */
+  --active-width: 1.5px;
+  --on-accent: #FFF9F4;
+  --loader: var(--accent-primary);
+  --tonbo: rgba(24, 24, 26, 0.62);
+  --scrim: rgba(245, 242, 235, 0.94);
+  --shadow-sheet: 0 1px 0 rgba(24, 24, 26, 0.04), 0 18px 48px -18px rgba(24, 24, 26, 0.28);
+  color-scheme: light;
+}
+
+/* 夜间爱藏风（Collector's Dark） */
+[data-theme="dark"] {
+  --bg-app: #111113;
+  --bg-panel: #18181B;
+  --bg-surface: #202024;
+  --bg-surface-hover: #27272C;
+  --bg-canvas: #0D0D0F;
+  --bg-capsule: rgba(20, 20, 23, 0.92);
+  --fg-capsule: #EAE8E3;
+  --border-subtle: #2A2A2E;
+  --border-strong: #3F3F46;
+  --border-active: #C5B08B;       /* 选中态 1px 哑光暖香槟金 */
+  --text-primary: #EAE8E3;
+  --text-secondary: #9A9AA0;
+  --text-muted: #686870;
+  --accent-primary: #D93829;
+  --accent-primary-hover: #E54536;
+  --accent-gold: #C5B08B;
+  --guide-line: rgba(197, 176, 139, 0.25);  /* 夜间裁切标与毫米标尺 */
+  --screentone-dot: rgba(255, 255, 255, 0.055);
+  --status-doubt: #E55346;
+  --status-overflow: #D67CB6;
+  --status-check: #E0A348;
+  --status-todo: #68A8CE;
+  --status-machine: #C5B08B;
+  --status-done: #5BB082;
+
+  --active-width: 1px;
+  --on-accent: #FFF6F0;
+  --loader: var(--accent-gold);
+  --tonbo: rgba(197, 176, 139, 0.55);
+  --scrim: rgba(17, 17, 19, 0.94);
+  --shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.4), 0 22px 56px -20px rgba(0, 0, 0, 0.7);
+  color-scheme: dark;
+}
+
+/* Type, rhythm and motion (§3.3, §2.3 克制原则) */
+:root {
+  --font-serif: "CW Serif", "CW Serif Ext", "Source Han Serif SC", "Noto Serif SC", "Noto Serif CJK SC", Georgia, serif;
+  --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --fs-body: 13px;
+  --fs-small: 12px;
+  --fs-hint: 11px;
+  --fs-lede: 13.5px;
+  --titlebar-h: 36px;
+  --index-w: 28px;
+  --statusbar-h: 26px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-track: ease-out;
+}
+
+/* 大字可读 Ctrl+Shift+L：放大正文与提示，导出字号不变 */
+[data-large="true"] {
+  --fs-body: 17px;
+  --fs-small: 15px;
+  --fs-hint: 14px;
+  --fs-lede: 18px;
+}

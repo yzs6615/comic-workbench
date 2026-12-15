@@ -2451,7 +2451,7 @@ class Workbench(BubbleClipboard, ChapterWorkflow, TranslationActions, ExportActi
             return
         try:
             with self.project.transaction():
-                self.project.set_source_check(region, None)
+                self.project.dismiss_source_check(region)
         except Exception as exc:
             self.error(exc)
             return

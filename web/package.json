@@ -1,0 +1,31 @@
+{
+  "name": "comic-workbench-web",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "漫译工作台 Web 界面（React + TypeScript + Vite + Tailwind CSS）",
+  "scripts": {
+    "dev": "vite",
+    "fonts": "node scripts/fonts.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run fonts && npm run typecheck && vite build",
+    "preview": "vite preview",
+    "e2e": "playwright test",
+    "shots": "playwright test e2e/shots.spec.ts"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

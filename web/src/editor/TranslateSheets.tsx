@@ -1,0 +1,734 @@
+// Translation, as the desktop window does it: TranslationDialog (what, how, where it goes, what is
+// missing; folded to one line once the settings are known), WorkBuddyExchange (copy each batch's
+// prompt out, paste the reply back, every reply checked) and 翻译记录. Every word the dialog says
+// comes from server/translate.py, which asks the desktop modules themselves.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AskDiscard, Eyebrow, Sheet } from '../components/Chrome';
+import { CopyMorph } from '../components/CopyMorph';
+import { Icon } from '../components/Icon';
+import { InkSwitch } from '../components/InkSwitch';
+import { LeafTabs } from '../components/LeafTabs';
+import { PlanPicker } from '../components/PlanPicker';
+
+import { shell } from '../lib/shell';
+import type { Channel, TierKey, TranslatePlan, TranslateRun, TranslateScope, TranslateSettings } from '../lib/types';
+import { useWorkbench } from '../store';
+import { useEditor } from './EditorContext';
+import { ModelService } from './ModelService';
+
+interface Form {
+  scope: TranslateScope;
+  language: string;
+  tier: TierKey;
+  channel: Channel;
+  endpoint: string;
+  model: string;
+  key: string;
+  imageEndpoint: string;
+  imageModel: string;
+  imageKey: string;
+  redo: boolean;
+  remember: boolean;
+  /** 只发文字: no pictures of the page go with the text, not even the local ones. */
+  textOnly: boolean;
+}
+
+/** What the dialog was last left showing without sending (never a key): a stray close, or a
+ *  look at the canvas, does not cost the choices made. Sent settings are saved by the server. */
+type Draft = Pick<Form, 'language' | 'tier' | 'channel' | 'endpoint' | 'model' | 'imageEndpoint' | 'imageModel' | 'remember' | 'textOnly'>;
+let draft: Draft | null = null;
+// 只发文字 is kept for the rest of this session once chosen, sent or not.
+let textOnlyChosen = false;
+const draftOf = ({ language, tier, channel, endpoint, model, imageEndpoint, imageModel, remember, textOnly }: Form): Draft =>
+  ({ language, tier, channel, endpoint, model, imageEndpoint, imageModel, remember, textOnly });
+
+type Step = { kind: 'settings' } | { kind: 'exchange'; plan: TranslatePlan } | { kind: 'preview'; planId: string; back: Step };
+
+const DEPTH: Record<TierKey, number> = { quick: 1, standard: 2, fine: 3, generative: 0 };
+const TITLES: Record<TranslateScope, string> = {
+  selected: '翻译这句', page: '翻译本页', chapter: '翻译整章', roles: '重译角色变更的对白',
+};
+
+/** A context meter for each tier: how much of the chapter the model reads around a line. */
+function Depth({ tier }: { tier: TierKey }) {
+  if (tier === 'generative') return <Icon name="image" size={13} />;
+  return (
+    <span className="plan-depth">
+      {[1, 2, 3].map((n) => (
+        <i key={n} data-on={n <= DEPTH[tier] ? '' : undefined} />
+      ))}
+    </span>
+  );
+}
+
+export function TranslateFlow() {
+  const ed = useEditor();
+  const { api } = ed;
+  const wb = useWorkbench();
+  const request = ed.translating;
+  const [settings, setSettings] = useState<TranslateSettings | null>(null);
+  const [form, setForm] = useState<Form | null>(null);
+  const [plan, setPlan] = useState<TranslatePlan | null>(null);
+  const [step, setStep] = useState<Step>({ kind: 'settings' });
+  const [folded, setFolded] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const [sending, setSending] = useState(false);
+  const planSeq = useRef(0);
+  const quickTried = useRef(false);
+  const fields = useRef<Record<string, HTMLInputElement | null>>({});
+  const restored = useRef(false);
+  const formNow = useRef(form);
+  formNow.current = form;
+
+  const reset = useCallback(() => {
+    ed.setTranslating(null);
+    setSettings(null);
+    setForm(null);
+    setPlan(null);
+    setVisible(false);
+    setSending(false);
+    setStep({ kind: 'settings' });
+  }, [ed]);
+  /** Closed without sending: the choices are kept for the next time it opens. */
+  const close = useCallback(() => {
+    const current = formNow.current;
+    if (current && current.scope !== 'roles') draft = draftOf(current);
+    reset();
+  }, [reset]);
+
+  // Open: the remembered settings, and the scope asked for (TranslationDialog.__init__).
+  useEffect(() => {
+    if (!request) return;
+    let alive = true;
+    quickTried.current = false;
+    api<TranslateSettings>('GET', '/api/translate/settings')
+      .then((s) => {
+        if (!alive) return;
+        const scope = request.scope === 'selected' && ed.selectedId === null ? 'page' : request.scope;
+        const roles = scope === 'roles';
+        // TranslationDialog(affected=…): fine tier, the language the queued lines were translated into.
+        const language = (roles && request.language) || s.language;
+        const saved: Form = {
+          scope, language: s.languages.find((l) => l.value.toLowerCase() === language.toLowerCase())?.label ?? language,
+          tier: roles ? 'fine' : s.tier, channel: s.channel, endpoint: s.endpoint, model: s.model, key: '',
+          imageEndpoint: s.imageEndpoint, imageModel: s.imageModel, imageKey: '',
+          redo: scope === 'selected', remember: s.remember, textOnly: textOnlyChosen,
+        };
+        // The unsent choices come back (not for 重译这句, which goes straight out with saved settings).
+        const back = draft && !roles && !request.quick ? draft : null;
+        restored.current = Boolean(back && JSON.stringify(draftOf({ ...saved, ...back })) !== JSON.stringify(draftOf(saved)));
+        setSettings(s);
+        setForm(back ? { ...saved, ...back } : saved);
+      })
+      .catch((error) => {
+        wb.fail(error);
+        close();
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request?.stamp]);
+
+  // Every change asks the server what the dialog would now say (refresh + update_delivery).
+  useEffect(() => {
+    if (!form || !request) return;
+    const seq = ++planSeq.current;
+    const timer = setTimeout(() => {
+      api<TranslatePlan>('POST', '/api/translate/plan', {
+        ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request.ids,
+      })
+        .then((next) => {
+          if (seq === planSeq.current) setPlan(next);
+        })
+        .catch((error) => seq === planSeq.current && wb.fail(error));
+    }, plan ? 160 : 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form]);
+
+  const send = useCallback(
+    async (current: TranslatePlan, replies?: string[]) => {
+      if (!current.planId || !form) return;
+      setSending(true);
+      try {
+        const state = await api<import('../lib/types').TranslateState>('POST', '/api/translate/start', {
+          planId: current.planId, key: form.key, imageKey: form.imageKey, remember: form.remember, replies,
+        });
+        // Its first progress event may have arrived before this reply: keep the newer one.
+        wb.setTranslate((prev) => (prev.token === state.token ? prev : state));
+        draft = null;
+        reset();
+      } catch (error) {
+        wb.fail(error);
+        setSending(false);
+      }
+    },
+    [form, reset, wb],
+  );
+
+  /** TranslationDialog.submit: a missing field takes the cursor; WorkBuddy goes to the exchange.
+   *  It asks once more for the form as it stands, so a click right after typing never acts on an
+   *  answer from a keystroke ago. */
+  const checking = useRef(false);
+  const submit = useCallback(async () => {
+    if (!form || sending || checking.current) return;
+    const seq = ++planSeq.current;
+    let current: TranslatePlan;
+    checking.current = true;
+    try {
+      current = await api<TranslatePlan>('POST', '/api/translate/plan', {
+        ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request?.ids,
+      });
+    } catch (error) {
+      wb.fail(error);
+      return;
+    } finally {
+      checking.current = false;
+    }
+    if (seq === planSeq.current) setPlan(current);
+    if (current.invalid) {
+      setFolded(false);
+      setVisible(true);
+      requestAnimationFrame(() => fields.current[current.invalid!]?.focus());
+      return;
+    }
+    if (!current.okEnabled || !current.planId) return;
+    if (current.workbuddy) {
+      setVisible(true);
+      setStep({ kind: 'exchange', plan: current });
+      return;
+    }
+    void send(current);
+  }, [ed.pageId, ed.selectedId, form, request?.ids, send, sending, wb]);
+
+  // The first answer decides how the sheet opens: folded when settings are known and complete,
+  // and 重译这句 sends at once then (open_translation(quick=True)).
+  useEffect(() => {
+    if (!plan || !settings || !request || quickTried.current) return;
+    quickTried.current = true;
+    // Choices brought back from last time are shown open, so they are seen before sending.
+    const compact = request.scope !== 'roles' && settings.known && plan.ready && !restored.current;
+    setFolded(compact);
+    if (request.quick && compact && plan.okEnabled && !plan.invalid && !plan.workbuddy) {
+      void send(plan);
+      return;
+    }
+    setVisible(true);
+  }, [plan, request, send, settings]);
+
+  // Opened from the keyboard (Ctrl+T, F6), Enter goes on: the cursor starts on the main button.
+  useEffect(() => {
+    if (!visible || step.kind !== 'settings') return;
+    requestAnimationFrame(() => {
+      const ok = document.querySelector<HTMLButtonElement>('.tr-ok:not(:disabled)');
+      (ok ?? document.querySelector<HTMLElement>('.plan-card[aria-checked="true"], .tr-sheet [role="tab"]'))?.focus();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, step.kind]);
+
+  if (!request || !visible || !form || !settings) return null;
+
+  if (step.kind === 'exchange') {
+    return <ExchangeSheet planId={step.plan.planId!} onBack={() => setStep({ kind: 'settings' })} onClose={close}
+      onDone={(replies) => void send(step.plan, replies)} sending={sending} />;
+  }
+  if (step.kind === 'preview') {
+    return <PreviewSheet planId={step.planId} pictures={plan?.pictures ?? 0} onBack={() => setStep(step.back)} />;
+  }
+
+  const set = (patch: Partial<Form>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  const roles = form.scope === 'roles';
+  const tiers = roles ? settings.tiers.filter((t) => t.key !== 'generative') : settings.tiers;
+  const busy = !plan;
+  const invalid = plan?.invalid ?? null;
+  const fieldProps = (name: NonNullable<TranslatePlan['invalid']>) => ({
+    ref: (el: HTMLInputElement | null) => {
+      fields.current[name] = el;
+    },
+    'aria-invalid': invalid === name ? true : undefined,
+  });
+  const scopes = settings.scopes.filter((s) => s.key !== 'selected' || ed.selectedId !== null);
+
+  return (
+    <Sheet
+      eyebrow={<Eyebrow no="04" zh="翻譯" en="TRANSLATE" />}
+      title={TITLES[plan?.scope ?? form.scope]}
+      onClose={close}
+      wide
+      footer={
+        <>
+          <button type="button" className="btn btn-quiet btn-sm mr-auto" disabled={!plan?.preview || !plan.planId}
+            onClick={() => plan?.planId && setStep({ kind: 'preview', planId: plan.planId, back: { kind: 'settings' } })}>
+            <Icon name="eye" size={13} />
+            预览发送内容
+          </button>
+          <button type="button" className="btn btn-quiet" title="取消本次操作，回到画布核对原文。按 N 可以补画漏掉的对白。" onClick={close}>
+            返回画布
+          </button>
+          <button type="button" className="btn btn-primary tr-ok" disabled={busy || sending || (!plan.okEnabled && !plan.invalid)} onClick={() => void submit()}>
+            {sending ? '正在发送…' : plan?.ok ?? '…'}
+          </button>
+        </>
+      }
+    >
+      <div className="tr-sheet">
+        <div className="tr-row">
+          <span className="field-label">翻译范围</span>
+          {roles ? (
+            <span className="tr-fixed-scope">本次角色变化的对白</span>
+          ) : (
+            <LeafTabs
+              label="翻译范围"
+              value={form.scope}
+              options={scopes.map((s) => ({ value: s.key, label: s.label }))}
+              onChange={(scope) => set({ scope, redo: scope === 'selected' })}
+            />
+          )}
+        </div>
+        <p className="tr-count" aria-live="polite">{plan?.count ?? ' '}</p>
+
+        {folded ? (
+          <div className="tr-summary">
+            <span className="tr-summary-text">{plan?.summary}</span>
+            <button type="button" className="link" onClick={() => setFolded(false)}>
+              更改设置
+              <Icon name="chevronDown" size={12} />
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="tr-block">
+              <span className="field-label">翻译档位</span>
+              <PlanPicker
+                label="翻译档位"
+                value={form.tier}
+                onChange={(tier) => set({ tier })}
+                options={tiers.map((t) => ({
+                  value: t.key, name: t.name, note: t.note, mark: <Depth tier={t.key} />, title: t.description,
+                }))}
+              />
+              <p className="tr-desc">{plan?.description ?? tiers.find((t) => t.key === form.tier)?.description}</p>
+            </div>
+
+            <div className="tr-grid">
+              <label className="sheet-field">
+                <span className="field-label">目标语言</span>
+                <input className="field" list="cw-languages" value={form.language} placeholder="选择或输入语言"
+                  onChange={(e) => set({ language: e.target.value })} />
+                <datalist id="cw-languages">
+                  {settings.languages.map((l) => <option key={l.value} value={l.label}>{l.value}</option>)}
+                </datalist>
+              </label>
+              {plan?.showChannel !== false && (
+                <div className="sheet-field">
+                  <span className="field-label">文字翻译通道</span>
+                  <LeafTabs
+                    label="文字翻译通道"
+                    value={form.channel}
+                    options={[
+                      { value: 'workbuddy', label: 'WorkBuddy 对话', title: 'WorkBuddy 桌面对话（手动复制粘贴）' },
+                      { value: 'api', label: '模型 API', title: '模型 API（自动收发，需配置服务）' },
+                    ]}
+                    onChange={(channel) => set({ channel })}
+                  />
+                </div>
+              )}
+            </div>
+
+            {plan?.showApi && (
+              <ModelService
+                providers={settings.providers}
+                endpoint={form.endpoint}
+                model={form.model}
+                apiKey={form.key}
+                hasKey={plan.hasKey}
+                invalid={invalid}
+                fieldRef={(name) => (el) => {
+                  fields.current[name] = el;
+                }}
+                onChange={set}
+              />
+            )}
+
+            {plan?.showImage && (
+              <fieldset className="tr-service">
+                <legend>图像服务</legend>
+                <label className="sheet-field tr-wide">
+                  <span className="field-label">图像服务地址</span>
+                  <input className="field num" value={form.imageEndpoint} placeholder="https://…/v1" spellCheck={false}
+                    {...fieldProps('imageEndpoint')} onChange={(e) => set({ imageEndpoint: e.target.value })} />
+                </label>
+                <label className="sheet-field">
+                  <span className="field-label">图像模型</span>
+                  <input className="field" value={form.imageModel} placeholder="支持图像编辑的模型" spellCheck={false}
+                    {...fieldProps('imageModel')} onChange={(e) => set({ imageModel: e.target.value })} />
+                </label>
+                <label className="sheet-field">
+                  <span className="field-label">图像服务密钥</span>
+                  <input className="field" type="password" value={form.imageKey} autoComplete="off" spellCheck={false}
+                    placeholder={plan.hasImageKey && !form.imageKey ? '已保存在本机，留空沿用' : '图像服务密钥'}
+                    {...fieldProps('imageKey')} onChange={(e) => set({ imageKey: e.target.value })} />
+                </label>
+              </fieldset>
+            )}
+
+            <div className="tr-switches">
+              {!roles && (
+                <label className="tr-switch">
+                  <InkSwitch checked={form.redo} label={plan?.redoLabel ?? '重新翻译范围内已有的机器译文'} onChange={(redo) => set({ redo })} />
+                  <span>{plan?.redoLabel ?? '重新翻译范围内已有的机器译文'}</span>
+                </label>
+              )}
+              {plan?.canPicture && (
+                <label className="tr-switch" title="不附任何漫画截图，只把对白文字发给模型。">
+                  <InkSwitch checked={form.textOnly} label="只发文字，不附截图" onChange={(textOnly) => {
+                    textOnlyChosen = textOnly;
+                    set({ textOnly });
+                  }} />
+                  <span>只发文字，不附截图</span>
+                </label>
+              )}
+              {(plan?.showApi || plan?.showImage) && settings.secure && (
+                <label className="tr-switch">
+                  <InkSwitch checked={form.remember} label="在本机加密保存密钥" onChange={(remember) => set({ remember })} />
+                  <span>在本机加密保存密钥</span>
+                </label>
+              )}
+            </div>
+          </>
+        )}
+
+        {(plan?.destination || plan?.issue) && (
+          <div className={`tr-note ${plan.issue ? 'warn' : ''}`} role={plan.issue ? 'alert' : undefined}>
+            <Icon name={plan.issue ? 'alert' : 'send'} size={13} />
+            <span>{plan.issue || plan.destination}</span>
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** WorkBuddyExchange: one batch at a time, each reply checked as it is pasted. */
+function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
+  planId: string;
+  onBack: () => void;
+  onClose: () => void;
+  onDone: (replies: string[]) => void;
+  sending: boolean;
+}) {
+  const { api } = useEditor();
+  const wb = useWorkbench();
+  const [info, setInfo] = useState<{ tier: string; language: string; batches: { label: string; prompt: string; count: number }[] } | null>(null);
+  const [index, setIndex] = useState(0);
+  const [drafts, setDrafts] = useState<string[]>([]);
+  const [checks, setChecks] = useState<({ ok: boolean; error: string } | null)[]>([]);
+  const [showPrompt, setShowPrompt] = useState(false);
+  const [hint, setHint] = useState('');
+  // Leaving with replies pasted but not used asks first: they exist nowhere else.
+  const [leaving, setLeaving] = useState<null | { then: () => void }>(null);
+  const reply = useRef<HTMLTextAreaElement>(null);
+  const seq = useRef<number[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    api<typeof info & object>('GET', `/api/translate/plans/${planId}/batches`)
+      .then((r) => {
+        if (!alive) return;
+        setInfo(r);
+        setDrafts(r.batches.map(() => ''));
+        setChecks(r.batches.map(() => null));
+        seq.current = r.batches.map(() => 0);
+      })
+      .catch((error) => {
+        wb.fail(error);
+        onBack();
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planId]);
+
+  const check = useCallback(
+    (i: number, text: string) => {
+      const n = ++seq.current[i];
+      if (!text.trim()) {
+        setChecks((c) => c.map((v, j) => (j === i ? null : v)));
+        return;
+      }
+      api<{ ok: boolean; error: string }>('POST', `/api/translate/plans/${planId}/check`, { index: i, text })
+        .then((result) => {
+          if (seq.current[i] === n) setChecks((c) => c.map((v, j) => (j === i ? result : v)));
+        })
+        .catch((error) => wb.fail(error));
+    },
+    [planId, wb],
+  );
+
+  useEffect(() => {
+    const timer = setTimeout(() => check(index, drafts[index] ?? ''), 220);
+    return () => clearTimeout(timer);
+  }, [check, drafts, index]);
+
+  if (!info) return null;
+  const pasted = drafts.filter((d) => d.trim()).length;
+  const leave = (then: () => void) => () => (pasted && !sending ? setLeaving({ then }) : then());
+  if (leaving) {
+    return (
+      <AskDiscard
+        eyebrow={<Eyebrow no="04" zh="交換" en="WORKBUDDY" />}
+        title={`放弃已粘贴的 ${pasted} 批回复？`}
+        detail="这些回复还没有用到画布上，离开后要回 WorkBuddy 重新复制。"
+        keep="继续粘贴"
+        onKeep={() => setLeaving(null)}
+        onDiscard={leaving.then}
+      />
+    );
+  }
+  const batch = info.batches[index];
+  const ready = checks.filter((c) => c?.ok).length;
+  const all = ready === info.batches.length;
+  const current = checks[index];
+  const remaining = info.batches.map((_, i) => i).filter((i) => !checks[i]?.ok);
+  let detail = hint || '先点「复制本批提示」，再去 WorkBuddy 翻译。';
+  if (current?.ok) detail = remaining.length ? `本批格式正确。请选择第 ${remaining[0] + 1} 批继续翻译。` : '回复格式正确。点「使用全部译文」回到画布校对。';
+  else if (current?.error) detail = current.error;
+
+  const paste = async () => {
+    const text = await shell.readClipboard();
+    if (text === null) {
+      reply.current?.focus();
+      setHint('请在回复框里按 Ctrl+V 粘贴。');
+    } else if (text.trim()) {
+      setDrafts((d) => d.map((v, j) => (j === index ? text : v)));
+    } else {
+      setHint('剪贴板里没有文字。');
+    }
+  };
+
+  const go = (i: number) => {
+    setIndex(i);
+    setHint('');
+  };
+
+  return (
+    <Sheet
+      eyebrow={<Eyebrow no="04" zh="交換" en="WORKBUDDY" />}
+      title="WorkBuddy 翻译"
+      detail="每批在 WorkBuddy 新建一个任务，粘贴提示并发送。收到回复后，复制完整回复，回到这里粘贴。不用上传漫画文件。"
+      onClose={leave(onClose)}
+      wide
+      footer={
+        <>
+          <button type="button" className="btn btn-quiet btn-sm mr-auto" onClick={leave(onBack)}>
+            <Icon name="chevronLeft" size={13} />
+            返回设置
+          </button>
+          <span className="wb-ready num">已就绪 {ready} / {info.batches.length} 批</span>
+          <button type="button" className="btn btn-primary" disabled={!all || sending}
+            onClick={() => onDone(drafts)}>
+            {sending ? '正在保存…' : '使用全部译文'}
+          </button>
+        </>
+      }
+    >
+      <div className="wb-sheet">
+        <div className="wb-steps" role="tablist" aria-label="翻译批次">
+          <span className="wb-meta">{info.tier} · {info.language}</span>
+          {info.batches.map((b, i) => (
+            <button key={i} type="button" role="tab" aria-selected={i === index} className="wb-step num"
+              data-state={checks[i]?.ok ? 'ok' : checks[i]?.error ? 'bad' : undefined} title={b.label} onClick={() => go(i)}>
+              {String(i + 1).padStart(2, '0')}
+            </button>
+          ))}
+        </div>
+
+        <section className="wb-part">
+          <div className="wb-part-head">
+            <span className="wb-no">1</span>
+            <span className="wb-title">复制提示，发给 WorkBuddy</span>
+            <span className="wb-batch num">{batch.label}</span>
+            <button type="button" className="link" onClick={() => setShowPrompt((v) => !v)}>
+              {showPrompt ? '收起提示' : '查看提示'}
+            </button>
+            <CopyMorph text={batch.prompt} label="复制本批提示" className="btn-sm" autoFocus
+              onCopied={() => {
+                setHint('已复制。请粘贴到 WorkBuddy 的新任务中发送，再复制完整回复，回来按 Ctrl+V。');
+                reply.current?.focus();
+              }} />
+          </div>
+          {showPrompt && <pre className="wb-prompt" aria-label="发给 WorkBuddy 的翻译提示" tabIndex={0}>{batch.prompt}</pre>}
+        </section>
+
+        <section className="wb-part">
+          <div className="wb-part-head">
+            <span className="wb-no">2</span>
+            <span className="wb-title">粘贴 WorkBuddy 的完整回复</span>
+            <button type="button" className="btn btn-quiet btn-sm" onClick={() => void paste()}>
+              <Icon name="clipboard" size={13} />
+              从剪贴板粘贴
+            </button>
+          </div>
+          <textarea
+            ref={reply}
+            className="field wb-reply num"
+            aria-label="WorkBuddy 的完整回复"
+            placeholder="粘贴本批完整回复，可在这里修正格式或译文。"
+            spellCheck={false}
+            value={drafts[index] ?? ''}
+            onChange={(e) => {
+              const text = e.target.value;
+              setDrafts((d) => d.map((v, j) => (j === index ? text : v)));
+            }}
+          />
+          <p className={`wb-status ${current?.ok ? 'ok' : current?.error ? 'bad' : ''}`} aria-live="polite">
+            {current?.ok && <Icon name="check" size={13} />}
+            {detail}
+          </p>
+        </section>
+
+        {info.batches.length > 1 && (
+          <div className="wb-nav">
+            <button type="button" className="btn btn-quiet btn-sm" disabled={index === 0} onClick={() => go(index - 1)}>上一批</button>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={index + 1 >= info.batches.length} onClick={() => go(index + 1)}>下一批</button>
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** TranslationDialog.preview: each batch as it would be sent. */
+interface PreviewItem {
+  label: string;
+  content: string;
+  /** The pictures this batch sends, exactly as they leave (translation_pictures.region_pictures). */
+  pictures?: { id: number; data: string }[];
+  /** Regions too large to picture without showing most of the page: their text goes alone. */
+  withheld?: number;
+}
+
+function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: number; onBack: () => void }) {
+  const { api } = useEditor();
+  const wb = useWorkbench();
+  const [items, setItems] = useState<PreviewItem[] | null>(null);
+  const [open, setOpen] = useState(0);
+  const shown = items?.reduce((n, item) => n + (item.pictures?.length ?? 0), 0) ?? 0;
+  const withheld = items?.reduce((n, item) => n + (item.withheld ?? 0), 0) ?? 0;
+  useEffect(() => {
+    api<{ items: PreviewItem[] }>('GET', `/api/translate/plans/${planId}/preview`)
+      .then((r) => setItems(r.items))
+      .catch((error) => {
+        wb.fail(error);
+        onBack();
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planId]);
+  return (
+    <Sheet eyebrow={<Eyebrow no="04" zh="預覽" en="PREVIEW" />} title="预览发送内容"
+      detail={!pictures
+        ? '核对将要发出的文字。漫画图片不会发送。'
+        : items === null
+          ? '核对将要发出的文字和截图。'
+          : `核对将要发出的文字。另附 ${shown} 张局部截图（下方逐张可见，就是实际发送的图片）`
+            + (withheld ? `；${withheld} 处文字区域太大，截图会接近整页，已改为只发文字。` : '。')}
+      onClose={onBack} wide
+      footer={<button type="button" className="btn btn-primary" onClick={onBack}>返回</button>}>
+      {items === null ? (
+        <p className="field-label">正在整理发送内容…</p>
+      ) : (
+        <div className="pv-list">
+          {items.map((item, i) => (
+            <section key={i} className="pv-item" data-open={open === i ? '' : undefined}>
+              <button type="button" className="pv-head" aria-expanded={open === i} onClick={() => setOpen(open === i ? -1 : i)}>
+                <Icon name={open === i ? 'chevronDown' : 'chevronRight'} size={12} />
+                <span>{item.label}</span>
+                <span className="pv-size num">{item.content.length.toLocaleString()} 字</span>
+              </button>
+              {open === i && (
+                <div className="pv-body">
+                  <CopyMorph text={item.content} label="复制" className="btn-sm pv-copy" />
+                  <pre className="wb-prompt">{item.content}</pre>
+                  {(item.pictures?.length || item.withheld) ? (
+                    <div className="pv-shots">
+                      <span className="field-label">
+                        随这一批发送的截图 {item.pictures?.length ?? 0} 张{item.withheld ? ` · ${item.withheld} 处区域过大，只发文字` : ''}
+                      </span>
+                      <div className="pv-shot-row">
+                        {item.pictures?.map((pic) => (
+                          <figure key={pic.id} className="pv-shot">
+                            <img src={pic.data} alt={`对白 ${pic.id} 周围的局部截图`} />
+                            <figcaption className="num">对白 {pic.id}</figcaption>
+                          </figure>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </section>
+          ))}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+/** show_history: the project's translation runs, newest first. */
+export function HistorySheet() {
+  const ed = useEditor();
+  const { api } = ed;
+  const wb = useWorkbench();
+  const [runs, setRuns] = useState<TranslateRun[] | null>(null);
+  useEffect(() => {
+    if (!ed.historyOpen) return;
+    setRuns(null);
+    api<{ runs: TranslateRun[] }>('GET', '/api/translate/history')
+      .then((r) => setRuns(r.runs))
+      .catch((error) => {
+        wb.fail(error);
+        ed.setHistoryOpen(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ed.historyOpen]);
+  const none = (v: unknown) => (v === null || v === undefined ? '未提供' : String(v));
+  const rows = useMemo(() => runs ?? [], [runs]);
+  if (!ed.historyOpen) return null;
+  return (
+    <Sheet eyebrow={<Eyebrow no="04" zh="記録" en="HISTORY" />} title="翻译记录" onClose={() => ed.setHistoryOpen(false)} wide lightDismiss
+      footer={<button type="button" className="btn btn-quiet" onClick={() => ed.setHistoryOpen(false)}>关闭</button>}>
+      {runs === null ? (
+        <p className="field-label">正在读取…</p>
+      ) : rows.length === 0 ? (
+        <p className="field-label">这个工程还没有翻译记录。</p>
+      ) : (
+        <div className="hist-wrap">
+          <table className="hist num">
+            <thead>
+              <tr>
+                <th>开始（UTC）</th><th>档位</th><th>模型或通道</th><th>目标语</th><th>保存</th>
+                <th>批次</th><th>用时</th><th title="输入 / 输出 token">token</th><th>结果</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((run, i) => (
+                <tr key={i} data-status={run.status}>
+                  <td title={run.started}>{run.started.slice(5, 16)}</td><td>{run.tier}</td>
+                  <td className="hist-model" title={run.model}>{run.model}</td><td>{run.language}</td>
+                  <td>{run.saved.replace(/ /g, '')}</td><td>{run.requests}</td>
+                  <td>{run.seconds === null ? '—' : `${run.seconds}s`}</td>
+                  <td title={`输入 ${none(run.inputTokens)} · 输出 ${none(run.outputTokens)}`}>
+                    {run.inputTokens === null && run.outputTokens === null ? '—' : `${none(run.inputTokens)}/${none(run.outputTokens)}`}
+                  </td>
+                  <td className="hist-result" title={run.note ? `${run.result}\n${run.note}` : run.result}>{run.result}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Sheet>
+  );
+}

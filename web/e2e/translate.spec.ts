@@ -1,0 +1,333 @@
+// Phase 3a — translation against the real service and a stand-in model on 127.0.0.1: the four-tier
+// plan-picker, the dialog's own words, the WorkBuddy exchange with copy-morph, the API run with its
+// progress and stop in the status bar, and the translation history. Screens for review go to shots/.
+import { expect, test, type Page } from '@playwright/test';
+import { readdirSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DATA } from './global-setup';
+import { api, openWorkbench, server } from './helpers';
+
+const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
+
+interface Bubble { id: number; translation: string; state: string; source: string }
+interface Detail { page: { id: number }; bubbles: Bubble[] }
+
+const PUN_NOTE = '原文是谐音梗，中文改用“咸鱼”双关。';
+const READER_NOTE = '日语“干物”既指鱼干，也指不打扮的人。';
+
+function answer(ids: number[]) {
+  return JSON.stringify({
+    translations: ids.map((id, n) => ({
+      // The first line carries a pun the model reworked, and says so.
+      id, ...(n === 0 ? { pun_note: PUN_NOTE, reader_note: READER_NOTE } : {}), text: `新译文 ${id}`, speaker: '', listener: '',
+      lettering: { tone: '平静', style: 'dialogue', weight: 'normal', size_percent: 100, family: 'ChillRoundF', font_reason: '熟人间的平常对白。' },
+    })),
+  });
+}
+
+/** A chat-completions service that answers every requested id after `delay` ms. */
+function fakeModel() {
+  const seen: number[][] = [];
+  let delay = 0;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const request = JSON.parse(body);
+      const last = request.messages.at(-1).content;   // text, or text parts followed by page pictures
+      const ids: number[] = JSON.parse(Array.isArray(last) ? last[0].text : last).target_ids;
+      seen.push(ids);
+      if (!request.stream) {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: answer(ids) }, finish_reason: 'stop' }], usage: { prompt_tokens: 120, completion_tokens: 40 } }));
+        }, delay);
+        return;
+      }
+      // Streamed as a real service does: reasoning first, then the reply in pieces, usage, [DONE].
+      const content = answer(ids);
+      const second = content.indexOf('"id"', content.indexOf('"id"') + 1);
+      const pieces = second > 0 ? [content.slice(0, second), content.slice(second)] : [content];
+      const send = (chunk: object) => res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': keep-alive\n\n');
+      setTimeout(() => send({ choices: [{ delta: { reasoning_content: '先看上下文。' } }] }), delay * 0.3);
+      setTimeout(() => send({ choices: [{ delta: { content: pieces[0] } }] }), delay * 0.5);
+      setTimeout(() => {
+        pieces.slice(1).forEach((piece) => send({ choices: [{ delta: { content: piece } }] }));
+        send({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+        send({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 40 } });
+        res.end('data: [DONE]\n\n');
+      }, delay);
+    });
+  });
+  return {
+    seen,
+    setDelay: (ms: number) => (delay = ms),
+    start: () => new Promise<string>((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(srv.address() as AddressInfo).port}/v1`))),
+    stop: () => new Promise<void>((resolve) => srv.close(() => resolve())),
+  };
+}
+
+async function detail(): Promise<Detail> {
+  const s = await api<{ session: { pages: { id: number }[] } }>('GET', '/api/session/state');
+  return api<Detail>('GET', `/api/session/pages/${s.session.pages[0].id}`);
+}
+
+async function practice(page: Page) {
+  await api('PUT', '/api/prefs', { theme: 'light', largeText: false, autoFind: false, autoContinue: false, tint: true, railOpen: true, inspectorOpen: true });
+  await api('POST', '/api/projects/practice');
+  await openWorkbench(page);
+  await page.locator('.cv-page').waitFor();
+  await page.waitForFunction(() => (document.querySelector('.cv-page') as HTMLImageElement | null)?.complete);
+}
+
+const recordMoves = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as { __moves?: string[] };
+  if (!w.__moves) {
+    w.__moves = [];
+    const note = (e: Event) => w.__moves!.push(`${(e as TransitionEvent).propertyName}@${(e.target as Element).getAttribute('class')}`);
+    document.addEventListener('transitionstart', note, true);
+    document.addEventListener('animationstart', note, true);
+  }
+  w.__moves.length = 0;
+});
+const recordedMoves = (page: Page) => page.evaluate(() => (window as unknown as { __moves: string[] }).__moves.slice());
+
+test.describe.configure({ mode: 'serial' });
+
+const model = fakeModel();
+let endpoint = '';
+const before = new Set(readdirSync(path.join(DATA, 'projects')));
+
+test.beforeAll(async () => {
+  endpoint = await model.start();
+});
+
+test.afterAll(async () => {
+  await model.stop();
+  await api('POST', '/api/session/close');
+  for (const name of readdirSync(path.join(DATA, 'projects'))) {
+    if (!before.has(name) && name.startsWith('初次练习')) rmSync(path.join(DATA, 'projects', name), { force: true, recursive: true });
+  }
+  await api('PUT', '/api/prefs', { theme: 'light', autoFind: true, autoContinue: false, reviewMode: 'anomalies' });
+});
+
+test('the sheet speaks the dialog: nothing to do until redo; tiers slide by mouse, jump by key', async ({ page }) => {
+  await practice(page);
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  // First time on this computer: unfolded, every machine draft already there, so nothing to send yet.
+  await expect(sheet.locator('.tr-count')).toContainText('待翻译 0 句');
+  const ok = sheet.locator('.tr-ok');
+  await expect(ok).toHaveText('暂无可处理的对白');
+  await expect(ok).toBeDisabled();
+  await expect(sheet.locator('.tr-note')).toContainText('已有机器译文可在设置里勾选重译');
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await expect(sheet.locator('.tr-count')).toContainText('待翻译 2 句，分 1 批');
+  await expect(ok).toHaveText('下一步 · 复制提示');
+  await expect(sheet.locator('.tr-note')).toContainText('文字翻译无需 API 密钥');
+
+  // The plan-picker: four square cards; the mouse slides the frame, the keyboard puts it there at once.
+  const cards = sheet.getByRole('radio');
+  await expect(cards).toHaveCount(4);
+  await expect(cards.nth(0)).toHaveAttribute('aria-checked', 'true');
+  await recordMoves(page);
+  await cards.nth(1).click();
+  await expect(cards.nth(1)).toHaveAttribute('aria-checked', 'true');
+  await expect(sheet.locator('.tr-desc')).toContainText('整页');
+  await expect.poll(async () => (await recordedMoves(page)).some((m) => m.includes('plan-ring'))).toBe(true);
+  await page.waitForTimeout(300);
+  await recordMoves(page);
+  await page.keyboard.press('ArrowRight');
+  await expect(cards.nth(2)).toHaveAttribute('aria-checked', 'true');
+  await expect(cards.nth(2)).toBeFocused();
+  await page.waitForTimeout(260);
+  expect((await recordedMoves(page)).filter((m) => m.includes('plan-ring'))).toEqual([]);
+  // 生成式嵌字 asks for the image service and names the field it is missing.
+  await page.keyboard.press('ArrowRight');
+  await expect(sheet.getByText('图像服务', { exact: true })).toBeVisible();
+  await expect(ok).toHaveText('填写图像服务地址');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowLeft');
+  await expect(cards.nth(0)).toHaveAttribute('aria-checked', 'true');
+  await expect(ok).toHaveText('下一步 · 复制提示');
+  await page.screenshot({ path: path.join(SHOTS, '16-translate-sheet.png') });
+
+  // The preview shows exactly what WorkBuddy will get.
+  await sheet.getByRole('button', { name: '预览发送内容' }).click();
+  const preview = page.getByRole('dialog', { name: '预览发送内容' });
+  await expect(preview.locator('.pv-head').first()).toContainText('文字翻译 · 第 1 批 · 2 处对白');
+  await expect(preview.locator('.wb-prompt')).toContainText('仅在对话回复');
+  await preview.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '翻译整章' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.sheet')).toHaveCount(0);
+});
+
+test('WorkBuddy: copy-morph, a wrong reply is named, the right one lands on the canvas', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: server().origin });
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  await sheet.locator('.tr-ok').click();
+
+  const ex = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  await expect(ex.locator('.wb-batch')).toHaveText('第 1 / 1 批 · 2 处对白');
+  const copy = ex.locator('.copy-morph');
+  await expect(copy).toBeFocused();
+  await copy.click();
+  await expect(copy).toHaveAttribute('data-done', '');
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain('仅在对话回复');
+  await expect(ex.locator('.wb-reply')).toBeFocused();
+  await expect(ex.locator('.wb-status')).toContainText('已复制。请粘贴到 WorkBuddy');
+  await expect(copy).not.toHaveAttribute('data-done', '', { timeout: 2500 });   // back after 1.4s
+
+  await ex.locator('.wb-reply').fill('好的，我来翻译。');
+  await expect(ex.locator('.wb-status')).toContainText('JSON');
+  await expect(ex.locator('.wb-step').first()).toHaveAttribute('data-state', 'bad');
+  await expect(ex.getByRole('button', { name: '使用全部译文' })).toBeDisabled();
+  await page.evaluate((text) => navigator.clipboard.writeText(text), answer(lines.map((b) => b.id)));
+  await ex.getByRole('button', { name: '从剪贴板粘贴' }).click();
+  await expect(ex.locator('.wb-status')).toContainText('回复格式正确');
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  await page.screenshot({ path: path.join(SHOTS, '17-workbuddy-exchange.png') });
+  await ex.getByRole('button', { name: '使用全部译文' }).click();
+
+  await expect(page.locator('.sheet')).toHaveCount(0);
+  await expect(page.locator('.sb-message')).toContainText('已保存 2/2 处译文');
+  await expect.poll(async () => (await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => `新译文 ${b.id}`));
+  await page.locator('.insp-list .ln').first().click();
+  await expect(page.locator('#f-translation')).toHaveValue(`新译文 ${lines[0].id}`);
+});
+
+test('the API channel: settings fold, progress and 停止 in the status bar, edits wait, history', async ({ page }) => {
+  await practice(page);
+  // Night mode for this one, so both themes are seen; 自動 on, so a finished chapter goes on to 整章校对.
+  // 自动接续 under 逐句定稿: the whole chapter translated, 整章校对 opens next.
+  await api('PUT', '/api/prefs', { theme: 'dark', autoContinue: true, reviewMode: 'every' });
+  await page.reload();
+  await page.locator('.cv-page').waitFor();
+  await page.keyboard.press('Control+t');
+  let sheet = page.getByRole('dialog', { name: '翻译整章' });
+  // Remembered from last time: WorkBuddy and the cheap tier, so it opens folded to one line.
+  await expect(sheet.locator('.tr-summary-text')).toHaveText('快翻 · 简体中文 · WorkBuddy 桌面对话');
+  await sheet.getByRole('button', { name: '更改设置' }).click();
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  // A service of our own: 服务商 → 自定义 API… opens the address field, focused and empty.
+  await sheet.getByRole('button', { name: /服务商/ }).click();
+  await page.getByRole('menu', { name: '选择模型服务' }).getByRole('menuitemcheckbox', { name: /自定义 API/ }).click();
+  await expect(sheet.getByLabel('服务地址')).toBeFocused();
+  await expect(sheet.locator('.tr-ok')).toHaveText('填写服务地址');
+  await sheet.getByLabel('服务地址').fill(endpoint);
+  await expect(sheet.locator('.tr-ok')).toHaveText('填写模型');
+  await sheet.getByLabel('模型', { exact: true }).fill('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  await expect(sheet.locator('.tr-note')).toContainText(`对白和相关资料将发给 ${endpoint.slice(7, -3)}`);
+  await page.screenshot({ path: path.join(SHOTS, '18-translate-api-dark.png') });
+
+  await page.keyboard.press('Escape');
+  await page.locator('.insp-list .ln').first().click();
+  await page.keyboard.press('Control+t');
+  sheet = page.getByRole('dialog', { name: '翻译整章' });
+  // Esc sent nothing, but the choices made come back for the session, open so they are seen
+  // (never the key; 重译 is asked again each time).
+  await expect(sheet.getByRole('tab', { name: '模型 API' })).toHaveAttribute('aria-selected', 'true');
+  await expect(sheet.getByLabel('服务地址')).toHaveValue(endpoint);
+  await expect(sheet.getByLabel('模型', { exact: true })).toHaveValue('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('暂无可处理的对白');
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  model.setDelay(1500);
+  await sheet.locator('.tr-ok').click();
+  await expect(page.locator('.sheet')).toHaveCount(0);
+  // While it runs: progress and 停止 below, the capsule offers to stop, the fields only read.
+  await expect(page.locator('.statusbar .sb-scan')).toContainText('快翻 · 第 1/1 批 · 2 处对白');
+  // The reply streams in: how many translations are back, and how long the batch has been out.
+  await expect(page.locator('.statusbar .sb-batch')).toContainText('已收到 1/2 句');
+  await expect(page.locator('.statusbar .sb-clock')).toHaveText(/^0:0\d$/);
+  // The same, large on the canvas: lines saved of all, the bar moving with what has come back, the
+  // batch and its page, and the line under way marked in the list.
+  const progress = page.getByRole('status', { name: '翻译进度' });
+  await expect(progress.locator('.tp-big')).toHaveText('0 / 2 句已保存');
+  await expect(progress.locator('.tp-left')).toHaveText('第一批回来后估算剩余时间');
+  await expect(progress.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
+  await expect(progress.locator('.tp-foot')).toContainText('第 1/1 批');
+  await expect(progress.locator('.tp-foot')).toContainText('第 1 页');
+  await expect(progress.locator('.tp-foot')).toContainText('已收到 1/2 句');
+  await expect(page.locator('.insp-list .ln-mark.live')).toHaveCount(2);
+  await expect(page.locator('.insp-list .ln-mark.live').first()).toHaveText('已收到');
+  // As the scan does: the page out for translation sweeps in the rail, and on the canvas each of its
+  // balloons sweeps until its line is back.
+  await expect(page.locator('.rail-page .rp-scan')).toHaveCount(1);
+  await expect(page.locator('.rail-page .rp-state').first()).toHaveText('正在翻译…');
+  await expect(page.locator('.cv-translating')).toHaveCount(2);
+  await expect(page.locator('.cv-translating.got')).toHaveCount(1);
+  await page.screenshot({ path: path.join(SHOTS, '19c-translate-progress-dark.png') });
+  await expect(page.locator('.statusbar .sb-stop')).toBeVisible();
+  await expect(page.locator('.cap-main')).toContainText('停止翻译');
+  await expect(page.locator('#f-translation')).toHaveAttribute('readonly', '');
+  await page.screenshot({ path: path.join(SHOTS, '19-translating-dark.png') });
+  await expect(page.locator('.statusbar .sb-stop')).toHaveCount(0, { timeout: 10_000 });
+  await expect(progress).toHaveCount(0);
+  await expect(page.locator('.cv-translating')).toHaveCount(0);
+  await expect(page.locator('.rail-page .rp-scan')).toHaveCount(0);
+  await expect(page.locator('#f-translation')).not.toHaveAttribute('readonly', '');
+  await expect(page.locator('.sb-message')).toContainText('已保存 2/2 处译文');
+  // The model's word on the pun it reworked sits under that line's translation.
+  await expect(page.locator('.pun-note')).toContainText(PUN_NOTE);
+  await expect(page.locator('.pun-note-reader')).toContainText(READER_NOTE);
+  await page.screenshot({ path: path.join(SHOTS, '19b-pun-note-dark.png') });
+  model.setDelay(0);
+  // resume_pending_continuation("check"): the chapter is checked next; nothing changed, Esc leaves.
+  const room = page.getByRole('dialog', { name: '整章校对' });
+  await expect(room).toBeVisible();
+  await expect(room.locator('.proof-list').getByRole('option')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await expect(room).toHaveCount(0);
+  // 放到框外: the note for readers is printed small on blank paper, as a text of the sound-effect layer.
+  await page.locator('.insp-list .ln').first().click();
+  await page.getByRole('button', { name: '放到框外' }).click();
+  await expect(page.locator('.sb-message')).toContainText('译注已放到');
+  await page.getByRole('button', { name: '放到框外' }).click();
+  await expect(page.locator('.sb-message')).toContainText('这条译注已经在本页了');
+
+  // Next time the API settings are folded into the summary, and 重译这句 sends at once.
+  const first = (await detail()).bubbles[0];
+  const sent = model.seen.length;
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => model.seen.length).toBe(sent + 1);
+  expect(model.seen.at(-1)).toEqual([first.id]);
+  await expect(page.locator('.sb-message')).toContainText('已保存 1/1 处译文');
+  await expect(page.locator('.sheet')).toHaveCount(0);
+
+  await page.keyboard.press('Control+t');
+  sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet.locator('.tr-summary-text')).toHaveText('快翻 · 简体中文 · 模型 API · stand-in');
+  await page.keyboard.press('Escape');
+
+  // 翻译记录 from the command palette.
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('翻译记录');
+  await page.keyboard.press('Enter');
+  const history = page.getByRole('dialog', { name: '翻译记录' });
+  await expect(history.locator('tbody tr')).toHaveCount(2);
+  const rows = history.locator('tbody tr');
+  await expect(rows.first().locator('td').nth(4)).toHaveText('1/1');
+  await expect(rows.last().locator('td').nth(4)).toHaveText('2/2');
+  await expect(rows.last().locator('td').nth(2)).toHaveText('stand-in');
+  await expect(rows.last().locator('td').nth(7)).toHaveText('120/40');
+  await expect(rows.last().locator('td').nth(8)).toHaveText('完成');
+  await page.screenshot({ path: path.join(SHOTS, '20-translate-history-dark.png') });
+  await page.keyboard.press('Escape');
+  await api('PUT', '/api/prefs', { theme: 'light' });
+});
