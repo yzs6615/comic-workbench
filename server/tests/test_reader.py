@@ -296,8 +296,20 @@ class ReaderTest(unittest.TestCase):
             return out
         self.assertEqual(self.ctx.core.run(translations), ["译文1", "译文1"])
 
-        # A's late close (from leaving the reader before) leaves B's chapter open.
+        # Where A stopped reading, sent late: refused, B's place to resume is kept.
+        self.ok("POST", "/api/reader/progress", headers={"X-Reading-Id": b}, json={
+            "chapterId": two["chapter"]["id"], "pageId": two["pages"][0]["id"], "offset": 0.25, "mode": "paged"})
+        self.refused("POST", "/api/reader/progress", 404, "请从书架重新打开", headers={"X-Reading-Id": a}, json={
+            "chapterId": one["chapter"]["id"], "pageId": page["id"], "offset": 0.0, "mode": "paged"})
+        self.refused("POST", "/api/reader/progress", 404, "请从书架重新打开", headers={"X-Reading-Id": ""}, json={
+            "chapterId": two["chapter"]["id"], "pageId": two["pages"][0]["id"], "offset": 0.0, "mode": "paged"})
+        resume = self.shelf_book(book)["resume"]
+        self.assertEqual(resume["chapterId"], two["chapter"]["id"])
+
+        # A's late close (from leaving the reader before) leaves B's chapter open; so does a close
+        # that names no opening at all (a reader left before it learned its own).
         self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": a})
+        self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": ""})
         self.assertEqual(self.ok("GET", f"/api/reader/pages/{two['pages'][0]['id']}",
                                  headers={"X-Reading-Id": b})["lines"][0]["translation"], "译文1")
         saved = self.ok("POST", "/api/reader/save", headers={"X-Reading-Id": b}, json={
@@ -309,6 +321,10 @@ class ReaderTest(unittest.TestCase):
         self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": b})
         self.refused("GET", f"/api/reader/pages/{two['pages'][0]['id']}", 404, "请从书架重新打开",
                      headers={"X-Reading-Id": b})
+        # ?all=1 (tests, shutting down) lets go of whatever is open.
+        self.ok("POST", "/api/reader/open", json={"bookId": book})
+        self.ok("POST", "/api/reader/close", params={"all": 1}, headers={"X-Reading-Id": ""})
+        self.refused("GET", f"/api/reader/pages/{page['id']}", 404, "请从书架重新打开")
 
 if __name__ == "__main__":
     unittest.main()

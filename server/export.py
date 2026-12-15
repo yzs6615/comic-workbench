@@ -72,10 +72,12 @@ class Export:
         for heading, name, extension, description in _formats():
             target = self.target(base, extension, stem)
             per_page = extension in PAGE_FORMATS
+            seen = None if per_page else file_signature(target)
             formats.append({
                 "group": heading, "name": name, "extension": extension, "description": description,
                 "target": str(target), "perPage": per_page,
-                "exists": not per_page and target.exists(),
+                # ``seen``: the file there now; 替换 hands it back, and only that file is replaced.
+                "exists": seen is not None, "seen": seen or "",
                 "summary": f"每页一份   ·   {count} 个文件" if per_page else "整章合并为 1 个文件",
             })
         session = self.host.session
@@ -88,19 +90,22 @@ class Export:
             "lastOutput": str(last) if last is not None and last.is_dir() else None,
         }
 
-    def check(self, extension: str, folder: str | None, replace: bool) -> tuple[Path, str | None]:
+    def check(self, extension: str, folder: str | None, replace: bool, seen: str = "") -> tuple[Path, str | None]:
         """Before the job starts: a known format, and a chapter file is replaced only when asked.
-        Also what that file is now (file_signature): only that is replaced, never one that appears
-        or changes while the chapter is being written."""
+        ``seen``: the file the user agreed to replace, as the plan described it when asking; a file
+        there now that is not that one (it appeared, or changed since) is never replaced: asked
+        again. Returns the file agreed to (None: nothing there), checked once more as it is written."""
         if extension not in NAMES:
             raise ValueError("不支持该导出格式。")
         self._pages()
         base = _absolute(folder, "导出位置") or export_folder(self.project.path)
         target = self.target(base, extension, self.project.path.stem)
-        seen = None if extension in PAGE_FORMATS else file_signature(target)
-        if seen is not None and not replace:
+        now = None if extension in PAGE_FORMATS else file_signature(target)
+        if now is not None and not replace:
             raise RuntimeError(f"「{target.name}」已经存在，要替换它吗？")
-        return target, seen
+        if now is not None and seen != now:
+            raise RuntimeError(f"「{target.name}」在询问之后又被改过，没有替换。要替换现在这份吗？")
+        return target, now
 
     def run(self, job, extension: str, target: Path, direction: str = "auto", agreed: str | None = None) -> dict:
         """ExportActions.export_to's perform + done, reporting each page to the job."""
@@ -139,7 +144,11 @@ class Export:
 
     def output(self) -> dict:
         session = self.host.session
-        folder = (session.last_output if session is not None else None) or export_folder(self.project.path)
+        last = session.last_output if session is not None else None
+        if last is not None and not last.is_dir():
+            # Exported before, and that folder is gone: not "never exported".
+            return {"path": None, "message": f"上次导出到「{last.name}」，现在找不到这个文件夹了，可能已被移走或删除。请重新导出。"}
+        folder = last or export_folder(self.project.path)
         if not folder.is_dir():
             return {"path": None, "message": f"还没有导出过。导出后会放在工程旁的「{folder.name}」文件夹。"}
         return {"path": str(folder), "message": ""}

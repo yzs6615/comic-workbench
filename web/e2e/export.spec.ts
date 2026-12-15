@@ -4,7 +4,7 @@
 // exports the pages at once, EPUB asks the reading direction, the destination can move, one page
 // goes through its own save dialog, and 整章校对's 导出整章… opens the sheet. Screens go to shots/.
 import { expect, test, type Page } from '@playwright/test';
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
@@ -131,10 +131,18 @@ test('Ctrl+Alt+E: nine formats in three rows; the ring follows the pages; a chap
   await page.keyboard.press('Escape');
   await expect(ask).toHaveCount(0);
   await expect(sheet).toBeVisible();
+  // Another program rewrites the book while the question is open: 替换 keeps that one and asks anew.
   await cards.nth(3).focus();
   await page.keyboard.press('Enter');
+  await expect(ask).toBeVisible();
+  const book = path.join(folder, `${stem}.cbz`);
+  writeFileSync(book, 'rewritten by another program, a different length');
+  await ask.getByRole('button', { name: '替换' }).click();
+  await expect(ask).toContainText(`「${stem}.cbz」在询问之后又被改过，没有替换。要替换现在这份吗？`);
+  expect(readFileSync(book, 'utf8')).toBe('rewritten by another program, a different length');
   await ask.getByRole('button', { name: '替换' }).click();
   await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  expect(readFileSync(book).subarray(0, 2).toString()).toBe('PK');
 
   await page.keyboard.press('Escape');
   await expect(sheet).toHaveCount(0);

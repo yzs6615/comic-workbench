@@ -455,6 +455,8 @@ export interface ExportFormat {
   target: string;
   perPage: boolean;
   exists: boolean;
+  /** The file there now (modified time and size); 替换 sends it back so only that file is replaced. */
+  seen: string;
   summary: string;
 }
 

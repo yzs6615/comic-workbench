@@ -547,6 +547,8 @@ class Translation:
 
         def progress(message: str):
             if run.cancelled:
+                # Called as the next batch (or bubble) would start: the one before it is saved.
+                run.done = min(run.total, run.calls)
                 raise _Stop(STOPPED)
             # Each call starts the next batch (or bubble), so everything before it is saved.
             run.calls += 1

@@ -919,6 +919,11 @@ function useEditorState() {
   const confirmPage = useCallback(async () => {
     const page = live.current.pageId;
     if (page === null) return;
+    const machine = () => new Map((live.current.detail?.page.id === page ? live.current.detail.bubbles : [])
+      .filter((b) => b.state === 'machine' && b.translation.trim())
+      .map((b) => [b.id, b.translation]));
+    // What the user saw when pressing the button: only these drafts, in these words, are made final.
+    const seen = machine();
     if (!(await drafts.flushAll())) {
       say('还有修改没有保存成功，没有定稿。请先处理保存提示。', 'warn');
       return;
@@ -928,9 +933,14 @@ function useEditorState() {
       say('保存期间换了页面，这次没有定稿。回到那一页再选「本页机器草稿全部定稿」。', 'warn', 8000);
       return;
     }
-    const shown = Object.fromEntries((live.current.detail?.bubbles ?? [])
-      .filter((b) => b.state === 'machine' && b.translation.trim())
-      .map((b) => [String(b.id), b.translation]));
+    // A draft the user rewrote meanwhile leaves the set; one that appeared or changed meanwhile
+    // (a translation landed, an undo elsewhere) was never seen, so nothing is made final.
+    const now = machine();
+    if ([...now].some(([id, text]) => seen.get(id) !== text)) {
+      say('等待保存期间本页出现了新的机器草稿，或草稿被改过，这次没有定稿。看过之后再选「本页机器草稿全部定稿」。', 'warn', 10000);
+      return;
+    }
+    const shown = Object.fromEntries([...now].map(([id, text]) => [String(id), text]));
     const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown }, { pageId: page });
     if (!response && live.current.pageId === page) void loadPage(page, live.current.selectedId);
   }, [drafts, edit, loadPage, say]);
@@ -1351,7 +1361,7 @@ function useEditorState() {
     try {
       const out = await api<{ path: string | null; message: string }>('GET', '/api/export/output');
       if (out.path) await wb.reveal(out.path);
-      else say(out.message);
+      else say(out.message, out.message.includes('找不到') ? 'warn' : 'info', 8000);
     } catch (error) {
       fail(error);
     }

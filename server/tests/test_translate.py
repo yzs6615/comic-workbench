@@ -300,6 +300,7 @@ class TranslateTest(unittest.TestCase):
         self.assertIn("已停止翻译", state["detail"])
         self.assertFalse(state["continueCheck"])
         self.assertEqual((state["linesDone"], state["batchIds"]), (1, []))
+        self.assertEqual((state["done"], state["total"]), (1, 2))              # the batch saved is counted
         self.assertEqual(len(self.server.seen), 1)                              # the second batch never left
         self.assertEqual(self.server.seen[0][1], f"Bearer {SECRET}")
         first = self.ok("GET", f"/api/session/pages/{self.pages[0]}")["bubbles"]

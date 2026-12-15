@@ -83,6 +83,8 @@ export function ExportSheet() {
   const [direction, setDirection] = useState('auto');
   const [run, setRun] = useState<Run>(IDLE);
   const [ask, setAsk] = useState<string | null>(null);
+  /** The chapter file as it was when 替换 was asked about (the plan's ``seen``). */
+  const askedSeen = useRef('');
   const [error, setError] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const live = useRef({ wb, ed });
@@ -122,13 +124,23 @@ export function ExportSheet() {
     if (!loading) setRun({ ...IDLE, instant: keyedLast() });
   };
 
-  /** export_to: a chapter file that is already there is replaced only after asking. */
-  const start = async (replace = false) => {
+  /** Ask about replacing the chapter file, as it is now: 替换 replaces only that file. */
+  const askReplace = async (text: string) => {
+    const fresh = await load(folder);
+    const now = fresh?.formats.find((f) => f.extension === extension);
+    if (now && !now.exists) return false;
+    askedSeen.current = now?.seen ?? '';
+    setAsk(text);
+    return true;
+  };
+
+  /** export_to: a chapter file that is already there is replaced only after asking. ``seen``: the
+   *  file that was there when asked; one that appeared or changed since is never replaced. */
+  const start = async (replace = false, seen = '') => {
     if (!plan || !format || loading) return;
     const keyed = keyedLast();
     if (!format.perPage && format.exists && !replace) {
-      setAsk(`「${baseName(format.target)}」已经存在，要替换它吗？`);
-      return;
+      if (await askReplace(`「${baseName(format.target)}」已经存在，要替换它吗？`)) return;
     }
     setAsk(null);
     setError('');
@@ -140,7 +152,7 @@ export function ExportSheet() {
     }
     setRun((r) => ({ ...r, message: '正在导出整章…' }));
     try {
-      const job = await api<Job<ExportResult>>('POST', '/api/export/start', { extension, folder, direction, replace });
+      const job = await api<Job<ExportResult>>('POST', '/api/export/start', { extension, folder, direction, replace, seen });
       const result = await waitJob(job, (j) =>
         setRun((r) => ({ ...r, done: j.done, total: j.total || r.total, message: j.message || r.message })),
       );
@@ -152,8 +164,9 @@ export function ExportSheet() {
     } catch (failure) {
       const text = failure instanceof Error ? failure.message : String(failure);
       setRun(IDLE);
-      if (text.includes('要替换它吗')) setAsk(text);
-      else setError(text);
+      if (text.includes('要替换')) {
+        if (!(await askReplace(text))) setError(text);
+      } else setError(text);
     }
   };
 
@@ -218,7 +231,7 @@ export function ExportSheet() {
             <Icon name="alert" size={14} />
             <span id="ex-ask-text" className="mr-auto">{ask}</span>
             <button type="button" className="btn btn-quiet" autoFocus onClick={() => setAsk(null)}>保留</button>
-            <button type="button" className="btn btn-primary" onClick={() => void start(true)}>替换</button>
+            <button type="button" className="btn btn-primary" onClick={() => void start(true, askedSeen.current)}>替换</button>
           </div>
         ) : (
           <>

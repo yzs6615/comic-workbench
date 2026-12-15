@@ -95,6 +95,11 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(job["status"], "error")
         return job["error"]
 
+    def seen(self, extension: str) -> str:
+        """The plan's record of the chapter file there now, as 替换 hands it back."""
+        entry = next(f for f in self.ok("GET", "/api/export/plan")["formats"] if f["extension"] == extension)
+        return entry["seen"]
+
     def chapter(self, pages=2, *, final=True):
         """A scanned chapter of ``pages`` pages, one confirmed (or machine) line on each."""
         folder = self.root / f"漫画-{time.monotonic_ns()}"
@@ -182,6 +187,16 @@ class ExportTest(unittest.TestCase):
         self.wait(self.ok("POST", "/api/export/start", json={"extension": ".png"}))
         self.assertTrue(self.state()["exportUpToDate"])
 
+        # The whole folder moved away: 打开导出文件夹 says it was exported there, not "never exported".
+        away = self.root / f"整夹挪走-{time.monotonic_ns()}"
+        folder.rename(away)
+        output = self.ok("GET", "/api/export/output")
+        self.assertIsNone(output["path"])
+        self.assertIn(f"上次导出到「{folder.name}」，现在找不到这个文件夹了", output["message"])
+        self.assertEqual(self.state()["task"]["title"], "导出的成品找不到了")
+        away.rename(folder)
+        self.assertTrue(self.state()["exportUpToDate"])
+
         # An edit after the export: the files no longer match, the step goes out again.
         def touch():
             project = self.ctx.host.session.project
@@ -212,7 +227,8 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(self.ok("GET", "/api/export/plan")["formats"][3]["exists"])
         self.refused("POST", "/api/export/start", 409, f"「{target.name}」已经存在，要替换它吗？",
                      json={"extension": ".cbz"})
-        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True}))
+        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True,
+                                                             "seen": self.seen(".cbz")}))
 
         self.wait(self.ok("POST", "/api/export/start", json={"extension": ".txt"}))
         text = (self.folder() / f"{path.stem}.txt").read_text(encoding="utf-8-sig")
@@ -289,13 +305,23 @@ class ExportTest(unittest.TestCase):
             error = self.failed(self.ok("POST", "/api/export/start", json={"extension": ".cbz"}))
         self.assertIn("出现了同名文件，没有覆盖它", error)
         self.assertEqual(names(), ["old.png"])
-        # Replacing was agreed to, then the file changed again: kept as it is now.
+        # 替换 without saying which file, or about a file that changed after it was asked about
+        # (a different length, as another program would leave it): asked again, the file kept.
+        asked = self.seen(".cbz")
+        self.refused("POST", "/api/export/start", 409, "要替换", json={"extension": ".cbz", "replace": True})
+        old_book("changed-after-asking.png")
+        self.refused("POST", "/api/export/start", 409, "在询问之后又被改过，没有替换",
+                     json={"extension": ".cbz", "replace": True, "seen": asked})
+        self.assertEqual(names(), ["changed-after-asking.png"])
+        # Replacing was agreed to, then the file changed again while the chapter was written: kept.
         with meanwhile(lambda: old_book("newer.png")):
-            error = self.failed(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True}))
+            error = self.failed(self.ok("POST", "/api/export/start",
+                                        json={"extension": ".cbz", "replace": True, "seen": self.seen(".cbz")}))
         self.assertIn("确认替换之后又被改过", error)
         self.assertEqual(names(), ["newer.png"])
         # Agreed to and unchanged: replaced.
-        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True}))
+        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True,
+                                                             "seen": self.seen(".cbz")}))
         self.assertEqual(names(), ["0001.png", "0002.png"])
 
         # …另存到…: the same, through what /api/export/exists saw.

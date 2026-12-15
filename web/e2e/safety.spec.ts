@@ -574,6 +574,42 @@ test('a translation the service refused to save is not finalised by Ctrl+Enter',
   expect((await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
 });
 
+test('本页机器草稿全部定稿 makes final only the drafts seen when chosen, not one back meanwhile', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  expect([one.state, two.state]).toEqual(['machine', 'machine']);
+  // Line 1 made final here; the field moves on to line 2.
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(two.id));
+  // Line 2 rewritten by hand; its save is held up on its way.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const sent: string[] = [];
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const op = (route.request().postDataJSON() as { op: string }).op;
+    sent.push(op);
+    if (translationSave(route)) await held;
+    await route.continue();
+  });
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^校对/ }).click();
+  await page.getByRole('menu', { name: '校对' }).locator('[role^="menuitem"]').filter({ hasText: /^本页机器草稿全部定稿/ }).click();
+  // Meanwhile line 1 goes back to a machine draft (an undo, as in another window).
+  await api('POST', '/api/session/undo');
+  expect((await detail()).bubbles[0].state).toBe('machine');
+  release();
+  await expect.poll(async () => (await detail()).bubbles[1].translation).toBe(`${two.translation}！`);
+  await page.waitForTimeout(600);
+  // Line 1 was not seen as a draft when 定稿 was chosen: it is not made final.
+  expect((await detail()).bubbles[0].state).toBe('machine');
+  expect(sent).not.toContain('confirmPage');
+  await expect(page.locator('.sb-message')).toContainText('这次没有定稿');
+});
+
 for (const [width, height] of [[1280, 720], [1152, 720], [1024, 700]] as const) {
   test(`the capsule and the title bar fit at ${width}×${height}, the main button whole`, async ({ page }) => {
     await page.setViewportSize({ width, height });

@@ -79,7 +79,7 @@ export function TranslateFlow() {
   /** WorkBuddy replies handed to a run: kept until that run has written them all. If it ends
    *  without (refused, stopped), they come back into the exchange the next time it opens, to be
    *  checked again there; nothing old is applied by itself. */
-  const [held, setHeld] = useState<{ token: number; replies: string[]; failed: boolean } | null>(null);
+  const [held, setHeld] = useState<Held | null>(null);
   const planSeq = useRef(0);
   /** One per opening of the sheet: an answer that arrives after it was closed starts nothing. */
   const opening = useRef(0);
@@ -161,7 +161,7 @@ export function TranslateFlow() {
   }, [form]);
 
   const send = useCallback(
-    async (current: TranslatePlan, replies?: string[]) => {
+    async (current: TranslatePlan, replies?: string[], prompts?: string[]) => {
       if (!current.planId || !form) return;
       setSending(true);
       sendingNow.current = true;
@@ -171,7 +171,7 @@ export function TranslateFlow() {
         });
         // Its first progress event may have arrived before this reply: keep the newer one.
         wb.setTranslate((prev) => (prev.token === state.token ? prev : state));
-        if (replies && state.token !== undefined) setHeld({ token: state.token, replies, failed: false });
+        if (replies && state.token !== undefined) setHeld({ token: state.token, replies, prompts: prompts ?? [], failed: false });
         draft = null;
         sendingNow.current = false;
         reset();
@@ -224,7 +224,13 @@ export function TranslateFlow() {
     }
     // 返回画布 (or Esc) while it was being asked: nothing is started, nothing sent.
     if (opened !== opening.current) return;
-    if (seq === planSeq.current) setPlan(current);
+    // A setting changed while it was being asked (another channel, tier, scope…): the answer is
+    // for settings no longer shown, so nothing is sent; the sheet shows the new ones to send.
+    if (seq !== planSeq.current) {
+      wb.say('等待期间改了翻译设置，这次没有发送。请确认现在的设置后再点。', 'warn', 8000);
+      return;
+    }
+    setPlan(current);
     if (current.invalid) {
       setFolded(false);
       setVisible(true);
@@ -269,8 +275,8 @@ export function TranslateFlow() {
 
   if (step.kind === 'exchange') {
     return <ExchangeSheet planId={step.plan.planId!} onBack={() => setStep({ kind: 'settings' })} onClose={close}
-      onDone={(replies) => void send(step.plan, replies)} sending={sending}
-      kept={held?.failed ? held.replies : undefined} />;
+      onDone={(replies, prompts) => void send(step.plan, replies, prompts)} sending={sending}
+      kept={held?.failed ? held : undefined} />;
   }
   if (step.kind === 'preview') {
     return <PreviewSheet planId={step.planId} pictures={plan?.pictures ?? 0} onBack={() => setStep(step.back)} />;
@@ -450,14 +456,24 @@ export function TranslateFlow() {
 }
 
 /** WorkBuddyExchange: one batch at a time, each reply checked as it is pasted. */
+/** WorkBuddy replies a run was given, with the prompt of each batch they answered. */
+interface Held {
+  token: number;
+  replies: string[];
+  prompts: string[];
+  failed: boolean;
+}
+
 function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
   planId: string;
   onBack: () => void;
   onClose: () => void;
-  onDone: (replies: string[]) => void;
+  /** The replies, with the prompt each batch was given (the run keeps both if it cannot write them). */
+  onDone: (replies: string[], prompts: string[]) => void;
   sending: boolean;
-  /** Replies a run could not write (TranslateFlow.held): filled back in, to be checked again. */
-  kept?: string[];
+  /** Replies a run could not write (TranslateFlow.held): filled back in only into a batch whose
+   *  prompt is word for word the one they answered; a batch whose lines changed starts empty. */
+  kept?: Held;
 }) {
   const { api } = useEditor();
   const wb = useWorkbench();
@@ -478,12 +494,19 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
       .then((r) => {
         if (!alive) return;
         setInfo(r);
-        const back = kept && kept.length === r.batches.length ? kept : null;
-        setDrafts(r.batches.map((_, i) => back?.[i] ?? ''));
+        // A reply answers the prompt it was given: it comes back only where that prompt is the same.
+        const answered = new Map((kept?.prompts ?? []).map((prompt, i) => [prompt, kept!.replies[i] ?? '']));
+        const back = r.batches.map((b) => answered.get(b.prompt) ?? '');
+        setDrafts(back);
         setChecks(r.batches.map(() => null));
         seq.current = r.batches.map(() => 0);
-        if (back) {
-          setHint('已填回上次没能写入的 WorkBuddy 回复。原文可能已经改过，请逐批核对后再用。');
+        if (kept) {
+          const filled = back.filter((text) => text.trim()).length;
+          const changed = kept.replies.filter((text) => text.trim()).length - filled;
+          const refill = filled ? `已填回 ${filled} 批上次没能写入的回复（这几批的原文和提示都没有变），请逐批核对后再用。` : '';
+          setHint(changed > 0
+            ? `${refill}${changed} 批的原文或提示已经改过，上次的回复没有填回，请重新复制提示去 WorkBuddy 翻译。`
+            : refill);
           back.forEach((text, i) => i && text.trim() && checkRef.current(i, text));
         }
       })
@@ -597,7 +620,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept }: {
           </button>
           <span className="wb-ready num">已就绪 {ready} / {info.batches.length} 批</span>
           <button type="button" className="btn btn-primary" disabled={!all || sending}
-            onClick={() => onDone(drafts)}>
+            onClick={() => onDone(drafts, info.batches.map((b) => b.prompt))}>
             {sending ? '正在保存…' : '使用全部译文'}
           </button>
         </>

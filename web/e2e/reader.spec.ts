@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
-import { api, imagesSettled, openWorkbench } from './helpers';
+import { api, apiResponse, imagesSettled, openWorkbench } from './helpers';
 
 const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 const PROJECTS = path.join(DATA, 'projects');
@@ -37,7 +37,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  await api('POST', '/api/reader/close');
+  await api('POST', '/api/reader/close?all=1');
   const shelf = await api<Shelf>('GET', '/api/shelf');
   for (const book of shelf.books) {
     if (book.title === TITLE || book.title === 'e2e 新书') await api('DELETE', `/api/shelf/books/${book.id}`);
@@ -329,6 +329,40 @@ test('首页 in the reader lands on 最近打开, 作品书架 on the shelf, eac
   await expect(page.locator('.reader')).toBeVisible();
   await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
   await expect(page.getByRole('region', { name: '作品书架' })).toBeVisible();
+});
+
+test('a reader left before its chapter arrived lets go of only that opening, never one opened since', async ({ page }) => {
+  const book = await shelfTab(page, 'light');
+  const closes: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/api/reader/close')) closes.push(request.headers()['x-reading-id'] ?? '');
+  });
+  // The service opens the chapter at once; its answer reaches the page only later.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/reader/open', async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.reader')).toBeVisible();
+  await page.locator('.tb-crumb').getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(closes).toEqual([]);                                  // no opening known yet: nothing closed
+  // Another window opens the same chapter and reads it.
+  const other = await api<{ reading: string; pages: { id: number }[] }>('POST', '/api/reader/open', { bookId });
+  release();
+  await expect.poll(() => closes.length).toBe(1);              // the late chapter is let go of, by name
+  expect(closes[0]).not.toBe('');
+  expect(closes[0]).not.toBe(other.reading);
+  await page.waitForTimeout(300);
+  const read = await apiResponse('GET', `/api/reader/pages/${other.pages[0].id}`, undefined, undefined, { 'X-Reading-Id': other.reading });
+  expect(read.status).toBe(200);
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await page.unroute('**/api/reader/open');
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': other.reading });
 });
 
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {

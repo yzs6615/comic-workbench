@@ -128,6 +128,8 @@ export function ReaderView() {
   // The opening every request below is made for; images name it in ?r= (they cannot send headers).
   const reading = data?.reading ?? '';
   const readingRef = useRef('');
+  /** Set when the reader is left: a chapter that arrives after that is closed, never shown. */
+  const gone = useRef(false);
   const layout = useMemo(() => layoutOf(pages, mode, index, zoom, box.w, box.h), [pages, mode, index, zoom, box]);
   const live = useRef({ data, layout, mode, zoom, box, view, pages });
   live.current = { data, layout, mode, zoom, box, view, pages };
@@ -151,7 +153,7 @@ export function ReaderView() {
     if (key === saved.current) return;
     saved.current = key;
     try {
-      await api('POST', '/api/reader/progress', body);
+      await api('POST', '/api/reader/progress', body, { reading: readingRef.current });
     } catch (error) {
       saved.current = '';
       wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
@@ -218,6 +220,11 @@ export function ReaderView() {
       inflight.current.clear();
       try {
         const d = await call();
+        // Left before the chapter arrived: let go of the opening the service made for it, by name.
+        if (gone.current) {
+          if (d.reading) void api('POST', '/api/reader/close', undefined, { reading: d.reading }).catch(() => undefined);
+          return;
+        }
         const at = d.position;
         let page = at ? Math.max(0, d.pages.findIndex((p) => p.id === at.pageId)) : 0;
         let offset = at?.offset ?? 0;
@@ -255,11 +262,17 @@ export function ReaderView() {
 
   // Leaving: write where reading stopped, then let go of the chapter. Only this opening: a close
   // that arrives late never closes the chapter opened again since (here or in another window).
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    gone.current = false; // mounted (again, under React's development double mount)
+    return () => {
+      gone.current = true;
       const opening = readingRef.current;
+      // No opening learned yet: nothing to close here (the chapter, when it arrives, is let go of
+      // by name in load); a close naming none would be refused anyway.
+      if (!opening) return;
       void saveNow().finally(() => void api('POST', '/api/reader/close', undefined, { reading: opening }).catch(() => undefined));
-    },
+    };
+  },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );

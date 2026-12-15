@@ -302,6 +302,8 @@ class ExportBody(BaseModel):
     folder: str = Field(default="", max_length=4096)
     direction: str = Field(default="auto", max_length=8)
     replace: bool = False
+    # The file agreed to be replaced, as the plan's ``seen`` described it when asking.
+    seen: str = Field(default="", max_length=64)
 
 
 class TitleBody(BaseModel):
@@ -982,7 +984,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.post("/api/export/start")
     async def export_start(body: ExportBody):
         ensure_exportable()
-        target, seen = await core.call(export.check, body.extension, body.folder or None, body.replace)
+        target, seen = await core.call(export.check, body.extension, body.folder or None, body.replace, body.seen)
         return jobs.start("export", "正在导出整章…",
                           lambda job: export.run(job, body.extension, target, body.direction, seen)).as_dict()
 
@@ -1059,9 +1061,13 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return await core.call(reader.within, reading, reader.go, body.chapterId)
 
     @app.post("/api/reader/close")
-    async def reader_close(reading: str = Reading):
-        # Without an opening (tests, shutting down) everything is let go of.
-        await core.call(reader.close_reading if reading else reader.close, *([reading] if reading else []))
+    async def reader_close(reading: str = Reading, everything: bool = Query(default=False, alias="all")):
+        # Only the opening named: a close that names none (a reader that never learned its opening)
+        # or another one lets go of nothing. ``all`` (tests, shutting down) lets go of everything.
+        if everything:
+            await core.call(reader.close)
+        elif reading:
+            await core.call(reader.close_reading, reading)
         return {"ok": True}
 
     @app.get("/api/reader/pages/{page_id}")
@@ -1075,8 +1081,10 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return Response(data, media_type=kind, headers={"cache-control": "private, max-age=600"})
 
     @app.post("/api/reader/progress")
-    async def reader_progress(body: ReaderProgressBody):
-        await core.call(reader.save_progress, body.chapterId, body.pageId, body.offset, body.mode)
+    async def reader_progress(body: ReaderProgressBody, reading: str = Reading):
+        # Where this opening stopped: a window left on a chapter opened again since writes nothing.
+        await core.call(reader.within, reading, reader.save_progress, body.chapterId, body.pageId,
+                        body.offset, body.mode)
         return {"ok": True}
 
     @app.post("/api/reader/bookmarks")

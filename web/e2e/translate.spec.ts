@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
-import { api, openWorkbench, server } from './helpers';
+import { api, openWorkbench, server, updateLine } from './helpers';
 
 const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 
@@ -208,6 +208,82 @@ test('WorkBuddy: copy-morph, a wrong reply is named, the right one lands on the 
   await expect.poll(async () => (await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => `新译文 ${b.id}`));
   await page.locator('.insp-list .ln').first().click();
   await expect(page.locator('#f-translation')).toHaveValue(`新译文 ${lines[0].id}`);
+});
+
+test('WorkBuddy replies a run could not write come back only into batches whose lines did not change', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: server().origin });
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  const exchange = async () => {
+    await page.keyboard.press('Control+t');
+    const sheet = page.getByRole('dialog', { name: '翻译整章' });
+    await expect(sheet).toBeVisible();
+    // Settings known from the first time: the sheet opens folded; the switch is under 更改设置.
+    const unfold = sheet.getByRole('button', { name: /更改设置/ });
+    if (await unfold.isVisible()) await unfold.click();
+    const redo = sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' });
+    if ((await redo.getAttribute('aria-checked')) !== 'true') await redo.click();
+    await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+    await sheet.locator('.tr-ok').click();
+    return page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  };
+  let ex = await exchange();
+  await ex.locator('.wb-reply').fill(answer(lines.map((b) => b.id)));
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  // Another window changes line 1's source before the replies are used: the run writes nothing.
+  const pageId = (await detail()).page.id;
+  await updateLine(pageId, lines[0].id, { source: '原文已被他人替换' });
+  await ex.getByRole('button', { name: '使用全部译文' }).click();
+  await expect(page.locator('.sb-message')).toContainText('回复没能全部用上，已保留');
+  expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
+  // Opened again: the batch's prompt now carries the new source, so the old reply is not put back.
+  ex = await exchange();
+  await expect(ex.locator('.wb-status')).toContainText('原文或提示已经改过，上次的回复没有填回');
+  await expect(ex.locator('.wb-reply')).toHaveValue('');
+  await expect(ex.getByRole('button', { name: '使用全部译文' })).toBeDisabled();
+});
+
+test('a channel changed while 发送 is being checked sends nothing: the old plan is not started', async ({ page }) => {
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  const unfold = sheet.getByRole('button', { name: /更改设置/ });
+  if (await unfold.isVisible()) await unfold.click();
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  await sheet.getByRole('button', { name: /服务商/ }).click();
+  await page.getByRole('menu', { name: '选择模型服务' }).getByRole('menuitemcheckbox', { name: /自定义 API/ }).click();
+  await sheet.getByLabel('服务地址').fill(endpoint);
+  await sheet.getByLabel('模型', { exact: true }).fill('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  // The check 发送并翻译 makes is held up; meanwhile the channel goes to WorkBuddy.
+  const asked = model.seen.length;
+  const starts: string[] = [];
+  page.on('request', (request) => { if (request.url().includes('/api/translate/start')) starts.push(request.url()); });
+  let hold = true;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/translate/plan', async (route) => {
+    if (!hold) return route.continue();
+    hold = false;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await sheet.locator('.tr-ok').click();
+  await page.waitForTimeout(200);
+  await sheet.getByRole('tab', { name: 'WorkBuddy 对话' }).click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  release();
+  await expect(page.locator('.sb-message')).toContainText('等待期间改了翻译设置，这次没有发送');
+  await page.waitForTimeout(500);
+  expect(starts).toEqual([]);
+  expect(model.seen.length).toBe(asked);
+  expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
+  await expect(sheet).toBeVisible();
+  await page.unroute('**/api/translate/plan');
 });
 
 test('the API channel: settings fold, progress and 停止 in the status bar, edits wait, history', async ({ page }) => {
