@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Eyebrow, Sheet } from '../components/Chrome';
 import { PaperFold } from '../components/PaperFold';
 import { api, ApiError, assetUrl } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import type { ReaderDraft, ReaderEditData } from '../lib/types';
 
 export interface EditTarget {
@@ -91,11 +92,11 @@ export function ReaderEdit({
     setFields((f) => f && { ...f, ...patch });
   };
 
-  const save = async () => {
-    if (!data || !fields || saving) return;
+  const save = async (): Promise<boolean> => {
+    if (!data || !fields || saving) return false;
     if (!dirty) {
       onClose();
-      return;
+      return true;
     }
     setSaving(true);
     try {
@@ -107,12 +108,22 @@ export function ReaderEdit({
       });
       if (result.saved) onSaved(result);
       else onClose();
+      return true;
     } catch (e) {
       setError(message(e));
+      return false;
     } finally {
       setSaving(false);
     }
   };
+
+  // Leaving the reader or the window asks about this draft like any other unsaved change.
+  useUnsaved(dirty, {
+    save,
+    discard: onClose,
+    focus: () => translationRef.current?.focus(),
+    describe: '阅读器里改过的对白还没有保存。',
+  });
 
   const close = () => {
     if (dirty && !asking) setAsking(true);

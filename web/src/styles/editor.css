@@ -604,6 +604,12 @@ textarea.field { min-height: 52px; }
   border-radius: 2px;
   background: color-mix(in srgb, var(--accent-primary) 5%, var(--bg-surface));
 }
+/* A change the service refused (a rule, a failed write): the doubt colour, not the accent. */
+.refused-note {
+  border-color: color-mix(in srgb, var(--status-doubt) 45%, var(--border-subtle));
+  border-left-color: var(--status-doubt);
+  background: color-mix(in srgb, var(--status-doubt) 6%, var(--bg-surface));
+}
 .conflict-words { flex: 1; min-width: 0; }
 .conflict-text { margin: 0; color: var(--text-primary); font-size: var(--fs-small); }
 .conflict-theirs { margin: 4px 0 0; color: var(--text-secondary); font-size: var(--fs-hint); line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }

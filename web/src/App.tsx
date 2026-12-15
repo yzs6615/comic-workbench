@@ -10,6 +10,7 @@ import { TitleBar } from './components/TitleBar';
 import { ResizeGrips } from './components/WindowControls';
 import { useHotkeys } from './lib/hotkeys';
 import { api } from './lib/api';
+import { droppedPaths } from './lib/shell';
 import { useWorkbench } from './store';
 import { HomeView } from './views/HomeView';
 import { BusySheet, ImportSheet } from './views/ImportSheets';
@@ -57,14 +58,14 @@ export default function App() {
   const wb = useWorkbench();
   const stopScan = async () => {
     try {
-      wb.setScan(await api('POST', '/api/session/scan/stop', undefined, { open: wb.session?.openId }));
+      wb.setScan(await api('POST', '/api/session/scan/stop', { token: wb.scan.token }, { open: wb.session?.openId }));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }
   };
   const stopTranslation = async () => {
     try {
-      wb.setTranslate(await api('POST', '/api/translate/stop', undefined, { open: wb.session?.openId }));
+      wb.setTranslate(await api('POST', '/api/translate/stop', { token: wb.translate.token }, { open: wb.session?.openId }));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -72,6 +73,18 @@ export default function App() {
   // An open sheet holds the page: no shortcut, paste or drop leads away from what it is asking.
   const sheetOpen = useSheetOpen();
   const modal = Boolean(wb.busy || wb.pending || wb.paletteOpen || wb.reviewing || sheetOpen);
+  // Files dropped on the desktop window arrive with full paths from the shell. Like a drop in the
+  // page, they wait while a sheet is open (its draft stays); an import that opens another chapter
+  // settles what is typed first (store.runImport).
+  useEffect(() => droppedPaths.on((paths) => {
+    wb.setDragging(false);
+    if (modal) {
+      nudgeSheet();
+      wb.toast('先完成或关闭当前打开的面板，再拖入文件。');
+      return;
+    }
+    void wb.importPaths(paths);
+  }), [modal, wb]);
   const openSettings = () => {
     if (wb.settings) return;
     if (sheetOpen) nudgeSheet();
@@ -368,7 +381,7 @@ export default function App() {
       {wb.settings && <SettingsRoom />}
       <ImportSheet />
       <BusySheet />
-      {wb.leaveAsk && <LeaveAsk reason={wb.leaveAsk} onAnswer={wb.answerLeave} />}
+      {wb.leaveAsk && <LeaveAsk reason={wb.leaveAsk.reason} details={wb.leaveAsk.details} onAnswer={wb.answerLeave} />}
       <Toasts items={wb.toasts} dismiss={wb.dismissToast} />
       {wb.showWindowControls && wb.inShell && !wb.maximized && <ResizeGrips />}
     </div>

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -19,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import catalog, editor as editing, imaging, imports, model_catalog, session_host, showcase
-from .core import MISSING_OPEN, CoreWorker
+from .core import EXPECTED_OPEN, MISSING_OPEN, CoreWorker
 from .editor import EditConflict, Editor
 from .events import EventBus
 from .export import Export
@@ -472,6 +473,13 @@ class PrepareBody(BaseModel):
     version: int
     margins: Margins = Field(default_factory=Margins)
     scale: int = Field(1, ge=1, le=2)
+    run: str = Field(default="", max_length=64)     # the page's name for this processing (取消 names it)
+
+
+class StopBody(BaseModel):
+    """A stop names the run it means (server/runs.py): a scan's or translation's token, a
+    processing's run name."""
+    token: int | str | None = None
 
 
 class VersionBody(BaseModel):
@@ -617,7 +625,14 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.post("/api/session/close")
     async def close_session():
         ensure_idle()
-        await core.call(host.close)
+        # A close names the opening it closes: a late one (or another window's) never closes the
+        # chapter opened after it. With nothing open there is nothing to name.
+        expected = EXPECTED_OPEN.get() or ""
+
+        def work():
+            host.check_open(expected, required=host.session is not None)
+            host.close()
+        await core.call(work)
         return {"session": None}
 
     @app.get("/api/session/pages/{page_id}/thumbnail")
@@ -821,8 +836,8 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return await core.call(work)
 
     @app.post("/api/session/scan/stop")
-    async def scan_stop():
-        return scan.stop()
+    async def scan_stop(body: StopBody):
+        return scan.stop(body.token)
 
     @app.get("/api/ocr/languages")
     async def ocr_languages():
@@ -905,8 +920,8 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return await core.call(translation.start, body.model_dump())
 
     @app.post("/api/translate/stop")
-    async def translate_stop():
-        return translation.stop()
+    async def translate_stop(body: StopBody):
+        return translation.stop(body.token)
 
     @app.get("/api/translate/history")
     async def translate_history():
@@ -1343,7 +1358,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     async def prepare_apply(page_id: int, body: PrepareBody):
         ensure_quiet()
         data = await core.call(pages.source, page_id, body.version)
-        job = pages.begin(page_id, body.scale)
+        job = pages.begin(page_id, body.scale, body.run or uuid.uuid4().hex, host.open_id)
         try:
             prepared = await run_in_threadpool(pages.make, job, data, body.margins.model_dump(), body.scale)
         finally:
@@ -1358,8 +1373,8 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return pages.progress()
 
     @app.post("/api/prepare/cancel")
-    async def prepare_cancel():
-        return pages.cancel()
+    async def prepare_cancel(body: StopBody):
+        return pages.cancel(str(body.token or ""))
 
     @app.post(page_path + "/checked")
     async def page_checked(page_id: int):
@@ -1443,7 +1458,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     asgi = app
     if dev_origins:
         asgi = CORSMiddleware(asgi, allow_origins=dev_origins, allow_methods=["*"],
-                              allow_headers=["authorization", "content-type"])
+                              allow_headers=["authorization", "content-type", "x-open-id"])
     return GuardMiddleware(asgi, token=ctx.token, allowed_hosts=allowed_hosts)
 
 

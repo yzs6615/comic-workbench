@@ -69,7 +69,7 @@ export function ShelfProvider({ children }: { children: React.ReactNode }) {
     },
     addCurrent: async (book) => {
       const name = wb.session?.name ?? '当前工程';
-      if (await run(() => api('POST', `/api/shelf/books/${book.id}/current`), `已把「${name}」加入《${book.title}》。`)) setFresh(book.id);
+      if (await run(() => api('POST', `/api/shelf/books/${book.id}/current`, undefined, { open: wb.session?.openId }), `已把「${name}」加入《${book.title}》。`)) setFresh(book.id);
     },
     relink: async (chapter) => {
       const path = await shell.pickProject();

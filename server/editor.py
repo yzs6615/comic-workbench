@@ -71,6 +71,22 @@ class EditConflict(ValueError):
 
 
 _TEXT_FIELDS = ("source", "translation", "speaker", "listener")
+MISSING_WORDING = "请求没有说明要处理的是哪一版译文，没有执行。请刷新页面后再试。"
+CHANGED_WORDING = "这句的译文已经变了（没有保存成功，或在别处改过），没有执行。请先处理保存提示，再试一次。"
+
+
+def _same_wording(region, body):
+    """Making a line final or marking words in it acts on the wording the page showed: refused when
+    the request names none, or one the line no longer holds."""
+    shown = body.get("text")
+    if not isinstance(shown, str):
+        raise ValueError(MISSING_WORDING)
+    if shown != region.translation:
+        raise ValueError(CHANGED_WORDING)
+
+
+MISSING_EXPECT = ("这次修改没有说明改之前的内容，无法确认会不会覆盖别处的修改，没有保存。"
+                  "请刷新页面后再试。")
 
 
 def _room(rect) -> list[list[float]] | None:
@@ -392,20 +408,22 @@ class Editor:
         """save_region: the inspector's text, role and font fields, saved as typed."""
         old = self._bubble(page_id, body.get("id"))
         fields = body.get("fields") or {}
-        # What the page last knew each typed field to hold: a field changed since is not overwritten.
+        # Every change of a line's words names what it replaces (what the page showed): a field
+        # changed since, in another window or by another tool, is not overwritten. A change that
+        # names nothing is refused, so no way of writing words can skip the check.
         expect = body.get("expect")
-        if isinstance(expect, dict):
-            theirs = {}
-            for name in _TEXT_FIELDS:
-                seen = expect.get(name)
-                if name not in fields or not isinstance(seen, str):
-                    continue
-                if name in ("speaker", "listener"):
-                    seen = seen.strip()        # saved stripped, so compared stripped
-                if seen != getattr(old, name):
-                    theirs[name] = getattr(old, name)
-            if theirs:
-                raise EditConflict(theirs)
+        typed = [name for name in _TEXT_FIELDS if name in fields]
+        if typed and (not isinstance(expect, dict) or not all(isinstance(expect.get(n), str) for n in typed)):
+            raise ValueError(MISSING_EXPECT)
+        theirs = {}
+        for name in typed:
+            seen = expect[name]
+            if name in ("speaker", "listener"):
+                seen = seen.strip()            # saved stripped, so compared stripped
+            if seen != getattr(old, name):
+                theirs[name] = getattr(old, name)
+        if theirs:
+            raise EditConflict(theirs)
         changes: dict = {}
         if "source" in fields:
             source = str(fields["source"])
@@ -586,11 +604,11 @@ class Editor:
 
     def _op_confirm(self, page_id, body) -> Result:
         region = self._bubble(page_id, body.get("id"))
-        expected = body.get("text")
         # The page says which wording it is making final: if that is not the saved one (its save
-        # was refused or has not landed), nothing is made final.
-        if isinstance(expected, str) and expected != region.translation:
+        # was refused or has not landed, or it changed elsewhere), nothing is made final.
+        if isinstance(body.get("text"), str) and body["text"] != region.translation:
             raise ValueError("这句的新译文还没有保存成功，没有定稿。请先处理保存提示，再按 Ctrl+Enter。")
+        _same_wording(region, body)
         if not region.translation.strip():
             raise Notice("这句还没有译文，写好后再定稿。")
         count = self._confirm_lines(page_id, [region], "定稿", region.id)
@@ -605,6 +623,7 @@ class Editor:
     def _op_confirmAs(self, page_id, body) -> Result:
         """confirm_translation (定稿并指定语言…): final, in the language named; undone like 定稿."""
         region = self._bubble(page_id, body.get("id"))
+        _same_wording(region, body)
         if not region.translation.strip():
             raise Notice("这句还没有译文，写好后再定稿。")
         language = str(body.get("language") or "").strip()
@@ -687,6 +706,8 @@ class Editor:
             return Result(region.id, "下次翻译将重新选择强调词")
         if not isinstance(spans, list):
             raise ValueError("强调选区须为列表。")
+        # The spans were chosen in the wording the field showed: on any other they mark other words.
+        _same_wording(region, body)
         text = region.translation
         ranges = []
         for pair in spans:

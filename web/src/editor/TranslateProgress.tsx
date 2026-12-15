@@ -72,7 +72,7 @@ export function TranslateProgress() {
   const left = remaining(state, now);
   const stop = async () => {
     try {
-      wb.setTranslate(await api('POST', '/api/translate/stop'));
+      wb.setTranslate(await api('POST', '/api/translate/stop', { token: state.token }));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }

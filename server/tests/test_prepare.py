@@ -173,13 +173,17 @@ class PrepareTest(unittest.TestCase):
                          {"found": True, "error": "", "left": 12, "top": 22, "right": 14, "bottom": 28})
 
         tools = self.ctx.pages
-        job = tools.begin(page, 2)
+        job = tools.begin(page, 2, "run-1", self.ctx.host.open_id)
         try:
             with self.assertRaisesRegex(RuntimeError, "另一页正在处理"):
-                tools.begin(page, 2)
+                tools.begin(page, 2, "run-2", self.ctx.host.open_id)
             progress = self.ok("GET", "/api/prepare")
             self.assertEqual((progress["running"], progress["pageId"], progress["scale"]), (True, page, 2))
-            self.assertTrue(self.ok("POST", "/api/prepare/cancel")["cancelling"])
+            # 取消 names the processing it means: another run's name stops nothing.
+            other = self.api("POST", "/api/prepare/cancel", json={"token": "run-0"})
+            self.assertEqual(other.status_code, 409)
+            self.assertFalse(self.ok("GET", "/api/prepare")["cancelling"])
+            self.assertTrue(self.ok("POST", "/api/prepare/cancel", json={"token": "run-1"})["cancelling"])
             data = self.run_core(lambda: tools.source(page, version))
             with self.assertRaisesRegex(RuntimeError, "已取消超分"):
                 tools.make(job, data, {"left": 0, "top": 0, "right": 0, "bottom": 0}, 2)
@@ -189,7 +193,7 @@ class PrepareTest(unittest.TestCase):
 
         # The progress of a running upscale counts the model's tiles.
         seen = []
-        job = tools.begin(page, 2)
+        job = tools.begin(page, 2, "run-3", self.ctx.host.open_id)
         worker = threading.Thread(target=lambda: seen.append(
             tools.make(job, data, {"left": 12, "top": 22, "right": 14, "bottom": 28}, 2)))
         worker.start()
@@ -270,11 +274,16 @@ class PrepareTest(unittest.TestCase):
         line = self.detail(page)["bubbles"][0]
         before = self.run_core(lambda: next(b for b in self.project().bubbles(page) if b.id == line["id"]))
         self.assertEqual(before.translation_state, "machine")
-        done = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant"})
+        stale = self.api("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+                                                      "text": line["translation"] + "（旧）"})
+        self.assertEqual(stale.status_code, 400)
+        done = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+                                                    "text": line["translation"]})
         self.assertEqual(done["message"], "已定稿，译文语言为繁體中文。Ctrl+Z 可撤回。")
         after = self.run_core(lambda: next(b for b in self.project().bubbles(page) if b.id == line["id"]))
         self.assertEqual((after.translation_state, after.translation_language), ("confirmed", "zh-Hant"))
-        same = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant"})
+        same = self.ok("POST", url + "/edit", json={"op": "confirmAs", "id": line["id"], "language": "zh-Hant",
+                                                    "text": line["translation"]})
         self.assertEqual(same["message"], "这句已按繁體中文定稿。")
         self.ok("POST", "/api/session/undo")
         undone = self.run_core(lambda: next(b for b in self.project().bubbles(page) if b.id == line["id"]))

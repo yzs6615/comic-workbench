@@ -7,12 +7,13 @@
 // * 拟声词图层 (sound_effect_dialog): the capsule's menu, and the edit dialog docked at the right so
 //   the effect is previewed in place on the page.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
-import { Eyebrow, Sheet } from '../components/Chrome';
+import { AskDiscard, Eyebrow, Sheet } from '../components/Chrome';
 import { CopyMorph } from '../components/CopyMorph';
 import { Icon } from '../components/Icon';
 import { InkSwitch } from '../components/InkSwitch';
 import { PaperFold } from '../components/PaperFold';
 import { assetUrl } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type {
   EffectItem, EffectsView, InkLayer, OriginalSizeChange, OriginalSizePage, SizeRow, VariantDraft, VariantView,
@@ -112,8 +113,8 @@ function VariantBody({ pageId, bubbleId }: { pageId: number; bubbleId: number })
     else close();
   };
 
-  const save = async () => {
-    if (!view || !changed || busy) return;
+  const save = async (): Promise<boolean> => {
+    if (!view || !changed || busy) return false;
     setBusy(true);
     try {
       const saved = await api<VariantView>('POST', `/api/session/pages/${pageId}/bubbles/${bubbleId}/variants/short`, {
@@ -122,12 +123,17 @@ function VariantBody({ pageId, bubbleId }: { pageId: number; bubbleId: number })
       setView(saved);
       setShort(saved.short);
       setNote({ text: saved.message ?? '精简候选已保存。' });
+      return true;
     } catch (error) {
       setNote({ text: message(error), warn: true });
+      return false;
     } finally {
       setBusy(false);
     }
   };
+
+  // Leaving the work asks about the unsaved short version like any other unsaved change.
+  useUnsaved(dirty, { save, discard: close, describe: '精简稿还没有保存或采用。' });
 
   const adopt = async () => {
     if (!view || !adoptable || busy) return;
@@ -988,8 +994,13 @@ function EffectBody({ edit }: { edit: EffectEdit }) {
   const [draft, setDraft] = useState<EffectItem>(edit.draft);
   const [note, setNote] = useState<Note>(null);
   const [saving, setSaving] = useState(false);
+  const [asking, setAsking] = useState(false);
   const ticket = useRef(0);
   const words = useRef<HTMLTextAreaElement>(null);
+  const loaded = edit.draft;
+  const dirty = draft.text !== loaded.text || draft.family !== loaded.family || draft.size !== loaded.size
+    || draft.color.toLowerCase() !== loaded.color.toLowerCase() || draft.visible !== loaded.visible
+    || draft.x !== loaded.x || draft.y !== loaded.y || draft.width !== loaded.width || draft.height !== loaded.height;
   const fonts = edit.fonts.some((f) => f.family === draft.family)
     ? edit.fonts
     : [...edit.fonts, { family: draft.family, label: draft.family }];
@@ -1032,13 +1043,27 @@ function EffectBody({ edit }: { edit: EffectEdit }) {
     ed.setEffectEdit(null);
     ed.setEffectsPreview(null);
   };
-  const save = async () => {
-    if (!draft.text.trim() || saving) return;
+  const save = async (): Promise<boolean> => {
+    if (!draft.text.trim() || saving) return false;
     setSaving(true);
     const ok = await ed.saveEffect(edit, draft);
     setSaving(false);
     if (ok) close();
+    return ok;
   };
+  // A changed effect is work: 取消, Esc and × ask before it is thrown away.
+  const tryClose = () => (dirty ? setAsking(true) : close());
+
+  // Leaving the work asks about the changed effect like any other unsaved change.
+  useUnsaved(dirty, {
+    save,
+    discard: close,
+    focus: () => {
+      setAsking(false);
+      words.current?.focus();
+    },
+    describe: '编辑中的拟声词改过了，还没有保存。',
+  });
 
   const number = (name: 'x' | 'y' | 'width' | 'height', label: string) => (
     <label className="fx-num">
@@ -1059,113 +1084,125 @@ function EffectBody({ edit }: { edit: EffectEdit }) {
   );
 
   return (
-    <Sheet
-      eyebrow={<Eyebrow no="05" zh="拟声" en="SOUND EFFECT" />}
-      title="编辑拟声词"
-      detail="画面上即时预览；位置与大小以原图像素计，文字在框内尽量放大到字号上限。"
-      onClose={close}
-      dock
-      footer={
-        <>
-          <p className={`ro-sheet-note ${note?.warn ? 'warn' : ''}`} aria-live="polite">{note?.text ?? ''}</p>
-          <button type="button" className="btn btn-quiet" onClick={close}>取消</button>
-          <button type="button" className="btn btn-primary" disabled={!draft.text.trim() || saving} onClick={() => void save()}>
-            保存
-            <span className="kbd">Ctrl Enter</span>
-          </button>
-        </>
-      }
-    >
-      <form
-        className="fx"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    <>
+      <Sheet
+        eyebrow={<Eyebrow no="05" zh="拟声" en="SOUND EFFECT" />}
+        title="编辑拟声词"
+        detail="画面上即时预览；位置与大小以原图像素计，文字在框内尽量放大到字号上限。"
+        onClose={asking ? undefined : tryClose}
+        dock
+        footer={
+          <>
+            <p className={`ro-sheet-note ${note?.warn ? 'warn' : ''}`} aria-live="polite">{note?.text ?? ''}</p>
+            <button type="button" className="btn btn-quiet" onClick={tryClose}>取消</button>
+            <button type="button" className="btn btn-primary" disabled={!draft.text.trim() || saving} onClick={() => void save()}>
+              保存
+              <span className="kbd">Ctrl Enter</span>
+            </button>
+          </>
+        }
+      >
+        <form
+          className="fx"
+          onSubmit={(e) => {
             e.preventDefault();
             void save();
-          }
-        }}
-      >
-        <label className="sheet-field">
-          <span className="field-label">文字</span>
-          <textarea
-            ref={words}
-            className="field fx-words"
-            rows={2}
-            value={draft.text}
-            placeholder="输入拟声词，例如：咔哒"
-            aria-label="拟声词文字"
-            spellCheck={false}
-            style={{ fontFamily: `"${draft.family}", var(--font-sans)` }}
-            onChange={(e) => set({ text: e.target.value })}
-          />
-        </label>
-        <label className="sheet-field">
-          <span className="field-label">字体</span>
-          <select className="field" aria-label="拟声词字体" value={draft.family} onChange={(e) => set({ family: e.target.value })}>
-            {fonts.map((f) => (
-              <option key={f.family} value={f.family}>{f.label}</option>
-            ))}
-          </select>
-        </label>
-        <div className="fx-two">
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              void save();
+            }
+          }}
+        >
           <label className="sheet-field">
-            <span className="field-label">字号上限</span>
-            <span className="fx-size">
-              <input
-                className="field num"
-                type="number"
-                min={1}
-                max={1000}
-                value={draft.size}
-                aria-label="字号上限（像素）"
-                onChange={(e) => {
-                  const value = Math.round(Number(e.target.value));
-                  if (Number.isFinite(value) && value >= 1) set({ size: Math.min(1000, value) });
-                }}
-              />
-              <span>px</span>
-            </span>
+            <span className="field-label">文字</span>
+            <textarea
+              ref={words}
+              className="field fx-words"
+              rows={2}
+              value={draft.text}
+              placeholder="输入拟声词，例如：咔哒"
+              aria-label="拟声词文字"
+              spellCheck={false}
+              style={{ fontFamily: `"${draft.family}", var(--font-sans)` }}
+              onChange={(e) => set({ text: e.target.value })}
+            />
           </label>
-          <div className="sheet-field">
-            <span className="field-label">文字颜色</span>
-            <div className="fx-inks" role="radiogroup" aria-label="文字颜色">
-              {INKS.map((ink) => (
-                <button
-                  key={ink.color}
-                  type="button"
-                  role="radio"
-                  aria-checked={draft.color.toLowerCase() === ink.color}
-                  aria-label={ink.name}
-                  title={`${ink.name} ${ink.color}`}
-                  className="fx-ink"
-                  style={{ background: ink.color }}
-                  onClick={() => set({ color: ink.color })}
-                />
+          <label className="sheet-field">
+            <span className="field-label">字体</span>
+            <select className="field" aria-label="拟声词字体" value={draft.family} onChange={(e) => set({ family: e.target.value })}>
+              {fonts.map((f) => (
+                <option key={f.family} value={f.family}>{f.label}</option>
               ))}
-              <label className="fx-custom" title="其他颜色">
-                <input type="color" value={draft.color} aria-label="其他颜色" onChange={(e) => set({ color: e.target.value })} />
-                <span className="num">{draft.color}</span>
-              </label>
+            </select>
+          </label>
+          <div className="fx-two">
+            <label className="sheet-field">
+              <span className="field-label">字号上限</span>
+              <span className="fx-size">
+                <input
+                  className="field num"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={draft.size}
+                  aria-label="字号上限（像素）"
+                  onChange={(e) => {
+                    const value = Math.round(Number(e.target.value));
+                    if (Number.isFinite(value) && value >= 1) set({ size: Math.min(1000, value) });
+                  }}
+                />
+                <span>px</span>
+              </span>
+            </label>
+            <div className="sheet-field">
+              <span className="field-label">文字颜色</span>
+              <div className="fx-inks" role="radiogroup" aria-label="文字颜色">
+                {INKS.map((ink) => (
+                  <button
+                    key={ink.color}
+                    type="button"
+                    role="radio"
+                    aria-checked={draft.color.toLowerCase() === ink.color}
+                    aria-label={ink.name}
+                    title={`${ink.name} ${ink.color}`}
+                    className="fx-ink"
+                    style={{ background: ink.color }}
+                    onClick={() => set({ color: ink.color })}
+                  />
+                ))}
+                <label className="fx-custom" title="其他颜色">
+                  <input type="color" value={draft.color} aria-label="其他颜色" onChange={(e) => set({ color: e.target.value })} />
+                  <span className="num">{draft.color}</span>
+                </label>
+              </div>
             </div>
           </div>
-        </div>
-        <fieldset className="fx-box">
-          <legend className="field-label">位置与大小（原图像素）</legend>
-          {number('x', '左')}
-          {number('y', '上')}
-          {number('width', '宽')}
-          {number('height', '高')}
-        </fieldset>
-        <label className="tr-switch">
-          <InkSwitch checked={draft.visible} label="在画布和导出中显示" onChange={(visible) => set({ visible })} />
-          <span>在画布和导出中显示</span>
-        </label>
-        <button type="submit" hidden />
-      </form>
-    </Sheet>
+          <fieldset className="fx-box">
+            <legend className="field-label">位置与大小（原图像素）</legend>
+            {number('x', '左')}
+            {number('y', '上')}
+            {number('width', '宽')}
+            {number('height', '高')}
+          </fieldset>
+          <label className="tr-switch">
+            <InkSwitch checked={draft.visible} label="在画布和导出中显示" onChange={(visible) => set({ visible })} />
+            <span>在画布和导出中显示</span>
+          </label>
+          <button type="submit" hidden />
+        </form>
+      </Sheet>
+      {asking && (
+        <AskDiscard
+          eyebrow={<Eyebrow no="05" zh="拟声" en="SOUND EFFECT" />}
+          title="放弃拟声词修改？"
+          detail="改过的文字、字体、字号、颜色或位置还没有保存，关闭后这些修改不会保留。"
+          keep="继续编辑"
+          onKeep={() => setAsking(false)}
+          onDiscard={close}
+        />
+      )}
+    </>
   );
 }

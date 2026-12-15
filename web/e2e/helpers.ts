@@ -25,6 +25,18 @@ export async function apiResponse(method: string, url: string, body?: unknown, o
   return fetch(origin + url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
 }
 
+const WORDS = ['source', 'translation', 'speaker', 'listener'];
+
+/** A change of a line's words as the page sends it (another window, for a test): each typed field
+ *  names the text it replaces, read now; the service refuses a change that names nothing. */
+export async function updateLine<T = unknown>(pageId: number, id: number, fields: Record<string, unknown>, open?: string): Promise<T> {
+  const page = await api<{ bubbles: Record<string, unknown>[] }>('GET', `/api/session/pages/${pageId}`);
+  const bubble = page.bubbles.find((b) => b.id === id);
+  if (!bubble) throw new Error(`no line ${id} on page ${pageId}`);
+  const expect = Object.fromEntries(Object.keys(fields).filter((f) => WORDS.includes(f)).map((f) => [f, bubble[f]]));
+  return api<T>('POST', `/api/session/pages/${pageId}/edit`, { op: 'update', id, fields, expect }, open);
+}
+
 /** Open the workbench as the desktop shell would: token in the fragment; ?chrome=1 shows — □ ×. */
 export async function openWorkbench(page: Page, { chrome = true } = {}) {
   const { origin, token } = server();

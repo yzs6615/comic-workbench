@@ -4,7 +4,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AskDiscard, Eyebrow, Sheet, useSheetOpen } from '../components/Chrome';
 import { Icon } from '../components/Icon';
 
+import { ApiError } from '../lib/api';
 import { isTyping, useHotkeys, type KeyMap } from '../lib/hotkeys';
+import { useUnsaved } from '../lib/pending';
 import { SHORTCUTS as HELP } from '../lib/shortcuts';
 import type { EffectsView, ReviewMode, Task } from '../lib/types';
 import { useWorkbench } from '../store';
@@ -555,20 +557,57 @@ function RenameSheet() {
   );
 }
 
-/** The recognised text, confirmed before it replaces the source (ocr_review for one region). */
+/** The recognised text, confirmed before it replaces the source (ocr_review for one region).
+ *  The replacement names the source it replaces (the one shown when recognition began): a source
+ *  changed meanwhile elsewhere is not overwritten; both are shown and the user chooses. */
 function OcrResultSheet() {
   const ed = useEditor();
   const result = ed.ocrResult;
   const [text, setText] = useState('');
   const [asking, setAsking] = useState(false);
+  const [theirs, setTheirs] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     setText(result?.text ?? '');
     setAsking(false);
+    setTheirs(null);
   }, [result]);
-  if (!result) return null;
+  const corrected = Boolean(result && text !== result.text && text.trim());
   const close = () => ed.setOcrResult(null);
+  const replace = async (): Promise<boolean> => {
+    if (!result || !text.trim()) return false;
+    setSaving(true);
+    const seen = { theirs: null as string | null };
+    const response = await ed.edit('update',
+      { id: result.id, fields: { source: text, sourceOrigin: 'ocr' }, expect: { source: theirs ?? result.current } },
+      {
+        pageId: result.pageId,
+        onError: (error) => {
+          const source = error instanceof ApiError ? error.conflict?.source : undefined;
+          if (typeof source !== 'string') return false;
+          seen.theirs = source;
+          return true;
+        },
+      });
+    setSaving(false);
+    if (response) {
+      close();
+      return true;
+    }
+    if (seen.theirs !== null) setTheirs(seen.theirs);
+    return false;
+  };
+  // A corrected reading (or one waiting for the choice) is work: leaving asks about it too.
+  useUnsaved(corrected || theirs !== null, {
+    save: replace,
+    discard: close,
+    focus: () => field.current?.focus(),
+    describe: '识别出的原文还没有替换到对白里。',
+  });
+  if (!result) return null;
   // A corrected reading is work: closing without using it asks first.
-  const tryClose = () => (text !== result.text && text.trim() ? setAsking(true) : close());
+  const tryClose = () => (corrected || theirs !== null ? setAsking(true) : close());
   if (asking) {
     return (
       <AskDiscard eyebrow={<Eyebrow no="03" zh="識別" en="RECOGNISED" />} title="放弃改过的识别结果？"
@@ -576,20 +615,27 @@ function OcrResultSheet() {
         onKeep={() => setAsking(false)} onDiscard={close} />
     );
   }
-  const use = () => {
-    close();
-    void ed.edit('update', { id: result.id, fields: { source: text, sourceOrigin: 'ocr' } }, { pageId: result.pageId });
-  };
   return (
     <Sheet eyebrow={<Eyebrow no="03" zh="識別" en="RECOGNISED" />} title="识别出的原文" detail="核对后替换这处对白的原文；译文保持不变。" onClose={tryClose}
       footer={
         <>
-          <button type="button" className="btn btn-quiet" onClick={tryClose}>取消</button>
-          <button type="button" className="btn btn-primary" disabled={!text.trim()} onClick={use}>替换原文</button>
+          <button type="button" className="btn btn-quiet" onClick={theirs !== null ? close : tryClose}>
+            {theirs !== null ? '保留现在的原文' : '取消'}
+          </button>
+          <button type="button" className="btn btn-primary" disabled={!text.trim() || saving} onClick={() => void replace()}>
+            {theirs !== null ? '仍然替换' : '替换原文'}
+          </button>
         </>
       }
     >
-      {result.current.trim() && (
+      {theirs !== null ? (
+        <div className="conflict-note" role="alert">
+          <div className="conflict-words">
+            <p className="conflict-text">识别期间，这处原文在别处改过了。替换会覆盖它。</p>
+            <p className="conflict-theirs"><span>别处的原文</span>{theirs ? `「${theirs}」` : '（空）'}</p>
+          </div>
+        </div>
+      ) : result.current.trim() && (
         <p className="ocr-current">
           <span className="field-label">现在的原文</span>
           {result.current}
@@ -597,7 +643,7 @@ function OcrResultSheet() {
       )}
       <label className="sheet-field">
         <span className="field-label">识别结果</span>
-        <textarea className="field" rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
+        <textarea ref={field} className="field" rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
       </label>
     </Sheet>
   );

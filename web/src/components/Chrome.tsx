@@ -241,8 +241,9 @@ export function AskDiscard({ eyebrow, title, detail, keep, onKeep, onDiscard }: 
 
 /** Leaving the chapter stopped at a change that is not saved: stay (the safe answer, focused),
  *  try the save again, or leave without it. Nothing is given up unless asked here. */
-export function LeaveAsk({ reason, onAnswer }: {
+export function LeaveAsk({ reason, details, onAnswer }: {
   reason: 'refused' | 'slow';
+  details: string[];
   onAnswer: (choice: 'stay' | 'retry' | 'discard') => void;
 }) {
   const refused = reason === 'refused';
@@ -250,7 +251,7 @@ export function LeaveAsk({ reason, onAnswer }: {
     <Sheet
       title={refused ? '有一处修改没有保存' : '上一处修改还在保存'}
       detail={refused
-        ? '服务拒绝了这处修改（原因见错误提示），它还留在输入框里。现在离开会丢掉它。'
+        ? `${details.join('') || '有一处修改没有保存成功。'}现在离开会丢掉它。`
         : '本地服务暂时没有回应。可以再等一等，也可以放弃这处修改离开。'}
       onClose={() => onAnswer('stay')}
       footer={

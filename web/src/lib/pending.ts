@@ -1,6 +1,10 @@
-// Edits that are typed but not yet saved (a field's short typing delay, a size step), and the
-// requests already on their way. Leaving the chapter, opening another one or closing the window
-// first waits for all of them here, so the last change is never lost or written somewhere else.
+// Every change that is typed but not yet saved registers here: the right panel's fields (a typing
+// delay, a refused save), a size step, the requests already on their way, and the sheets with a
+// draft of their own (整章校对, 阅读器里的修改, 识别结果 …). Every way of leaving the work — leaving
+// the chapter, opening another one, closing the window, the tab going away — first settles all of
+// them here and, if one cannot be saved, asks (store.settleEdits). Nothing is lost or written
+// somewhere else, whichever way the user leaves.
+import { useEffect, useRef } from 'react';
 
 type Flusher = {
   /** Save now; resolves false when the save was refused (the change is kept in its field). */
@@ -13,6 +17,10 @@ type Flusher = {
   discard?: () => void;
   /** The page is going away: send what is left in a request that outlives it. */
   beacon?: () => void;
+  /** What is unsaved, in a sentence for the question on leaving. */
+  describe?: () => string;
+  /** 继续修改: bring the unsaved change back in front, with the cursor in it. */
+  focus?: () => void;
 };
 
 const flushers = new Set<Flusher>();
@@ -50,6 +58,47 @@ export async function retryAll(): Promise<boolean> {
 
 export function hasUnsaved(): boolean {
   return [...flushers].some((f) => f.dirty());
+}
+
+/** The unsaved changes, said for the question on leaving (most recent holder first). */
+export function describeUnsaved(): string[] {
+  return [...flushers].reverse().filter((f) => f.dirty()).map((f) => f.describe?.() ?? '').filter(Boolean);
+}
+
+/** 继续修改: the most recently opened holder of an unsaved change takes the cursor. */
+export function focusUnsaved(): boolean {
+  const holder = [...flushers].reverse().find((f) => f.dirty() && f.focus);
+  holder?.focus?.();
+  return Boolean(holder);
+}
+
+/** A sheet's own draft (saved with its own button): leaving the work asks about it like any other.
+ *  ``save`` is 重试保存 (true once saved), ``discard`` gives the draft up, ``focus`` shows it. */
+export function useUnsaved(dirty: boolean, holder: {
+  save?: () => Promise<boolean>;
+  discard?: () => void;
+  focus?: () => void;
+  describe: string;
+}) {
+  const live = useRef({ dirty, holder, given: false });
+  if (!dirty) live.current.given = false;
+  live.current.dirty = dirty;
+  live.current.holder = holder;
+  useEffect(() => registerPending({
+    flush: () => Promise.resolve(!live.current.dirty || live.current.given),
+    retry: async () => {
+      const { holder: h } = live.current;
+      if (!live.current.dirty || live.current.given) return true;
+      return h.save ? h.save().catch(() => false) : false;
+    },
+    dirty: () => live.current.dirty && !live.current.given,
+    discard: () => {
+      live.current.given = true;
+      live.current.holder.discard?.();
+    },
+    describe: () => live.current.holder.describe,
+    focus: () => live.current.holder.focus?.(),
+  }), []);
 }
 
 export function discardAll() {

@@ -22,7 +22,9 @@ log = logging.getLogger(__name__)
 # The page saves, then calls ShellApi.close; a page without the hook is closed straight away.
 ASK_CLOSE = ("window.__cwShell && window.__cwShell.closeRequested ? window.__cwShell.closeRequested()"
              " : window.pywebview.api.close()")
-CLOSE_AGAIN = 6.0     # seconds: a second close request within this closes without waiting for the page
+# seconds: a page that has not even answered a close request in this long is not responding (hung,
+# crashed), and the next close request closes the window without it. A page that answered decides.
+CLOSE_UNHEARD = 6.0
 
 IMAGE_TYPES = ("漫画图片 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)", "所有文件 (*.*)")
 PROJECT_TYPES = ("漫画工程 (*.comicproj)",)
@@ -112,6 +114,10 @@ class ShellApi:
             shell.window.maximize()
         return shell.read_maximized()
 
+    def close_heard(self):
+        """The page has the close request and is settling it (saving, or asking the user)."""
+        self._shell.close_heard()
+
     def close(self):
         """The page has saved what was typed (or the user chose to leave without it): close."""
         self._shell.may_close = True
@@ -184,10 +190,13 @@ class Shell:
         self._frame = None
         self._drop_bound = False
         self._lock = threading.Lock()
-        # Closing from the system (Alt+F4, the taskbar) first asks the page to save what was typed;
-        # the page closes the window itself once it has. A second request soon after closes anyway.
+        # Closing from the system (Alt+F4, the taskbar, ×) first asks the page to save what was typed;
+        # the page closes the window itself once it has, or keeps it open if the user chose to stay.
+        # Pressing × again never decides for the user: it asks the page again (which joins the
+        # question already open). Only a page that never answered is closed without it.
         self.may_close = False
         self._close_asked = 0.0
+        self._close_heard = True        # no request waiting for the page's answer
 
     # -- running
 
@@ -288,12 +297,19 @@ class Shell:
         return self.closing_allowed(time.monotonic())
 
     def closing_allowed(self, now: float) -> bool:
-        if self.may_close or now - self._close_asked < CLOSE_AGAIN:
+        if self.may_close:
             return True
-        self._close_asked = now
+        if not self._close_heard and now - self._close_asked >= CLOSE_UNHEARD:
+            return True                 # asked before, never answered: the page is not responding
+        if self._close_heard:
+            self._close_asked = now
+            self._close_heard = False
         # Never wait on the page from the UI thread: ask from a thread of its own.
         threading.Thread(target=self._js, args=(ASK_CLOSE,), name="cw-close", daemon=True).start()
         return False
+
+    def close_heard(self):
+        self._close_heard = True
 
     def _on_state(self):
         self.read_maximized()

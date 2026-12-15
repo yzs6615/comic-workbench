@@ -16,7 +16,7 @@ from library_store import LibraryStore
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
-from server.tests.support import PageClient
+from server.tests.support import PageClient, update
 
 TOKEN = "review-token-456"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -207,7 +207,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(self.line(review, reveal)["target"], "是老师")
         # The canvas keeps the same promise.
         refused = self.api("POST", f"/api/session/pages/{self.pages[0]}/edit",
-                           json={"op": "update", "id": setup, "fields": {"translation": "老师来了"}})
+                           json=update(self.client, self.pages[0], setup, {"translation": "老师来了"}, AUTH))
         self.assertEqual(refused.status_code, 400)
         self.assertIn("谜底「老师」", refused.json()["detail"])
 

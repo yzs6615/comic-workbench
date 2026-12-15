@@ -127,7 +127,7 @@ class SafetyTest(unittest.TestCase):
 
     def settle_scan(self, timeout=30.0):
         deadline = time.monotonic() + timeout
-        while self.ctx.scan.running() or self.ctx.scan._deferred:
+        while not self.ctx.scan.idle():
             self.assertLess(time.monotonic(), deadline, "the dialogue search did not finish")
             time.sleep(0.03)
 
@@ -151,7 +151,8 @@ class SafetyTest(unittest.TestCase):
         self.assertIn("工程已经切换", late.json()["detail"])
         self.assertNotEqual(self.bubble(page, b_line)["font"]["size"], 87)
         late_text = self.api("POST", f"/api/session/pages/{page}/edit", a["openId"],
-                             json={"op": "update", "id": b_line, "fields": {"translation": "A 的人工译文"}})
+                             json={"op": "update", "id": b_line, "fields": {"translation": "A 的人工译文"},
+                                   "expect": {"translation": "走吧"}})
         self.assertEqual(late_text.status_code, 409)
         self.assertEqual(self.bubble(page, b_line)["translation"], "走吧")
         # Made for the chapter open now, it goes through.
@@ -177,7 +178,8 @@ class SafetyTest(unittest.TestCase):
         opening = core.submit(host.open_path, b["path"])  # B is opened first ...
         marker = EXPECTED_OPEN.set(a_open)
         try:                                             # ... then an edit made in A arrives
-            edit = core.submit(editor.mutate, page, "update", {"id": line, "fields": {"translation": "A 的译文"}})
+            edit = core.submit(editor.mutate, page, "update", {"id": line, "fields": {"translation": "A 的译文"},
+                                                                "expect": {"translation": "走吧"}})
         finally:
             EXPECTED_OPEN.reset(marker)
         gate.set()
@@ -226,7 +228,12 @@ class SafetyTest(unittest.TestCase):
         self.ok("POST", f"/api/session/pages/{page}/edit", b["openId"],
                 json={"op": "update", "id": line, "fields": {"fontSize": 87}})
         self.assertEqual(self.bubble(page, line)["font"]["size"], 87)
-        self.assertEqual(self.api("POST", "/api/session/close", "").status_code, 200)
+        # Closing names the opening it closes too: none (or an earlier one) closes nothing.
+        self.assertEqual(self.api("POST", "/api/session/close", "").status_code, 409)
+        self.assertEqual(self.api("POST", "/api/session/close", "earlier").status_code, 409)
+        self.assertIsNotNone(self.ok("GET", "/api/session")["session"])
+        self.assertEqual(self.api("POST", "/api/session/close", b["openId"]).status_code, 200)
+        self.assertEqual(self.api("POST", "/api/session/close", "").status_code, 200, "nothing open: nothing to name")
 
     # -- 2. a typed change never overwrites text changed elsewhere
 
@@ -264,6 +271,17 @@ class SafetyTest(unittest.TestCase):
         self.ok("POST", url, json={"op": "update", "id": line, "fields": {"speaker": "丁"},
                                    "expect": {"speaker": " 丙", "translation": "stale, not typed"}})
         self.assertEqual(self.bubble(page, line)["speaker"], "丁")
+        # A change of words that names nothing it replaces is refused, whatever sent it; a font
+        # change has no words to check.
+        for fields in ({"translation": "no expect"}, {"source": "no expect", "fontSize": 50}):
+            blind = self.api("POST", url, json={"op": "update", "id": line, "fields": fields})
+            self.assertEqual(blind.status_code, 400, blind.text)
+            self.assertIn("没有说明改之前的内容", blind.json()["detail"])
+        partly = self.api("POST", url, json={"op": "update", "id": line, "fields": {"translation": "x", "source": "y"},
+                                             "expect": {"translation": "old revised!!"}})
+        self.assertEqual(partly.status_code, 400)
+        self.assertEqual(self.bubble(page, line)["translation"], "old revised!!")
+        self.ok("POST", url, json={"op": "update", "id": line, "fields": {"fontSize": 50}})
 
     def test_making_final_names_the_wording_and_an_unsaved_one_is_refused(self):
         _summary, (line,) = self.chapter([[("行くぞ", "我们走吧！", "machine")]])
@@ -285,7 +303,7 @@ class SafetyTest(unittest.TestCase):
         old_base = line[second]["base"]
         # Another window rewrites page two.
         self.ok("POST", f"/api/session/pages/{self.pages[1]}/edit",
-                json={"op": "update", "id": second, "fields": {"translation": "外部新稿"}})
+                json={"op": "update", "id": second, "fields": {"translation": "外部新稿"}, "expect": {"translation": "二"}})
         review = self.ok("POST", "/api/review/save", json={"id": first, "base": line[first]["base"], "text": "一"})
         fresh = next(row for row in review["lines"] if row["id"] == second)
         self.assertEqual(fresh["target"], "外部新稿", "the newer text is shown with its own base")
@@ -357,9 +375,9 @@ class SafetyTest(unittest.TestCase):
         finder = FakeFinder(delay=0.3)
         with mock.patch.object(auto_dialogue, "shared_finder", return_value=finder), \
                 mock.patch.object(auto_dialogue, "missing_models", return_value=[]):
-            self.ok("POST", "/api/session/scan", json={"pages": pages[:2]})
+            started = self.ok("POST", "/api/session/scan", json={"pages": pages[:2]})
             time.sleep(0.1)
-            self.assertTrue(self.ok("POST", "/api/session/scan/stop")["cancelled"])
+            self.assertTrue(self.ok("POST", "/api/session/scan/stop", json={"token": started["scan"]["token"]})["cancelled"])
             later = self.ok("POST", "/api/session/scan", json={"pages": [pages[2]]})
             self.assertTrue(later["queued"])
             self.assertIn("结束后自动开始", later["message"])
@@ -382,6 +400,34 @@ class SafetyTest(unittest.TestCase):
             state = self.ok("GET", "/api/session/scan")
         self.assertNotIn("已停止", state["message"], "A's stop is not reported in B")
         self.assertEqual([b["source"] for b in self.ok("GET", f"/api/session/pages/{b_page}")["bubbles"]], ["テスト"])
+
+    # -- 6. a stop stops only the run it means
+
+    def test_a_stop_stops_only_the_run_of_its_opening_and_token(self):
+        a, _ = self.chapter([[]], "A")
+        b, _ = self.chapter([[], [], []], "B")
+        pages = [p["id"] for p in b["pages"]]
+        finder = FakeFinder(delay=0.4)
+        with mock.patch.object(auto_dialogue, "shared_finder", return_value=finder), \
+                mock.patch.object(auto_dialogue, "missing_models", return_value=[]):
+            # Nothing running: a stop made in an earlier opening is still refused, not "done".
+            self.assertEqual(self.api("POST", "/api/session/scan/stop", a["openId"], json={}).status_code, 409)
+            self.assertEqual(self.api("POST", "/api/translate/stop", a["openId"], json={}).status_code, 409)
+            first = self.ok("POST", "/api/session/scan", json={"pages": pages[:1]})["scan"]["token"]
+            self.settle_scan()
+            second = self.ok("POST", "/api/session/scan", json={"pages": pages})["scan"]["token"]
+            self.assertNotEqual(first, second)
+            time.sleep(0.1)
+            # A late stop from chapter A, one with no run named, one meant for B's earlier run.
+            for opening, body, status in ((a["openId"], {"token": second}, 409), (b["openId"], {}, 400),
+                                          (b["openId"], {"token": first}, 409), ("", {"token": second}, 409)):
+                refused = self.api("POST", "/api/session/scan/stop", opening, json=body)
+                self.assertEqual(refused.status_code, status, (body, refused.text))
+                self.assertFalse(self.ok("GET", "/api/session/scan")["cancelled"])
+            # The stop B's page makes for the run it sees stops it.
+            self.assertTrue(self.ok("POST", "/api/session/scan/stop", b["openId"], json={"token": second})["cancelled"])
+            self.settle_scan()
+        self.assertLess(finder.calls, 1 + len(pages))
 
     def test_importing_a_series_searches_the_chapter_it_opens_on(self):
         series = self.root / f"作品-{time.monotonic_ns()}"

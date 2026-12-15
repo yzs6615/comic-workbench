@@ -18,7 +18,7 @@ import secret_store
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
-from server.tests.support import PageClient
+from server.tests.support import PageClient, update
 
 TOKEN = "translate-token-789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -274,7 +274,7 @@ class TranslateTest(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(started))
         # The desktop window greyed itself out; here edits, undo and a second run wait.
         edit = self.api("POST", f"/api/session/pages/{self.pages[0]}/edit",
-                        json={"op": "update", "id": ids[0][0], "fields": {"translation": "手写"}})
+                        json=update(self.client, self.pages[0], ids[0][0], {"translation": "手写"}, AUTH))
         self.assertEqual(edit.status_code, 409)
         self.assertIn("正在翻译", edit.json()["detail"])
         self.assertEqual(self.api("POST", "/api/session/undo").status_code, 409)
@@ -292,7 +292,7 @@ class TranslateTest(unittest.TestCase):
         self.assertEqual(running["batchIds"], ids[0])
         self.assertGreater(running["batchStarted"], 0)
         self.assertLessEqual(running["runStarted"], running["batchStarted"])
-        stopping = self.ok("POST", "/api/translate/stop")
+        stopping = self.ok("POST", "/api/translate/stop", json={"token": running["token"]})
         self.assertIn("正在停止", stopping["message"])
         state = self.wait()
         self.assertTrue(state["stopped"])
@@ -309,7 +309,7 @@ class TranslateTest(unittest.TestCase):
         self.assertEqual(self.ok("GET", "/api/translate/history")["runs"][0]["status"], "partial")
         # Edits work again once it has ended.
         self.ok("POST", f"/api/session/pages/{self.pages[0]}/edit",
-                json={"op": "update", "id": ids[0][0], "fields": {"translation": "手写"}})
+                json=update(self.client, self.pages[0], ids[0][0], {"translation": "手写"}, AUTH))
 
     def test_accepting_every_suggestion_corrects_doubted_sources_as_the_run_ends(self):
         self.server.check = {"quote": "大丈天", "fix": "大丈夫", "reason": "「天」与「夫」形近。"}

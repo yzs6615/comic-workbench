@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { ModelService } from '../editor/ModelService';
 import { api } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import { SHORTCUTS } from '../lib/shortcuts';
 import type { ReviewMode, SettingsSection, TranslateDefaults } from '../lib/types';
 import { useWorkbench } from '../store';
@@ -135,8 +136,8 @@ export function SettingsRoom() {
     else void wb.savePrefs({ reviewMode: mode });
   };
 
-  const save = async () => {
-    if (!form) return;
+  const save = async (): Promise<boolean> => {
+    if (!form) return false;
     setSaving(true);
     setInvalid(null);
     try {
@@ -159,6 +160,9 @@ export function SettingsRoom() {
       setSaving(false);
     }
   };
+
+  // Closing the window with changed settings asks like any other unsaved change.
+  useUnsaved(dirty, { save, discard: () => wb.setSettings(null), describe: '翻译设置改过了，还没有保存。' });
 
   const forgetKey = async () => {
     if (!defaults) return;

@@ -11,6 +11,7 @@ import type {
 } from '../lib/types';
 import { STATUS_HINTS, STATUS_LABELS } from '../lib/types';
 import { useWorkbench } from '../store';
+import { Drafts, type DraftIo } from './drafts';
 import { neighbourLine, nextPlace } from './geometry';
 
 export type Mode = 'normal' | 'cut' | 'delete';
@@ -263,6 +264,19 @@ function useEditorState() {
   // Leaving the chapter or closing the window waits for the edits already on their way.
   useEffect(() => registerPending({ flush: () => queue.current.then(() => true, () => true), dirty: () => false }), []);
 
+  // The words typed into the right panel, line by line, for this opening (editor/drafts.ts): they
+  // outlive the fields that show them, so choosing another line or page never loses them.
+  const draftIo = useRef<DraftIo>({ edit: () => Promise.resolve(null), beacon: () => undefined, lost: () => undefined });
+  draftIo.current = {
+    edit: (op, body, options) => edit(op, body, options),
+    beacon: (page, body) =>
+      void api('POST', `/api/session/pages/${page}/edit`, body, { keepalive: true }).catch(() => undefined),
+    lost: (words) => toast(`这句对白已经不存在，没有保存的文字没能写入：「${words}」。可以复制到新的对白里。`, 'error'),
+  };
+  const draftsRef = useRef<Drafts | null>(null);
+  if (!draftsRef.current) draftsRef.current = new Drafts(draftIo);
+  const drafts = draftsRef.current;
+
   useEffect(() => {
     void refreshState();
     void loadPage(pageId, null);
@@ -405,6 +419,33 @@ function useEditorState() {
     },
     [goToPage],
   );
+
+  // Leaving the work waits for the typed words; one that cannot be saved is asked about by line.
+  const goLine = useRef(goToLine);
+  goLine.current = goToLine;
+  useEffect(() => registerPending({
+    flush: () => drafts.flushAll(),
+    retry: () => drafts.retryAll(),
+    // Only a refused change needs the user: words on their way are saved by flush, or sent by the
+    // beacon when the tab goes away, so a quick close of the tab after typing does not ask.
+    dirty: () => drafts.unsaved().some((line) => line.refusal !== null),
+    discard: () => drafts.discardAll(),
+    beacon: () => drafts.beacon(),
+    describe: () => {
+      const items = drafts.unsaved().filter((line) => line.refusal !== null);
+      const order = live.current.session.pages.map((p) => p.id);
+      const where = [...new Set(items.map((i) => order.indexOf(i.page) + 1))].filter((n) => n > 0)
+        .sort((a, b) => a - b).map((n) => `第 ${n} 页`).join('、');
+      const elsewhere = items.some((i) => i.refusal?.theirs);
+      const reason = items.find((i) => i.refusal?.message && !i.refusal.theirs)?.refusal?.message;
+      return `${where || '本章'}有 ${items.length} 句对白的修改还没有保存`
+        + (elsewhere ? '：这句在别处改过了，要先选用哪一版。' : reason ? `：${reason.replace(/。$/, '')}。` : '。');
+    },
+    focus: () => {
+      const first = drafts.unsaved().find((line) => line.refusal !== null) ?? drafts.unsaved()[0];
+      if (first) void goLine.current(first.page, first.id, true);
+    },
+  }), [drafts]);
 
   /** step_page / wheel_page: the next or previous page, with the boundary said out loud. */
   const stepPage = useCallback(
@@ -797,8 +838,12 @@ function useEditorState() {
    *  that wording, never an older saved one. */
   const confirmNext = useCallback(
     async (flush?: () => Promise<boolean>, text?: string) => {
-      // From the canvas (no field of its own): everything typed anywhere is saved first.
-      if (!(await (flush ?? flushAll)())) {
+      // From the canvas (no field of its own): everything typed is saved first; the line being
+      // made final must be saved (a refused change of another line stays where it is).
+      const here = live.current;
+      const own = here.pageId !== null && here.selectedId !== null ? drafts.flushLine(here.pageId, here.selectedId) : Promise.resolve(true);
+      const saved = flush ? await flush() : (await Promise.all([own, flushAll()]))[0];
+      if (!saved) {
         say('这句的新译文没能保存，所以没有定稿，也没有跳到下一句。按提示改好后再按 Ctrl+Enter。', 'warn', 12000);
         setFocusRequest({ field: 'translation', stamp: Date.now() });
         return;
@@ -813,7 +858,8 @@ function useEditorState() {
           return;
         }
         if (bubble && bubble.state !== 'confirmed') {
-          const result = await edit('confirm', text === undefined ? { id } : { id, text });
+          // Names the wording made final: the one in the field, else the one the canvas shows.
+          const result = await edit('confirm', { id, text: text ?? bubble.translation });
           if (!result || !result.confirmed) {
             if (!result) setFocusRequest({ field: 'translation', stamp: Date.now() });
             return;
@@ -831,7 +877,7 @@ function useEditorState() {
       const left = live.current.lines.lines.filter(([, , final]) => !final).length;
       say(confirmedNow ? `已定稿。还有 ${left} 句没定稿，Ctrl+Z 可撤回刚才的定稿。` : `还有 ${left} 句没定稿。`);
     },
-    [edit, goToLine, say],
+    [drafts, edit, goToLine, say],
   );
 
   const confirmPage = useCallback(() => void edit('confirmPage', { id: live.current.selectedId }), [edit]);
@@ -965,11 +1011,12 @@ function useEditorState() {
 
   const stopScan = useCallback(async () => {
     try {
-      setScan(await api('POST', '/api/session/scan/stop'));
+      // The stop names the run it means: a late one never stops a newer run (server/runs.py).
+      setScan(await api('POST', '/api/session/scan/stop', { token: wb.scan.token }));
     } catch (error) {
       fail(error);
     }
-  }, [fail, setScan]);
+  }, [fail, setScan, wb.scan.token]);
 
   // -- translating
 
@@ -1144,11 +1191,11 @@ function useEditorState() {
 
   const stopTranslation = useCallback(async () => {
     try {
-      setTranslate(await api('POST', '/api/translate/stop'));
+      setTranslate(await api('POST', '/api/translate/stop', { token: wb.translate.token }));
     } catch (error) {
       fail(error);
     }
-  }, [fail, setTranslate]);
+  }, [fail, setTranslate, wb.translate.token]);
 
   // -- 整章校对
 
@@ -1385,10 +1432,19 @@ function useEditorState() {
 
   const confirmAs = useCallback(
     async (target: { pageId: number; id: number }, language: string) => {
-      const result = await post(`/api/session/pages/${target.pageId}/edit`, { op: 'confirmAs', id: target.id, language });
+      // What is typed in the line is saved first; then the request names the wording made final.
+      if (!(await drafts.flushLine(target.pageId, target.id))) {
+        say('这句的新译文没能保存，所以没有定稿。按提示改好后再试。', 'warn', 12000);
+        return;
+      }
+      const shown = live.current.detail?.page.id === target.pageId
+        ? live.current.detail.bubbles.find((b) => b.id === target.id)?.translation : undefined;
+      const text = drafts.saved(target.pageId, target.id)?.translation ?? shown;
+      if (text === undefined) return say('找不到这句对白，请重新选中后再试。');
+      const result = await post(`/api/session/pages/${target.pageId}/edit`, { op: 'confirmAs', id: target.id, language, text });
       if (result) setConfirmAsFor(null);
     },
-    [post],
+    [drafts, post, say],
   );
 
   /** fallback_ink: a generated lettering layer back to local lettering. */
@@ -1411,7 +1467,7 @@ function useEditorState() {
   return {
     confirmAsFor, setConfirmAsFor, openConfirmAs, confirmAs, localInk, markChecked,
     preparing, setPreparing, openPrepare, pageOcr, setPageOcr, openPageOcr, ocrPage, addOcrLines, switchVersion,
-    ocrTag, applyEdit: applyResponse, api, openId,
+    ocrTag, applyEdit: applyResponse, api, openId, drafts,
     session, pageIds, pageId, detail, selectedId, selected, lines, undo, clipboard, mode, draw, peek, original,
     zoom, menu, working, focusRequest, helpOpen, renaming, ocrResult, refindAsk, ocrLanguage, canvas, copiedText,
     translating, historyOpen, setTranslating, setHistoryOpen, openTranslation, retranslateSelected, stopTranslation,

@@ -12,6 +12,7 @@ import secrets
 from urllib.parse import parse_qs
 
 import json
+import re
 
 from .core import EXPECTED_OPEN, MISSING_OPEN
 
@@ -20,14 +21,17 @@ from .core import EXPECTED_OPEN, MISSING_OPEN
 # Opening, creating and closing chapters, preferences, the shelf and the reader name no opening.
 _CHAPTER_WRITES = ("/api/session/", "/api/review/", "/api/roles/", "/api/sizes", "/api/writing/",
                    "/api/prepare/", "/api/translate/plan", "/api/translate/start", "/api/translate/stop",
-                   "/api/export/start", "/api/notes")
+                   "/api/export/start", "/api/export/file", "/api/notes")
+# Closing checks its opening itself (nothing to name when nothing is open: app.close_session).
 _OPENING_FREE = ("/api/session/close",)
+# 加入当前工程 puts the chapter open now on a shelf: it names that chapter's opening too.
+_SHELF_CURRENT = re.compile(r"/api/shelf/books/\d+/current")
 
 
 def needs_open(method: str, path: str) -> bool:
     if method in ("GET", "HEAD", "OPTIONS") or path in _OPENING_FREE:
         return False
-    return path.startswith(_CHAPTER_WRITES)
+    return path.startswith(_CHAPTER_WRITES) or bool(_SHELF_CURRENT.fullmatch(path))
 
 
 def new_token() -> str:

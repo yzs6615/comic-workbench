@@ -12,6 +12,7 @@ import { Icon } from '../components/Icon';
 import { InkSwitch } from '../components/InkSwitch';
 import { PaperFold } from '../components/PaperFold';
 import { ApiError, assetUrl } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import type { CropMargins, CropSuggestion, EditResponse, OcrCandidate, PageOcrFound, PrepareProgress } from '../lib/types';
 import { useWorkbench } from '../store';
 import { useEditor } from './EditorContext';
@@ -184,6 +185,7 @@ function PrepareBody() {
   }, [running !== null]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const close = () => ed.setPreparing(null);
+  const run = useRef('');
 
   const cancel = () => {
     if (!running) {
@@ -192,15 +194,18 @@ function PrepareBody() {
     }
     setRunning((r) => (r ? { ...r, cancelling: true } : r));
     setNote({ text: '正在取消…' });
-    void api('POST', '/api/prepare/cancel').catch(() => undefined);
+    // Names this processing: a late 取消 never stops another one (server/runs.py).
+    void api('POST', '/api/prepare/cancel', { token: run.current }).catch(() => undefined);
   };
 
   const apply = async () => {
     if (!changed || running) return;
+    run.current = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     setRunning({ running: true, scale, done: 0, total: 0 });
     setNote(scale === 2 ? { text: '正在本机运行两倍超分…' } : { text: '正在保存处理版…' });
     try {
-      const result = await api<EditResponse>('POST', `/api/session/pages/${pageId}/prepare`, { version, margins: m, scale });
+      const result = await api<EditResponse>('POST', `/api/session/pages/${pageId}/prepare`,
+        { version, margins: m, scale, run: run.current });
       ed.applyEdit(result);
       if (alive.current) close();
     } catch (error) {
@@ -417,12 +422,24 @@ function OcrBody({ found }: { found: PageOcrFound }) {
     setItems((all) => ({ ...all, [id]: { ...c, checked: !c.checked } }));
   };
 
-  const add = async () => {
-    if (!chosen.length || saving) return;
+  const add = async (): Promise<boolean> => {
+    if (!chosen.length || saving) return false;
     setSaving(true);
     const ok = await ed.addOcrLines(found, chosen.map((c) => ({ points: c.points, text: c.text.trim() })));
     if (!ok) setSaving(false);
+    return ok;
   };
+
+  // The chosen lines (with their corrections, ticks and order) are work: leaving asks about them too.
+  useUnsaved(chosen.length > 0, {
+    save: add,
+    discard: close,
+    focus: () => {
+      setAsking(false);
+      list.current?.focus();
+    },
+    describe: `本页识别出的 ${chosen.length} 条对白还没有加入。`,
+  });
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

@@ -8,6 +8,7 @@ interface PyApi {
   minimize(): Promise<void>;
   toggle_maximize(): Promise<boolean>;
   close(): Promise<void>;
+  close_heard?(): Promise<void>;
   start_drag(): Promise<boolean>;
   start_resize(edge: string): Promise<boolean>;
   set_theme(theme: Theme): Promise<void>;
@@ -48,7 +49,12 @@ export const closeAsked = new Emitter<void>();
 window.__cwShell = {
   windowState: (state) => windowState.emit(state === 'maximized' ? 'maximized' : 'normal'),
   dropped: (paths) => droppedPaths.emit(paths),
-  closeRequested: () => closeAsked.emit(undefined),
+  // Answered at once (the shell then never closes the window on its own: pressing × again only asks
+  // again), then settled: saved and closed, or kept open if the user chooses to stay.
+  closeRequested: () => {
+    void Promise.resolve(py?.close_heard?.()).catch(() => undefined);
+    closeAsked.emit(undefined);
+  },
 };
 
 let py: PyApi | null = window.pywebview?.api ?? null;

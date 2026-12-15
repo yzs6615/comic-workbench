@@ -17,7 +17,7 @@ import home_view
 import translation_provider
 from server.app import AppContext, create_app
 from server.prefs import Folders
-from server.tests.support import PageClient
+from server.tests.support import PageClient, update
 
 TOKEN = "typeset-token-789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -218,7 +218,7 @@ class TypesetTest(unittest.TestCase):
         self.assertEqual(len(fresh), 2)
         for bubble_id in fresh:
             self.ok("POST", f"/api/session/pages/{self.page}/edit",
-                    json={"op": "update", "id": bubble_id, "fields": {"translation": "好久不见"}})
+                    json=update(self.client, self.page, bubble_id, {"translation": "好久不见"}, AUTH))
         before = {b.id: b for b in self.bubbles()}
         hand = [b.id for b in before.values() if b.translation.strip() and b.font_source == "manual"]
 

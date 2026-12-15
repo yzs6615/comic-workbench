@@ -254,6 +254,8 @@ export interface ScanState {
   cancelled?: boolean;
   error?: string;
   queued?: number;
+  /** Which run this is: a stop names it (server/runs.py). */
+  token?: number;
 }
 
 /** server/translate.py: a running or finished translation (open_translation's job). */
@@ -692,7 +694,7 @@ export interface EffectsView {
 export interface CropMargins { left: number; top: number; right: number; bottom: number }
 export interface CropSuggestion extends CropMargins { found: boolean; error: string }
 export interface PrepareProgress {
-  running: boolean; pageId?: number; scale?: number; done?: number; total?: number; cancelling?: boolean;
+  running: boolean; pageId?: number; scale?: number; done?: number; total?: number; cancelling?: boolean; run?: string;
 }
 
 /** ocr_review: one line Windows OCR read on the page; blocked when it lies over an existing region. */

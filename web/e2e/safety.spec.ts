@@ -3,11 +3,11 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import path from 'node:path';
 import { DATA } from './global-setup';
-import { api, apiResponse, openWorkbench } from './helpers';
+import { api, apiResponse, openWorkbench, updateLine } from './helpers';
 
 const RAW = path.join(DATA, 'raw', '灯下的修锁铺', '第01话 开张');
 
-interface Bubble { id: number; translation: string; state: string; font: { size: number } }
+interface Bubble { id: number; source: string; translation: string; state: string; font: { size: number } }
 interface Detail { page: { id: number }; bubbles: Bubble[] }
 interface Session { path: string; pages: { id: number }[] }
 
@@ -257,8 +257,7 @@ test('a line changed in another window is not overwritten: both versions, and th
   await page.keyboard.type('！');
   await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
   // Another window of the same chapter rewrites the line.
-  await api('POST', `/api/session/pages/${(await detail()).page.id}/edit`,
-    { op: 'update', id: one.id, fields: { translation: 'OTHER NEW' } });
+  await updateLine((await detail()).page.id, one.id, { translation: 'OTHER NEW' });
   await page.keyboard.type('？');
   const note = page.locator('.conflict-note');
   await expect(note).toBeVisible();
@@ -280,13 +279,260 @@ test('a line changed in another window is not overwritten: both versions, and th
   await page.keyboard.type('!');
   await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('OTHER NEW!');
   // Changed elsewhere again; 保留我的 saves the typed text over it, knowingly.
-  await api('POST', `/api/session/pages/${(await detail()).page.id}/edit`,
-    { op: 'update', id: one.id, fields: { translation: 'THIRD' } });
+  await updateLine((await detail()).page.id, one.id, { translation: 'THIRD' });
   await page.keyboard.type('!');
   await expect(note).toContainText('「THIRD」');
   await note.getByRole('button', { name: '保留我的' }).click();
   await expect(note).toBeHidden();
   await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('OTHER NEW!!');
+});
+
+/** The practice chapter with a blank page after it, line 1 the setup of line 2 (secret 结束). */
+async function twoPages(page: Page) {
+  await api('PUT', '/api/prefs', {
+    theme: 'light', largeText: false, autoFind: false, tint: true, foldRoles: false,
+    foldLettering: false, railOpen: true, inspectorOpen: true, reviewMode: 'anomalies',
+  });
+  await api('POST', '/api/projects/practice');
+  const started = await api<{ id: string }>('POST', '/api/import/run', { paths: [path.join(RAW, '001.png')], intoCurrent: true });
+  await job(started.id);
+  await foreshadow();
+  await openWorkbench(page);
+  await page.locator('.cv-page').waitFor();
+  return (await detail()).bubbles;
+}
+
+test('a refused change stays with its line through another line, another page and a folded panel', async ({ page }) => {
+  const [one, two] = await twoPages(page);
+  const field = page.locator('#f-translation');
+  const row = (id: number) => page.locator(`.insp-list .ln[data-id="${id}"]`);
+  await row(one.id).click();
+  await field.focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('结束');
+  const note = page.locator('.refused-note');
+  await expect(note).toContainText('谜底「结束」');
+  const typed = `${one.translation}结束`;
+  // Another line, chosen in the list: the refused words wait with line 1, marked.
+  await row(two.id).click();
+  await expect(field).toHaveValue(two.translation);
+  await expect(note).toHaveCount(0);
+  await expect(row(one.id).locator('.ln-mark')).toHaveText('未保存');
+  await row(one.id).click();
+  await expect(field).toHaveValue(typed);
+  await expect(note).toContainText('谜底「结束」');
+  // Another page and back.
+  await page.getByRole('button', { name: '下一页（→）' }).click();
+  await expect(page.locator('.cap-odometer b')).toHaveText('02');
+  await page.getByRole('button', { name: '上一页（←）' }).click();
+  await expect(page.locator('.cap-odometer b')).toHaveText('01');
+  await row(one.id).click();
+  await expect(field).toHaveValue(typed);
+  // The panel folded away and opened again.
+  await page.getByRole('button', { name: '收起对白栏' }).click();
+  await expect(field).toHaveCount(0);
+  await page.getByRole('button', { name: '展开对白栏' }).click();
+  await row(one.id).click();
+  await expect(field).toHaveValue(typed);
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+  // Leaving names where it is; 继续修改 goes back to that line, the cursor in 译文.
+  await row(two.id).click();
+  await page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' }).click();
+  const ask = page.getByRole('dialog', { name: '有一处修改没有保存' });
+  await expect(ask).toContainText('第 1 页有 1 句对白的修改还没有保存');
+  await expect(ask).toContainText('谜底「结束」');
+  await ask.getByRole('button', { name: '继续修改' }).click();
+  await expect(ask).toBeHidden();
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(one.id));
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue(typed);
+  await api('PUT', '/api/prefs', { inspectorOpen: true });
+});
+
+test('a refusal that answers after another line was chosen is kept with its own line', async ({ page }) => {
+  const [one, two] = await twoPages(page);
+  const field = page.locator('#f-translation');
+  const row = (id: number) => page.locator(`.insp-list .ln[data-id="${id}"]`);
+  await row(one.id).click();
+  let release!: () => void;
+  const late = new Promise<void>((resolve) => { release = resolve; });
+  let held = 0;
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    if (!translationSave(route)) return route.continue();
+    held += 1;
+    const response = await route.fetch();
+    await late;
+    await route.fulfill({ response });
+  });
+  await field.focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('结束');
+  await expect.poll(() => held).toBe(1);
+  await row(two.id).click();
+  await expect(field).toHaveValue(two.translation);
+  release();
+  await expect(row(one.id).locator('.ln-mark')).toHaveText('未保存');
+  await expect(page.locator('.refused-note')).toHaveCount(0);
+  await row(one.id).click();
+  await expect(field).toHaveValue(`${one.translation}结束`);
+  await expect(page.locator('.refused-note')).toContainText('谜底「结束」');
+  await page.unroute('**/api/session/pages/*/edit');
+  expect(held).toBe(1);
+});
+
+test('closing the window from 整章校对 asks about its draft: stay, give up, or save and close', async ({ page }) => {
+  // Stands in for the desktop shell: the window's close is only counted.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __closed: number; pywebview: unknown };
+    w.__closed = 0;
+    const api = new Proxy({}, {
+      get: (_target, name) => {
+        if (name === 'then') return undefined;
+        return async () => {
+          if (name === 'close') w.__closed += 1;
+          if (name === 'info') return { platform: 'win32', maximized: false, nativeFrame: true };
+          if (name === 'pick_images' || name === 'pick_projects') return [];
+          if (name === 'read_clipboard') return '';
+          if (name === 'toggle_maximize' || name === 'start_drag' || name === 'start_resize') return false;
+          return null;
+        };
+      },
+    });
+    w.pywebview = { api };
+  });
+  await practice(page);
+  const closed = () => page.evaluate(() => (window as unknown as { __closed: number }).__closed);
+  const words = async () => (await detail()).bubbles.map((b) => b.translation);
+  const before = await words();
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('整章校对');
+  await page.keyboard.press('Enter');
+  const room = page.getByRole('dialog', { name: '整章校对' });
+  await expect(room).toBeVisible();
+  const main = room.getByLabel(/^(译图|铺垫)译文$/);
+  await main.fill('校对里改过的译文');
+  const ask = page.getByRole('dialog', { name: '有一处修改没有保存' });
+  const closeAsked = () => page.evaluate(() => window.__cwShell!.closeRequested());
+  // 继续修改: the room stays, with the draft and the cursor in it; the window is not closed.
+  await closeAsked();
+  await expect(ask).toContainText('整章校对里改过的内容还没有保存');
+  await ask.getByRole('button', { name: '继续修改' }).click();
+  await expect(ask).toBeHidden();
+  await expect(room).toBeVisible();
+  await expect(main).toHaveValue('校对里改过的译文');
+  await expect(main).toBeFocused();
+  expect(await closed()).toBe(0);
+  expect(await words()).toEqual(before);
+  // 放弃修改并离开: closed without it.
+  await closeAsked();
+  await ask.getByRole('button', { name: '放弃修改并离开' }).click();
+  await expect.poll(closed).toBe(1);
+  expect(await words()).toEqual(before);
+  // 重试保存: this room's 保存, then closed.
+  await main.fill('校对里改过的译文');
+  await closeAsked();
+  await ask.getByRole('button', { name: '重试保存' }).click();
+  await expect.poll(closed).toBe(2);
+  expect(await words()).toContain('校对里改过的译文');
+});
+
+test('a recognised source does not replace one changed elsewhere meanwhile: both shown, the choice', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  // Recognition is stood in for: it read 'OCR replacement' while the line still held its old source.
+  await page.route('**/api/ocr/languages', (route) => route.fulfill({ json: { languages: [{ tag: 'ja', name: '日本語' }] } }));
+  await page.route('**/recognize', (route) => route.fulfill({ json: { text: 'OCR replacement', current: one.source } }));
+  const source = async () => (await detail()).bubbles[0].source;
+  const recognise = async () => {
+    await page.getByRole('button', { name: '识别选区…' }).click();
+    const language = page.getByRole('dialog', { name: '用 Windows 文字识别' });
+    const result = page.getByRole('dialog', { name: '识别出的原文' });
+    await expect(language.or(result)).toBeVisible();
+    if (await language.isVisible()) await language.getByRole('button', { name: '识别', exact: true }).click();
+    await expect(result).toBeVisible();
+    return result;
+  };
+  let sheet = await recognise();
+  await updateLine(d.page.id, one.id, { source: 'Fresh from other' });
+  await sheet.getByRole('button', { name: '替换原文' }).click();
+  await expect(sheet).toContainText('别处的原文「Fresh from other」');
+  await expect(sheet.getByRole('button', { name: '仍然替换' })).toBeVisible();
+  expect(await source()).toBe('Fresh from other');
+  // 保留现在的原文: nothing replaced.
+  await sheet.getByRole('button', { name: '保留现在的原文' }).click();
+  await expect(sheet).toBeHidden();
+  expect(await source()).toBe('Fresh from other');
+  // Again; 仍然替换 replaces it, knowingly.
+  sheet = await recognise();
+  await sheet.getByRole('button', { name: '替换原文' }).click();
+  await expect(sheet).toContainText('别处的原文「Fresh from other」');
+  await sheet.getByRole('button', { name: '仍然替换' }).click();
+  await expect(sheet).toBeHidden();
+  await expect.poll(source).toBe('OCR replacement');
+});
+
+test('taking the other version leaves nothing unsaved: leaving does not ask', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  const field = page.locator('#f-translation');
+  await field.focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
+  await updateLine(d.page.id, one.id, { translation: 'OTHER_1' });
+  await page.keyboard.type('DRAFT_1');
+  const note = page.locator('.conflict-note');
+  await expect(note).toContainText('「OTHER_1」');
+  await note.getByRole('button', { name: '改用这一版' }).click();
+  await expect(field).toHaveValue('OTHER_1');
+  // Another line and back: the newer text.
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await expect(field).toHaveValue('OTHER_1');
+  await expect(page.locator(`.insp-list .ln[data-id="${one.id}"]`)).not.toContainText('未保存');
+  expect((await detail()).bubbles[0].translation).toBe('OTHER_1');
+  // Nothing typed since: straight home, no question.
+  await page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' }).click();
+  await expect(page.getByRole('button', { name: '试用示例' }).first()).toBeVisible();
+  await expect(page.getByRole('dialog', { name: '有一处修改没有保存' })).toHaveCount(0);
+});
+
+test('a project dropped on the window is a way out: it asks about a refused change, and waits while a sheet is open', async ({ page }) => {
+  await practice(page);
+  await foreshadow();
+  const first = await session();
+  const [one] = (await detail()).bubbles;
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('结束');
+  await expect(page.locator('.refused-note')).toBeVisible();
+  const other = path.join(DATA, 'projects', '修锁铺的一天.comicproj');
+  const drop = () => page.evaluate((p) => window.__cwShell?.dropped([p]), other);
+  // A sheet open (the palette): the drop waits, nothing is imported, the draft stays.
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('.palette, [role="dialog"]').first()).toBeVisible();
+  await drop();
+  await expect(page.locator('.toast').filter({ hasText: '先完成或关闭当前打开的面板' }).first()).toBeVisible();
+  expect((await session()).path).toBe(first.path);
+  await page.keyboard.press('Escape');
+  // Dropped onto the editor, it would open another chapter: asked first, by line.
+  await drop();
+  const ask = page.getByRole('dialog', { name: '有一处修改没有保存' });
+  await expect(ask).toBeVisible();
+  await expect(ask).toContainText('第 1 页有 1 句');
+  await ask.getByRole('button', { name: '继续修改' }).click();
+  await expect(ask).toBeHidden();
+  expect((await session()).path).toBe(first.path);
+  await expect(page.locator('#f-translation')).toHaveValue(`${one.translation}结束`);
+  await expect(page.locator('#f-translation')).toBeFocused();
+  // Only 放弃修改并离开 lets the drop open the other chapter.
+  await drop();
+  await ask.getByRole('button', { name: '放弃修改并离开' }).click();
+  await expect.poll(async () => (await session()).path).toContain('修锁铺的一天');
+  await api('POST', '/api/projects/open', { path: first.path });
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
 });
 
 test('a write to the chapter that names no opening is refused', async () => {

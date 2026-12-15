@@ -8,6 +8,7 @@ import { CopyMorph } from '../components/CopyMorph';
 import { Icon } from '../components/Icon';
 import { PaperFold } from '../components/PaperFold';
 import { ApiError, assetUrl, sleep } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type { Point, RoleAnswer, RoleChoice, RoleConfirmed, RoleView } from '../lib/types';
 import { useWorkbench } from '../store';
@@ -40,6 +41,7 @@ export function RoleRoom() {
   const [saving, setSaving] = useState(false);
   const closed = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
 
   const leave = useCallback(
     (confirmed?: RoleConfirmed) => {
@@ -141,15 +143,17 @@ export function RoleRoom() {
     else if (next.message) setStatus({ text: next.message });
   }, []);
 
-  const confirm = async () => {
-    if (!changed || saving) return;
+  const confirm = async (): Promise<boolean> => {
+    if (!changed || saving) return false;
     setSaving(true);
     try {
       const done = await api<RoleConfirmed>('POST', '/api/roles/confirm', { choices: changes });
       leave(done);
+      return true;
     } catch (error) {
       setStatus({ text: error instanceof Error ? error.message : String(error), warn: true });
       setSaving(false);
+      return false;
     }
   };
 
@@ -157,6 +161,17 @@ export function RoleRoom() {
     if (changed) setSheet('leave');
     else leave();
   }, [changed, leave]);
+
+  // Role edits not yet confirmed: leaving the work asks about them like any other unsaved change.
+  useUnsaved(changed > 0, {
+    save: confirm,
+    discard: () => leave(),
+    focus: () => {
+      if (sheet === 'leave') setSheet(null);
+      if (sheet === null || sheet === 'leave') (detailRef.current?.querySelector('input') ?? listRef.current)?.focus();
+    },
+    describe: '看图校对里改过的说话人和听话人还没有保存。',
+  });
 
   // Esc leaves (asking first when something changed); Ctrl+Enter confirms; ↑/↓ in the list moves 0ms.
   useEffect(() => {
@@ -332,7 +347,7 @@ export function RoleRoom() {
           </div>
 
           {line && (
-            <div className="ro-detail">
+            <div ref={detailRef} className="ro-detail">
               <div className="ro-said">
                 <span className="ro-b num">B{line.id}</span>
                 <span className="ro-order">第 {line.order} 句</span>
@@ -727,6 +742,15 @@ function WorkBuddySheet({
   const [reply, setReply] = useState('');
   const [note, setNote] = useState<{ text: string; warn?: boolean } | null>(null);
   const [checking, setChecking] = useState(false);
+  const replyRef = useRef<HTMLTextAreaElement>(null);
+
+  // A pasted reply exists only here until it is checked: leaving the work asks about it too. Checking
+  // it only brings suggestions into the room (nothing is saved), so there is no 重试保存 for it.
+  useUnsaved(Boolean(reply.trim()), {
+    discard: onClose,
+    focus: () => replyRef.current?.focus(),
+    describe: '粘贴的 WorkBuddy 看图回复还没有核对。',
+  });
 
   useEffect(() => {
     api<{ prompt: string }>('GET', '/api/roles/prompt')
@@ -813,6 +837,7 @@ function WorkBuddySheet({
           </button>
         </div>
         <textarea
+          ref={replyRef}
           className="field ro-reply"
           value={reply}
           placeholder="粘贴 WorkBuddy 的完整 JSON 回复"

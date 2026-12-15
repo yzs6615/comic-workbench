@@ -9,6 +9,7 @@ import { LeafTabs } from '../components/LeafTabs';
 import { PaperFold } from '../components/PaperFold';
 import { ApiError, assetUrl } from '../lib/api';
 import { comboOf, keyedLast } from '../lib/hotkeys';
+import { useUnsaved } from '../lib/pending';
 import type { PageDetail, Point, ReviewData, ReviewDraft, ReviewLine } from '../lib/types';
 import { Layer } from './Canvas';
 import { useWorkbench } from '../store';
@@ -288,8 +289,8 @@ export function ReviewRoom() {
 
   // -- saving (ReviewDialog.save) and reloading (reload_current)
 
-  const save = async () => {
-    if (!form || !anchor || saving) return;
+  const save = async (): Promise<boolean> => {
+    if (!form || !anchor || saving) return false;
     const keyed = keyedLast();
     const index = rows.findIndex((r) => r.id === current);
     const following = rows[index + 1]?.id ?? null;
@@ -318,10 +319,12 @@ export function ReviewRoom() {
       load(following ?? anchor.id, result);
       setNotice(following ? '已保存，继续核对下一句。' : '已保存，已到列表末尾。');
       focusMain.current = true;
+      return true;
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       setNotice(text);
       setConflict(/变化|变更|刷新|重新载入/.test(text));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -376,6 +379,15 @@ export function ReviewRoom() {
         : '已同步最新基准并保留当前草稿，核对无误后可重新保存。',
     );
   };
+
+  // Leaving the work some other way (closing the window, the tab going away) asks about this draft
+  // like any other unsaved change: 继续修改, 重试保存 (this room's 保存), 放弃修改并离开.
+  useUnsaved(dirty, {
+    save,
+    discard: () => setFormState(baseline),
+    focus: () => mainRef.current?.focus(),
+    describe: '整章校对里改过的内容还没有保存。',
+  });
 
   // -- keys: Ctrl+Enter saves, Alt+↓/↑ changes line, Esc leaves (or answers the question)
 

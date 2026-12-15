@@ -1,226 +1,60 @@
 // The right panel: 本页对白, then for the chosen line 03 対白 · 04 角色 · 05 嵌字.
 // Fields save as typed (save_region), a moment after the last key, and at once on leaving the
 // field, changing line or page, or Ctrl+Enter. A field being typed in is never overwritten.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Eyebrow } from '../components/Chrome';
 import { Icon } from '../components/Icon';
 import { InkSwitch } from '../components/InkSwitch';
-import { api, ApiError } from '../lib/api';
+import { api } from '../lib/api';
 import { registerPending } from '../lib/pending';
 import type { BubbleData, FontMenu, StatusKey } from '../lib/types';
 import { STATUS_HINTS, STATUS_LABELS, STATUS_ORDER } from '../lib/types';
 import { useWorkbench } from '../store';
+import { FIELDS, NO_WORDS, type Field, type Words } from './drafts';
 import { useEditor } from './EditorContext';
 import { MenuButton, type MenuEntry } from './Menu';
 
-type Field = 'source' | 'translation' | 'speaker' | 'listener';
-const SAVE_DELAY = 320;
-
-type Job = { id: number; page: number; fields: Partial<Record<Field, string>> };
-/** A save of this line the server refused; ``theirs`` when it was because the line changed elsewhere. */
-export type Refusal = { id: number; theirs: Partial<Record<Field, string>> | null };
-const FIELDS: Field[] = ['source', 'translation', 'speaker', 'listener'];
-
-/** The fields being typed, saved a moment after the last key.
- *  Each save names the text it replaces (what this page last knew the line to hold), so a line
- *  changed meanwhile in another window is never overwritten: the save is refused and both versions
- *  are shown, for the user to choose. A refused save keeps the typed text in its field (``held``).
- *  It is sent again only when the user acts — types on, presses Ctrl+Enter, chooses 保留我的 or
- *  重试保存 — never by itself, and leaving the line or the chapter waits for it. */
+/** The fields of the chosen line. What is typed lives in the editor's drafts (editor/drafts.ts),
+ *  not in these fields: choosing another line, another page or folding the panel keeps it, and the
+ *  line shows it again when chosen again. Leaving the line or a field saves it at once. */
 function useDrafts(bubble: BubbleData | null) {
   const ed = useEditor();
-  // The editor changes with every reply: read it through a ref, so the save functions below stay
-  // the same functions and a re-render never starts a save by itself.
-  const edRef = useRef(ed);
-  edRef.current = ed;
-  const [draft, setDraft] = useState<Record<Field, string>>({ source: '', translation: '', speaker: '', listener: '' });
-  const [refusal, setRefusalState] = useState<Refusal | null>(null);
-  const refusalRef = useRef<Refusal | null>(null);
-  const setRefusal = useCallback((next: Refusal | null) => {
-    refusalRef.current = next;
-    setRefusalState(next);
-  }, []);
-  const pending = useRef<Job | null>(null);
-  const held = useRef<Job | null>(null);       // refused by the server, still on screen
-  // What the server holds for each line, as far as this page knows: what each save replaces.
-  const known = useRef(new Map<number, Record<Field, string>>());
-  const inFlight = useRef<Promise<boolean>>(Promise.resolve(true));
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const focused = useRef<Field | null>(null);
-  const shownId = useRef<number | null>(null);
+  const { drafts } = ed;
+  useSyncExternalStore(drafts.subscribe, drafts.version);
+  const page = ed.pageId;
+  const view = bubble && page !== null ? drafts.view(page, bubble) : null;
+  const id = bubble?.id ?? null;
 
-  const keep = useCallback((job: Job) => {
-    // Refused: keep it typed, together with anything typed since.
-    const newer = pending.current;
-    if (newer && newer.id === job.id) newer.fields = { ...job.fields, ...newer.fields };
-    held.current = newer && newer.id === job.id ? newer : job;
-  }, []);
-
-  const send = useCallback((job: Job): Promise<boolean> => {
-    const run = inFlight.current.then(async () => {
-      // A line whose change elsewhere is still to be settled is not sent again over it.
-      if (refusalRef.current?.id === job.id && refusalRef.current.theirs) {
-        keep(job);
-        return false;
-      }
-      const base = known.current.get(job.id);
-      const expect = base ? Object.fromEntries(Object.keys(job.fields).map((f) => [f, base[f as Field]])) : undefined;
-      let theirs: Refusal['theirs'] = null;
-      const response = await edRef.current.edit('update', { id: job.id, fields: job.fields, expect }, {
-        select: false,
-        pageId: job.page,
-        onError: (error) => {
-          if (!(error instanceof ApiError) || !error.conflict) return false;
-          theirs = error.conflict as Refusal['theirs'];
-          return true;
-        },
-      });
-      if (response) {
-        if (base) Object.assign(base, job.fields);
-        if (held.current?.id === job.id) held.current = null;
-        if (refusalRef.current?.id === job.id) setRefusal(null);
-        return true;
-      }
-      keep(job);
-      setRefusal({ id: job.id, theirs });
-      return false;
-    });
-    inFlight.current = run;
-    return run;
-  }, [keep, setRefusal]);
-
-  /** Save what is typed now, and wait for the saves on their way: false while a refused one stands. */
-  const flush = useCallback((): Promise<boolean> => {
-    clearTimeout(timer.current);
-    const job = pending.current;
-    pending.current = null;
-    if (!job || !Object.keys(job.fields).length) return inFlight.current.then((ok) => ok && held.current === null);
-    return send(job);
-  }, [send]);
-
-  /** Asked for (Ctrl+Enter, 重试保存): a refused change is sent once more as it is. */
-  const retry = useCallback((): Promise<boolean> => {
-    if (!pending.current && held.current) pending.current = held.current;
-    return flush();
-  }, [flush]);
-
-  /** 保留我的: the line changed elsewhere; save the typed text over it, knowingly. */
-  const keepMine = useCallback(() => {
-    const current = refusalRef.current;
-    if (!current?.theirs) return Promise.resolve(false);
-    const base = known.current.get(current.id);
-    if (base) Object.assign(base, current.theirs);
-    setRefusal(null);
-    return retry();
-  }, [retry, setRefusal]);
-
-  /** 改用这一版: drop what was typed in the fields changed elsewhere and show their text. */
-  const takeTheirs = useCallback(() => {
-    const current = refusalRef.current;
-    if (!current?.theirs) return;
-    const theirs = current.theirs;
-    const base = known.current.get(current.id);
-    if (base) Object.assign(base, theirs);
-    setRefusal(null);
-    const rest = (job: Job | null) => {
-      if (!job || job.id !== current.id) return job;
-      const fields = Object.fromEntries(Object.entries(job.fields).filter(([f]) => !(f in theirs)));
-      return Object.keys(fields).length ? { ...job, fields } : null;
-    };
-    held.current = rest(held.current);
-    pending.current = rest(pending.current);
-    if (shownId.current === current.id) setDraft((d) => ({ ...d, ...theirs }));
-    if (held.current) void retry();
-  }, [retry, setRefusal]);
-
-  // Take in the server's values for every field not being typed in; a field typed in keeps what
-  // the page last knew, so its save is checked against that.
+  // Leaving the line or the page saves what was typed in it (only then: not on every re-render).
   useEffect(() => {
-    if (!bubble) {
-      shownId.current = null;
-      setDraft({ source: '', translation: '', speaker: '', listener: '' });
-      return;
-    }
-    const next = { source: bubble.source, translation: bubble.translation, speaker: bubble.speaker, listener: bubble.listener };
-    const typed = (f: Field) =>
-      (pending.current?.id === bubble.id && f in pending.current.fields) || (held.current?.id === bubble.id && f in held.current.fields);
-    const fresh = shownId.current !== bubble.id;
-    const base = known.current.get(bubble.id);
-    if (!base) known.current.set(bubble.id, { ...next });
-    else FIELDS.forEach((f) => {
-      if (!typed(f) && (fresh || focused.current !== f)) base[f] = next[f];
-    });
-    if (fresh) {
-      shownId.current = bubble.id;
-      const kept = held.current?.id === bubble.id ? held.current.fields : {};
-      setDraft({ ...next, ...kept });
-      return;
-    }
-    setDraft((old) => {
-      const merged = { ...old };
-      FIELDS.forEach((f) => {
-        if (focused.current !== f && !typed(f)) merged[f] = next[f];
-      });
-      return merged;
-    });
-  }, [bubble]);
+    if (page === null || id === null) return;
+    return () => void drafts.flushLine(page, id);
+  }, [drafts, page, id]);
 
-  // Leaving the line or the page saves what was typed (only then: not on every re-render).
-  useEffect(() => () => void flush(), [bubble?.id, flush]);
-
-  // Leaving the chapter or closing the window waits for these fields; the page going away sends
-  // what is still waiting for its typing delay in a request that outlives the page.
-  useEffect(() => registerPending({
-    flush,
-    retry,
-    dirty: () => held.current !== null,
-    discard: () => {
-      clearTimeout(timer.current);
-      pending.current = null;
-      held.current = null;
-      setRefusal(null);
-    },
-    beacon: () => {
-      const job = pending.current;
-      if (!job || !Object.keys(job.fields).length) return;
-      clearTimeout(timer.current);
-      pending.current = null;
-      const base = known.current.get(job.id);
-      const expect = base ? Object.fromEntries(Object.keys(job.fields).map((f) => [f, base[f as Field]])) : undefined;
-      void edRef.current.api('POST', `/api/session/pages/${job.page}/edit`, { op: 'update', id: job.id, fields: job.fields, expect },
-        { keepalive: true }).catch(() => undefined);
-    },
-  }), [flush, retry, setRefusal]);
-
-  const change = (field: Field, value: string) => {
-    if (!bubble || ed.pageId === null) return;
-    setDraft((d) => ({ ...d, [field]: value }));
-    if (pending.current && pending.current.id !== bubble.id) void flush();
-    const base = pending.current ?? (held.current?.id === bubble.id ? held.current : null);
-    pending.current = { id: bubble.id, page: ed.pageId, fields: { ...(base?.fields ?? {}), [field]: value } };
-    clearTimeout(timer.current);
-    // Names are kept as typed and saved on leaving the field (finish_role_input).
-    if (field === 'source' || field === 'translation') timer.current = setTimeout(() => void flush(), SAVE_DELAY);
-  };
+  const flush = useCallback(
+    () => (page === null || id === null ? Promise.resolve(true) : drafts.flushLine(page, id)), [drafts, page, id]);
+  const retry = useCallback(
+    () => (page === null || id === null ? Promise.resolve(true) : drafts.retryLine(page, id)), [drafts, page, id]);
+  const keepMine = useCallback(() => {
+    if (page !== null && id !== null) void drafts.keepMine(page, id);
+  }, [drafts, page, id]);
+  const takeTheirs = useCallback(() => {
+    if (page !== null && id !== null) void drafts.takeTheirs(page, id);
+  }, [drafts, page, id]);
 
   // While a translation runs the desktop window greyed itself out; here the fields only read.
   const locked = useWorkbench().translate.running;
   const bind = (field: Field) => ({
-    value: draft[field],
+    value: view?.words[field] ?? '',
     readOnly: locked,
     title: locked ? '正在翻译，完成或停止后再修改。' : undefined,
-    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => change(field, event.target.value),
-    onFocus: () => {
-      focused.current = field;
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (bubble && page !== null) drafts.type(page, bubble, field, event.target.value);
     },
-    onBlur: () => {
-      focused.current = null;
-      void flush();
-    },
+    onBlur: () => void flush(),
   });
 
-  const shownRefusal = refusal && bubble && refusal.id === bubble.id ? refusal : null;
-  return { draft, bind, flush, retry, refusal: shownRefusal, keepMine, takeTheirs };
+  return { draft: view?.words ?? NO_WORDS, bind, flush, retry, refusal: view?.refusal ?? null, keepMine, takeTheirs };
 }
 
 /** Field keys: Ctrl+Enter confirms and moves on, Alt+↓/↑ changes line, Esc returns to the canvas.
@@ -254,7 +88,7 @@ const FIELD_NAMES: Record<Field, string> = { source: '原文', translation: '译
 
 /** The line changed elsewhere while it was being typed here: both versions, and the choice. */
 function ConflictNote({ theirs, onKeepMine, onTakeTheirs }: {
-  theirs: Partial<Record<Field, string>>;
+  theirs: Partial<Words>;
   onKeepMine: () => void;
   onTakeTheirs: () => void;
 }) {
@@ -273,6 +107,22 @@ function ConflictNote({ theirs, onKeepMine, onTakeTheirs }: {
       <div className="conflict-actions">
         <button type="button" className="btn btn-sm btn-primary" title="用你输入的内容覆盖别处的修改" onClick={onKeepMine}>保留我的</button>
         <button type="button" className="btn btn-sm btn-quiet" title="放弃你在这些栏里的输入，改用别处的版本" onClick={onTakeTheirs}>改用这一版</button>
+      </div>
+    </div>
+  );
+}
+
+/** The service refused this line's change (a rule, a failed write): it is still in the field,
+ *  unsaved, until it is changed or tried again. Shown again whenever the line is chosen again. */
+function RefusedNote({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="conflict-note refused-note" role="status">
+      <div className="conflict-words">
+        <p className="conflict-text">这句的修改没有保存，还留在框里。</p>
+        {message && <p className="conflict-theirs">{message}</p>}
+      </div>
+      <div className="conflict-actions">
+        <button type="button" className="btn btn-sm btn-quiet" title="照原样再保存一次  Ctrl+Enter" onClick={onRetry}>重试保存</button>
       </div>
     </div>
   );
@@ -348,7 +198,8 @@ export function Inspector() {
         onKeyDown={onListKey}
       >
         {bubbles.map((b) => {
-          const mark = inBatch.has(b.id)
+          const unsaved = ed.pageId !== null && ed.drafts.isUnsaved(ed.pageId, b.id);
+          const mark = unsaved ? '未保存' : inBatch.has(b.id)
             ? arrived.has(b.id) ? '已收到' : '翻译中'
             : doubts.has(b.id) ? '原文疑点' : b.beside ? '画面字' : b.sourceOrigin === 'ocr' && !b.translation ? '自动识别' : '';
           return (
@@ -371,7 +222,8 @@ export function Inspector() {
                 <span className={`ln-src ${b.source.trim() ? '' : 'faint'}`}>{oneLine(b.source) || '（还没有原文）'}</span>
                 <span className={`ln-tr ${b.translation.trim() ? '' : 'faint'}`}>{oneLine(b.translation) || '未翻译'}</span>
               </span>
-              {mark && <span className={`ln-mark ${mark === '原文疑点' ? 'flag' : mark === '翻译中' || mark === '已收到' ? 'live' : ''}`}>{mark}</span>}
+              {mark && <span className={`ln-mark ${mark === '原文疑点' || mark === '未保存' ? 'flag' : mark === '翻译中' || mark === '已收到' ? 'live' : ''}`}
+                title={unsaved ? '这句有修改还没有保存，选中它可以看到原因' : undefined}>{mark}</span>}
             </li>
           );
         })}
@@ -441,6 +293,11 @@ function Fields({ bubble }: { bubble: BubbleData }) {
   const keys = useFieldKeys(flush, retry, () => draft.translation);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
   const translationRef = useRef<HTMLTextAreaElement>(null);
+  // A line's fields open with the cursor after their text (as typing on usually continues it),
+  // however they are reached: Tab, a click on the label, the keys.
+  useLayoutEffect(() => {
+    for (const el of [sourceRef.current, translationRef.current]) el?.setSelectionRange(el.value.length, el.value.length);
+  }, []);
 
   // Focus requests: double-click, Enter, Ctrl+Enter onto the next line, the practice start.
   useEffect(() => {
@@ -531,7 +388,8 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             {...bind('translation')}
           />
         </EmphasisField>
-        {refusal?.theirs && <ConflictNote theirs={refusal.theirs} onKeepMine={() => void keepMine()} onTakeTheirs={takeTheirs} />}
+        {refusal?.theirs && <ConflictNote theirs={refusal.theirs} onKeepMine={keepMine} onTakeTheirs={takeTheirs} />}
+        {refusal && !refusal.theirs && <RefusedNote message={refusal.message} onRetry={() => void retry()} />}
         {bubble.beside && (
           <div className="pun-note" role="note">
             <span className="pun-note-label">画面字</span>
@@ -677,7 +535,10 @@ function EmphasisMenu({
     if (!el || el.selectionStart === el.selectionEnd) return null;
     return [el.selectionStart, el.selectionEnd] as [number, number];
   };
-  const save = (spans: [number, number][] | null) => void flush().then(() => ed.edit('emphasis', { id: bubble.id, spans }, { select: false }));
+  // The spans were chosen in the wording shown in the field: the request names it, and a wording
+  // the line no longer holds (refused, changed elsewhere) marks nothing.
+  const save = (spans: [number, number][] | null) =>
+    void flush().then(() => ed.edit('emphasis', { id: bubble.id, spans, text }, { select: false }));
   const editSpans = (operation: 'add' | 'remove') => {
     const picked = selection();
     if (!picked) return;

@@ -194,8 +194,14 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.api("POST", "/api/projects/open", json={"path": str(fake)}).status_code, 400)
 
     def test_close_session(self):
-        self.api("POST", "/api/projects/new", json={"name": "关闭测试"})
-        self.assertIsNone(self.api("POST", "/api/session/close").json()["session"])
+        made = self.api("POST", "/api/projects/new", json={"name": "关闭测试"}).json()
+        # A close names the opening it closes; none, or an earlier one, closes nothing.
+        for opening in ({"X-Open-Id": ""}, {"X-Open-Id": "earlier"}):
+            refused = self.client.request("POST", "/api/session/close", headers={**AUTH, **opening})
+            self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertIsNotNone(self.api("GET", "/api/session").json()["session"])
+        closed = self.client.request("POST", "/api/session/close", headers={**AUTH, "X-Open-Id": made["openId"]})
+        self.assertIsNone(closed.json()["session"])
         self.assertIsNone(self.api("GET", "/api/session").json()["session"])
 
     def test_project_is_only_touched_in_the_core_thread(self):
@@ -256,7 +262,7 @@ class ApiTest(unittest.TestCase):
 
     def test_import_plan_for_a_project_file_opens_it(self):
         made = self.api("POST", "/api/projects/new", json={"name": "拖入打开"}).json()
-        self.api("POST", "/api/session/close")
+        self.client.request("POST", "/api/session/close", headers={**AUTH, "X-Open-Id": made["openId"]})
         plan = self.api("POST", "/api/import/plan", json={"paths": [made["path"]]}).json()
         self.assertEqual(plan["kind"], "project")
         job = self.wait_job(self.api("POST", "/api/import/run", json={"paths": [made["path"]]}).json())

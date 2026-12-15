@@ -10,6 +10,7 @@ import { InkSwitch } from '../components/InkSwitch';
 import { LeafTabs } from '../components/LeafTabs';
 import { PlanPicker } from '../components/PlanPicker';
 
+import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type { Channel, TierKey, TranslatePlan, TranslateRun, TranslateScope, TranslateSettings } from '../lib/types';
 import { useWorkbench } from '../store';
@@ -472,8 +473,19 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
     return () => clearTimeout(timer);
   }, [check, drafts, index]);
 
-  if (!info) return null;
   const pasted = drafts.filter((d) => d.trim()).length;
+  // Pasted replies exist nowhere else: leaving the work asks about them like any other unsaved change.
+  // They are used only through 使用全部译文 once every batch checks out, so there is no 重试保存.
+  useUnsaved(pasted > 0 && !sending, {
+    discard: onClose,
+    focus: () => {
+      setLeaving(null);
+      requestAnimationFrame(() => reply.current?.focus());
+    },
+    describe: `WorkBuddy 翻译里粘贴的 ${pasted} 批回复还没有用到画布上。`,
+  });
+
+  if (!info) return null;
   const leave = (then: () => void) => () => (pasted && !sending ? setLeaving({ then }) : then());
   if (leaving) {
     return (

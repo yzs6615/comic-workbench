@@ -7,7 +7,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
-import { api, openWorkbench } from './helpers';
+import { api, openWorkbench, updateLine } from './helpers';
 
 const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 
@@ -26,7 +26,7 @@ async function practice(page: Page, theme: 'light' | 'dark') {
   await api('POST', '/api/projects/practice');
   const d = await detail();
   for (const b of d.bubbles) {
-    await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'update', id: b.id, fields: { speaker: '阿明', listener: '小林' } });
+    await updateLine(d.page.id, b.id, { speaker: '阿明', listener: '小林' });
   }
   await openWorkbench(page);
   await page.locator('.cv-page').waitFor();

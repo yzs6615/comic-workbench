@@ -8,7 +8,7 @@ import { existsSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA } from './global-setup';
-import { api, openWorkbench } from './helpers';
+import { api, openWorkbench, updateLine } from './helpers';
 
 const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 const ELSEWHERE = path.join(DATA, '交付 e2e');
@@ -23,7 +23,7 @@ async function practice(page: Page, theme: 'light' | 'dark') {
   const s = await api<State>('GET', '/api/session/state');
   const d = await api<Detail>('GET', `/api/session/pages/${s.session.pages[0].id}`);
   for (const b of d.bubbles) {
-    await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'update', id: b.id, fields: { speaker: '阿明', listener: '小林' } });
+    await updateLine(d.page.id, b.id, { speaker: '阿明', listener: '小林' });
   }
   await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id });
   await openWorkbench(page);

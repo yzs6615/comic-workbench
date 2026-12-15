@@ -7,6 +7,7 @@ import { InkSwitch } from '../components/InkSwitch';
 import { LeafTabs } from '../components/LeafTabs';
 import { PaperFold } from '../components/PaperFold';
 import { assetUrl } from '../lib/api';
+import { useUnsaved } from '../lib/pending';
 import type { AdviceView, NotesValues, NotesView } from '../lib/types';
 import { useWorkbench } from '../store';
 import { useEditor } from './EditorContext';
@@ -187,21 +188,26 @@ export function NotesSheet() {
   const close = () => ed.setNotesOpen(false);
   const tryClose = () => (dirty ? setAsking(true) : close());
 
-  const save = async () => {
-    if (!view || !values || saving) return;
+  const save = async (): Promise<boolean> => {
+    if (!view || !values || saving) return false;
     setSaving(true);
     setError('');
     try {
       const saved = await api<NotesView>('PUT', '/api/notes', { values, base: view.values });
       wb.say(saved.message ?? '本章资料已保存。');
       close();
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
       if (message.startsWith('请填写术语')) setTab('glossary');
       setSaving(false);
+      return false;
     }
   };
+
+  // Leaving the work asks about unsaved chapter notes like any other unsaved change.
+  useUnsaved(dirty, { save, discard: close, describe: '本章资料改过了，还没有保存。' });
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

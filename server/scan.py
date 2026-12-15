@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from dialogue_service import record_scan_cancelled, record_scan_failure
 from storage import Project
 
+from .runs import may_stop
+
 MISSING_MODELS = ("缺少自动找对白所需的模型文件：\n{paths}\n\n请把检测模型放在 models/ctd，PP-OCRv6 识别模型放在 "
                   "models/ppocr。日文可另装 manga-ocr 到 models/mangaocr，识别更准。")
 
@@ -26,6 +28,7 @@ class ScanJob:
     mode: str
     versions: dict[int, int]
     replace_ids: dict[int, set[int]]
+    open_id: str = ""             # the chapter opening it was started in (a stop names it)
     cancelled: bool = False
     finished: bool = False
     done: int = 0
@@ -67,7 +70,7 @@ class DialogueScan:
             "running": not job.finished, "mode": job.mode, "total": len(job.page_ids), "done": job.done,
             "found": job.found, "failed": job.failed, "preserved": job.preserved, "pageId": job.page_id,
             "loading": job.loading and not job.finished, "cancelled": job.cancelled, "error": job.error,
-            "message": job.message, "queued": len(job.pending) + self._deferred_count(),
+            "message": job.message, "queued": len(job.pending) + self._deferred_count(), "token": job.token,
         }
 
     def _deferred_count(self) -> int:
@@ -125,7 +128,7 @@ class DialogueScan:
         if not ids:
             raise ValueError("没有可以识别的页面。")
         self._token += 1
-        job = ScanJob(self._token, session, list(ids), mode, dict(versions), replace_ids)
+        job = ScanJob(self._token, session, list(ids), mode, dict(versions), replace_ids, open_id=self._host.open_id)
         job.message = f"正在载入识别模型…　共 {len(ids)} 页"
         session.begin_ocr_batch(f"重新找对白（{len(ids)} 页）" if mode == "refind" else f"自动找对白（{len(ids)} 页）")
         self._job = job
@@ -135,10 +138,12 @@ class DialogueScan:
         self._publish()
         return {"queued": False, "message": job.message, "scan": self.state()}
 
-    def stop(self) -> dict:
-        """stop_auto_dialogue: finish the page in hand, then stop."""
+    def stop(self, token=None) -> dict:
+        """stop_auto_dialogue: finish the page in hand, then stop. Only the run the request means
+        (its opening and token, server/runs.py)."""
         job = self._job
-        if job is None or job.finished:
+        live = job is not None and not job.finished
+        if not may_stop(self._host, job.open_id if live else None, job.token if live else None, token):
             return self.state()
         job.cancelled = True
         job.pending.clear()
@@ -161,6 +166,11 @@ class DialogueScan:
             thread.join(timeout)
             return not thread.is_alive()
         return True
+
+    def idle(self) -> bool:
+        """Nothing running and nothing waiting to run (the next run may be about to start)."""
+        job = self._job
+        return not self.running() and not self._deferred and not (job is not None and job.pending)
 
     def _session(self):
         if not self._core.in_core:
@@ -308,21 +318,22 @@ class DialogueScan:
                 job.message = (f"自动找对白完成：{len(job.page_ids)} 页，新增 {job.found} 处对白{failed}{kept}。"
                                "请对照画面检查。漏了哪句，按 N 框出，再填原文。")
         finally:
-            job.finished = True
-        # Pages that waited for this run to end: those of the chapter open now start a run of their
-        # own; those of a chapter since closed are dropped (they are found when it is opened again).
-        session = self._host.session
-        waiting = [i for owner, ids in self._deferred if owner is session for i in ids]
-        self._deferred = []
-        pending = [] if job.cancelled or not live else list(job.pending)
-        follow = list(dict.fromkeys(pending + waiting))
-        if follow and session is not None:
+            # Pages that waited for this run to end: those of the chapter open now start a run of
+            # their own; those of a chapter since closed are dropped (found when it is opened again).
+            # Decided before the run reads as finished: in between, the pages show as still queued
+            # (job.pending), never as nothing running and nothing waiting.
+            session = self._host.session
+            waiting = [i for owner, ids in self._deferred if owner is session for i in ids]
+            pending = [] if job.cancelled or not live else list(job.pending)
+            follow = list(dict.fromkeys(pending + waiting)) if session is not None else []
             # Say "still queued" in the finished state, so 自动接续 does not move on in between.
             job.pending = follow
+            self._deferred = []
+            job.finished = True
         self._publish()
         if live:
             self._bus.publish("session", {"reason": "scan"})
-        if follow and session is not None:
+        if follow:
             try:
                 self.start(follow)
             except Exception as exc:

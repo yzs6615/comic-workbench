@@ -168,7 +168,8 @@ class EditorTest(unittest.TestCase):
         session = self.ok("POST", "/api/projects/practice")
         page_id = session["pages"][0]["id"]
         first, second = self.bubbles(page_id)[:2]
-        result = self.edit(page_id, "update", id=first["id"], fields={"translation": "改好的译文"})
+        result = self.edit(page_id, "update", id=first["id"], fields={"translation": "改好的译文"},
+                           expect={"translation": first["translation"]})
         self.assertEqual(result["message"], "已自动保存")
         after = {b["id"]: b for b in result["page"]["bubbles"]}
         self.assertNotEqual(after[first["id"]]["ink"]["key"], first["ink"]["key"])
@@ -184,7 +185,8 @@ class EditorTest(unittest.TestCase):
         result = self.edit(page_id, "autoFont", id=first["id"])
         self.assertEqual(next(b for b in result["page"]["bubbles"] if b["id"] == first["id"])["font"]["source"],
                          "default")
-        result = self.edit(page_id, "update", id=first["id"], fields={"source": "手で直した", "speaker": " 甲 "})
+        result = self.edit(page_id, "update", id=first["id"], fields={"source": "手で直した", "speaker": " 甲 "},
+                           expect={"source": first["source"], "speaker": first["speaker"]})
         changed = next(b for b in result["page"]["bubbles"] if b["id"] == first["id"])
         self.assertEqual((changed["sourceOrigin"], changed["speaker"]), ("manual", "甲"))
         self.assertIn("甲", self.ok("GET", "/api/session/names")["names"])
@@ -197,15 +199,22 @@ class EditorTest(unittest.TestCase):
         session = self.ok("POST", "/api/projects/practice")
         page_id = session["pages"][0]["id"]
         bubble = self.bubbles(page_id)[0]
-        self.edit(page_id, "update", id=bubble["id"], fields={"translation": "😀好戏开场"})
+        self.edit(page_id, "update", id=bubble["id"], fields={"translation": "😀好戏开场"},
+                  expect={"translation": bubble["translation"]})
         # "好戏" sits after a surrogate pair: UTF-16 [2, 4), Python [1, 3).
-        result = self.edit(page_id, "emphasis", id=bubble["id"], spans=[[2, 4]])
+        # Chosen in another wording, the spans would mark other words: refused.
+        other = self.api("POST", f"/api/session/pages/{page_id}/edit",
+                         json={"op": "emphasis", "id": bubble["id"], "spans": [[2, 4]], "text": "好戏开场"})
+        self.assertEqual(other.status_code, 400)
+        self.assertIn("译文已经变了", other.json()["detail"])
+        result = self.edit(page_id, "emphasis", id=bubble["id"], spans=[[2, 4]], text="😀好戏开场")
         marked = next(b for b in result["page"]["bubbles"] if b["id"] == bubble["id"])
         self.assertEqual(marked["emphasis"], [[2, 4]])
         self.assertEqual(marked["emphasisSource"], "manual")
         project_bubble = self.ctx.core.run(lambda: self.ctx.host.session.project.bubbles(page_id)[0])
         self.assertEqual(project_bubble.emphasis, ((1, 3),))
-        bad = self.api("POST", f"/api/session/pages/{page_id}/edit", json={"op": "emphasis", "id": bubble["id"], "spans": [[1, 2]]})
+        bad = self.api("POST", f"/api/session/pages/{page_id}/edit", json={"op": "emphasis", "id": bubble["id"], "spans": [[1, 2]],
+                                                                                   "text": "😀好戏开场"})
         self.assertEqual(bad.status_code, 400)
         result = self.edit(page_id, "emphasis", id=bubble["id"], spans=None)
         self.assertEqual(next(b for b in result["page"]["bubbles"] if b["id"] == bubble["id"])["emphasisSource"], "default")
@@ -318,7 +327,9 @@ class EditorTest(unittest.TestCase):
         session = self.ok("POST", "/api/projects/practice")
         page_id = session["pages"][0]["id"]
         first, second = self.bubbles(page_id)[:2]
-        result = self.edit(page_id, "confirm", id=first["id"])
+        self.assertEqual(self.api("POST", f"/api/session/pages/{page_id}/edit",
+                                  json={"op": "confirm", "id": first["id"]}).status_code, 400, "names no wording")
+        result = self.edit(page_id, "confirm", id=first["id"], text=first["translation"])
         self.assertEqual(result["confirmed"], 1)
         self.assertEqual(next(b for b in result["page"]["bubbles"] if b["id"] == first["id"])["state"], "confirmed")
         self.assertIn([page_id, first["id"], True], result["lines"]["lines"])
@@ -415,7 +426,8 @@ class EditorTest(unittest.TestCase):
             self.ok("POST", "/api/session/scan", json={"pages": [ids[0]]})
             self.assertTrue(self.ctx.scan.join(20))
             first = self.bubbles(ids[0])[0]
-            self.edit(ids[0], "update", id=first["id"], fields={"translation": "人工译文"})
+            self.edit(ids[0], "update", id=first["id"], fields={"translation": "人工译文"},
+                      expect={"translation": first["translation"]})
             plan = self.ok("POST", "/api/session/scan/plan", json={"pages": [ids[0]]})
             self.assertEqual(plan["replaceable"], 0)
             self.ok("POST", "/api/session/scan", json={"pages": [ids[0]], "mode": "refind"})
@@ -423,9 +435,9 @@ class EditorTest(unittest.TestCase):
             kept = self.bubbles(ids[0])
             self.assertIn("人工译文", [b["translation"] for b in kept])
 
-            self.ok("POST", "/api/session/scan", json={"pages": ids})
+            started = self.ok("POST", "/api/session/scan", json={"pages": ids})
             time.sleep(0.1)
-            stopping = self.ok("POST", "/api/session/scan/stop")
+            stopping = self.ok("POST", "/api/session/scan/stop", json={"token": started["scan"]["token"]})
             self.assertTrue(stopping["cancelled"])
             self.assertTrue(self.ctx.scan.join(20))
             deadline = time.monotonic() + 10

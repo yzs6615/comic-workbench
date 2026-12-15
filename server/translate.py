@@ -24,6 +24,7 @@ from PySide6 import QtCore
 import secret_store
 from . import model_catalog
 from .editor import adopt_source_checks
+from .runs import may_stop
 from .prefs import Preferences
 from gen_provider import ImageConfig, build_ink_prompt, validate_image_config
 from generative_jobs import plan_ink, run_ink
@@ -96,6 +97,7 @@ class Run:
     token: int
     planned: Planned
     total: int
+    open_id: str = ""             # the chapter opening it was started in (a stop names it)
     message: str = "准备翻译…"
     done: int = 0
     calls: int = 0
@@ -505,7 +507,8 @@ class Translation:
             total = len(plan.requests) + len(planned.ink)
             run = Run(self._token, planned, total,
                       message="准备生成式嵌字…" if image_config else "准备翻译…",
-                      lines=len(plan.targets), batches=len(plan.requests), run_started=int(time.time() * 1000))
+                      lines=len(plan.targets), batches=len(plan.requests), run_started=int(time.time() * 1000),
+                      open_id=self._host.open_id)
             self._run = run
         path = session.project.path
         self._thread = threading.Thread(target=self._work, args=(run, path, config, image_config, replies),
@@ -514,9 +517,11 @@ class Translation:
         self._publish()
         return self.state()
 
-    def stop(self) -> dict:
+    def stop(self, token=None) -> dict:
+        """Only the run the request means: its opening and token (server/runs.py)."""
         run = self._run
-        if run is not None and not run.finished:
+        live = run is not None and not run.finished
+        if may_stop(self._host, run.open_id if live else None, run.token if live else None, token):
             run.cancelled = True
             run.message = "正在停止，当前批次完成后结束…"
             self._publish()

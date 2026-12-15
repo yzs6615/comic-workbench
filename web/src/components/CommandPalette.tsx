@@ -95,7 +95,7 @@ export function CommandPalette() {
       items.push({ id: 'home', label: '回到首页', group: '首页', icon: 'arrowRight', words: 'home shouye', run: wb.goHome });
       items.push({ id: 'close', label: '关闭当前工程', group: '工程', icon: 'close', words: 'close guanbi', run: () => void wb.closeProject() });
     } else if (wb.session) {
-      items.push({ id: 'back', label: `返回「${wb.session.name}」`, group: '工程', icon: 'arrowRight', run: () => wb.setView('project') });
+      items.push({ id: 'back', label: `返回「${wb.session.name}」`, group: '工程', icon: 'arrowRight', run: () => void wb.returnToProject() });
     }
     for (const card of wb.recent ?? []) {
       if (!card.exists) continue;

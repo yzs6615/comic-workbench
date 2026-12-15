@@ -68,7 +68,12 @@ export default async function globalSetup() {
     job = await call(origin, token, 'GET', `/api/jobs/${job.id}`);
   }
   if (job.status !== 'done') throw new Error(`series import failed: ${job.error}`);
-  await call(origin, token, 'POST', '/api/session/close');
+  // Closing names the opening it closes (X-Open-Id), as the page does.
+  const opened = await call<{ session: { openId: string } | null }>(origin, token, 'GET', '/api/session/state');
+  await fetch(origin + '/api/session/close', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'X-Open-Id': opened.session?.openId ?? '' },
+  });
 
   writeFileSync(STATE, JSON.stringify({ origin, token, pid: child.pid }), 'utf8');
   child.stdout.removeAllListeners('data');

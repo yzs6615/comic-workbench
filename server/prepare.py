@@ -24,6 +24,8 @@ from ocr_review import prepare_candidates, reading_order
 from page_edits import store_prepared_page
 from preprocessing import PreparedPage, suggest_crop, upscale_2x
 
+from .runs import may_stop
+
 PAGE_STALE = "页面版本已在其他地方改变，请重新打开裁边与超分。"
 OCR_STALE = "页面版本或识别结果已经变化，请重新识别本页。"
 TILE = 256                       # preprocessing.upscale_2x's tile: one cancel check per tile
@@ -68,11 +70,13 @@ class PageTools:
         return {"found": r != image.rect(), "error": "", "left": r.x(), "top": r.y(),
                 "right": image.width() - r.x() - r.width(), "bottom": image.height() - r.y() - r.height()}
 
-    def begin(self, page_id: int, scale: int) -> dict:
+    def begin(self, page_id: int, scale: int, run: str, open_id: str) -> dict:
+        """``run`` is the page's own name for this processing, so 取消 stops this one only."""
         with self._lock:
             if self._job is not None:
                 raise RuntimeError("另一页正在处理，完成后再试。")
-            self._job = {"pageId": page_id, "scale": scale, "done": 0, "total": 0, "cancel": threading.Event()}
+            self._job = {"pageId": page_id, "scale": scale, "done": 0, "total": 0, "cancel": threading.Event(),
+                         "run": run, "openId": open_id}
             return self._job
 
     def end(self, job: dict):
@@ -80,10 +84,12 @@ class PageTools:
             if self._job is job:
                 self._job = None
 
-    def cancel(self) -> dict:
+    def cancel(self, run: str = "") -> dict:
+        """Only the processing the request means: its opening and run (server/runs.py)."""
         with self._lock:
-            if self._job is not None:
-                self._job["cancel"].set()
+            job = self._job
+            if may_stop(self.host, job["openId"] if job else None, job["run"] if job else None, run):
+                job["cancel"].set()
             return self.progress_locked()
 
     def progress(self) -> dict:
@@ -95,7 +101,7 @@ class PageTools:
         if job is None:
             return {"running": False}
         return {"running": True, "pageId": job["pageId"], "scale": job["scale"], "done": job["done"],
-                "total": job["total"], "cancelling": job["cancel"].is_set()}
+                "total": job["total"], "cancelling": job["cancel"].is_set(), "run": job["run"]}
 
     def make(self, job: dict, data: bytes, margins: dict, scale: int) -> PreparedPage:
         """PreparationDialog.apply (a worker thread): the crop, then the cancellable upscale."""
@@ -209,5 +215,8 @@ class PageTools:
         return f"已添加 {len(chosen)} 处原文。", bubble.id if bubble else None
 
     def close(self):
-        self.cancel()
+        """The chapter is closing: whatever is being processed stops (no request to check)."""
+        with self._lock:
+            if self._job is not None:
+                self._job["cancel"].set()
         self._recognized = None

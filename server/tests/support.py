@@ -20,3 +20,14 @@ class PageClient(TestClient):
             if opened:
                 headers["X-Open-Id"] = opened
         return super().request(method, url, *args, headers=headers, **kwargs)
+
+
+TEXT_FIELDS = ("source", "translation", "speaker", "listener")
+
+
+def update(client, page_id: int, bubble_id: int, fields: dict, headers: dict) -> dict:
+    """An update as the page sends it: each typed field names the text it replaces (read now)."""
+    page = client.get(f"/api/session/pages/{page_id}", headers=headers).json()
+    bubble = next(b for b in page["bubbles"] if b["id"] == bubble_id)
+    return {"op": "update", "id": bubble_id, "fields": fields,
+            "expect": {name: bubble[name] for name in fields if name in TEXT_FIELDS}}
