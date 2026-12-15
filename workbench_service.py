@@ -26,6 +26,8 @@ class ChapterSession:
         self.undo_manager = UndoManager(max_steps=max_undo_steps)
         self.continuation = PendingContinuation()
         self.last_output: Path | None = None
+        # The files the last export wrote: if one is gone, the chapter is no longer 已导出.
+        self.output_files: tuple[Path, ...] = ()
         self.output_revision: tuple[int, int] | None = None
         self._active_batch_id: int | None = None
 
@@ -52,12 +54,14 @@ class ChapterSession:
             selected_bubble=selected_bubble,
             last_output=self.last_output,
             output_revision=self.output_revision,
+            output_files=self.output_files,
             review_mode=review_mode,
         )
 
-    def mark_exported(self, output_folder: Path, revision: tuple[int, int] | None = None):
+    def mark_exported(self, output_folder: Path, revision: tuple[int, int] | None = None, files=()):
         self.last_output = Path(output_folder)
         self.output_revision = self.project.edit_revision() if revision is None else revision
+        self.output_files = tuple(Path(f) for f in files)
 
     def undo(self) -> UndoOutcome | None:
         return self.undo_manager.undo(self.project)

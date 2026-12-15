@@ -23,14 +23,53 @@ def _check_target(project: Project, target: Path, extensions: tuple[str, ...]) -
         raise ValueError(f"请使用以下扩展名之一：{', '.join(extensions)}")
 
 
+def file_signature(path) -> str | None:
+    """What a file was when the user agreed to replace it (None: there is no file)."""
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return f"{stat.st_mtime_ns}:{stat.st_size}"
+
+
+class TargetAppeared(FileExistsError):
+    """The file to write is there now, and replacing it was never agreed to (or it changed since)."""
+
+
+def _put_in_place(temporary: Path, target: Path, *, replace: bool, expect: str | None) -> None:
+    """Put the finished file in place. ``replace``: the user agreed to replace ``target`` as it was
+    then (``expect``, its file_signature); a file there now that was not agreed to is never replaced."""
+    if replace:
+        now = file_signature(target)
+        if expect is not None and now is not None and now != expect:
+            raise TargetAppeared(f"「{target.name}」在确认替换之后又被改过，没有覆盖它。请重新导出。")
+        os.replace(temporary, target)
+        return
+    appeared = TargetAppeared(f"「{target.name}」在导出期间出现了同名文件，没有覆盖它。请换个名字，或确认替换后重新导出。")
+    try:
+        os.link(temporary, target)  # refuses an existing target on every platform, atomically
+    except FileExistsError:
+        raise appeared from None
+    except OSError:
+        # No hard links on this volume: a rename never replaces on Windows; elsewhere, check first.
+        if os.name != "nt" and target.exists():
+            raise appeared from None
+        try:
+            os.rename(temporary, target)
+        except FileExistsError:
+            raise appeared from None
+        return
+    temporary.unlink(missing_ok=True)
+
+
 @contextmanager
-def _temporary_output(target: Path):
+def _temporary_output(target: Path, *, replace: bool = True, expect: str | None = None):
     # Keep both paths on the same filesystem so the final replacement is atomic.
     with NamedTemporaryFile(dir=target.parent, prefix=".comic-export-", delete=False) as file:
         temporary = Path(file.name)
     try:
         yield temporary
-        os.replace(temporary, target)
+        _put_in_place(temporary, target, replace=replace, expect=expect)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -50,23 +89,25 @@ def _render(project: Project, page_id: int) -> QImage:
     return render_page(_source_image(project, page_id), project.bubbles(page_id), _page_effects(project, page_id))
 
 
-def export_effect_layer(project: Project, page_id: int, target: Path) -> None:
+def export_effect_layer(project: Project, page_id: int, target: Path, *, replace: bool = True,
+                        expect: str | None = None) -> None:
     """Export visible sound effects on a page-sized transparent canvas."""
     target = Path(target)
     _check_target(project, target, (".png",))
     with project.transaction():
         size = _source_image(project, page_id).size()
         image = render_effect_layer(size, _page_effects(project, page_id))
-    with _temporary_output(target) as temporary:
+    with _temporary_output(target, replace=replace, expect=expect) as temporary:
         if not image.save(str(temporary), "PNG"):
             raise OSError("写入拟声词图层失败，请检查目标目录和可用空间。")
 
 
-def export_page(project: Project, page_id: int, target: Path) -> None:
+def export_page(project: Project, page_id: int, target: Path, *, replace: bool = True,
+                expect: str | None = None) -> None:
     """Render a page at the resolution of the active version."""
     target = Path(target)
     _check_target(project, target, (".png", ".jpg", ".jpeg", ".webp", ".psd"))
-    with _temporary_output(target) as temporary, project.transaction():
+    with _temporary_output(target, replace=replace, expect=expect) as temporary, project.transaction():
         _write_image(project, page_id, temporary, target.suffix.lower())
 
 
@@ -90,11 +131,12 @@ def _write_image(project, page_id, temporary, extension):
         raise OSError("写入图片失败，请检查目标目录和可用空间。")
 
 
-def export_chapter(project: Project, target: Path, progress=None, *, epub_direction="auto") -> None:
-    """Export one chapter file in the project's reading order."""
+def export_chapter(project: Project, target: Path, progress=None, *, epub_direction="auto",
+                   replace: bool = True, expect: str | None = None) -> None:
+    """Export one chapter file in the project's reading order. ``replace``/``expect``: see _put_in_place."""
     target = Path(target)
     _check_target(project, target, (".cbz", ".pdf", ".epub", ".json", ".txt"))
-    with _temporary_output(target) as temporary, project.transaction():
+    with _temporary_output(target, replace=replace, expect=expect) as temporary, project.transaction():
         pages = project.pages()
         if not pages:
             raise ValueError("工程内没有可以导出的页面。")

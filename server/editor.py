@@ -88,6 +88,9 @@ def _same_wording(region, body):
 MISSING_CHECK = "没有说明采用的是哪一条原文疑点建议，没有改动原文。请刷新页面后再试。"
 CHANGED_CHECK = ("这条原文疑点已经变了（原文在别处改过，或有了新的建议），没有采用。"
                  "页面已更新，请看过现在的建议再选。")
+MISSING_DISMISS = "没有说明忽略的是哪一条原文疑点，没有忽略。请刷新页面后再试。"
+CHANGED_DISMISS = ("这条原文疑点已经变了（原文在别处改过，或有了新的建议），没有忽略。"
+                   "页面已更新，请看过现在的建议再选。")
 MISSING_DRAFTS = "没有说明要定稿的是哪些机器草稿，没有定稿。请刷新页面后再试。"
 CHANGED_DRAFTS = ("本页的机器草稿已经变了（有新的译文写入，或在别处改过），没有定稿。"
                   "页面已更新，请看过现在的译文再定稿。")
@@ -662,19 +665,23 @@ class Editor:
         self.project.set_generated_lettering(region, None, model=region.gen_model, note="已手动切换为本地嵌字。")
         return Result(region.id, "已改用本地嵌字。")
 
-    def _op_adoptCheck(self, page_id, body) -> Result:
-        """采用原文疑点建议: the page names the source and the suggestion it showed; a suggestion
-        that is no longer the one on this source (the source changed, or a newer check replaced it)
-        is not taken in its place."""
-        region = self._bubble(page_id, body.get("id"))
+    def _shown_check(self, region, body, missing: str, changed: str) -> dict:
+        """The 原文疑点 the page names (the source and the suggestion it showed), if it is still the
+        line's: one whose source changed, or that a newer check replaced, is not acted on."""
         shown = [body.get(key) for key in ("source", "quote", "fix")]
         if not all(isinstance(value, str) for value in shown):
-            raise ValueError(MISSING_CHECK)
+            raise ValueError(missing)
         check = self.project.source_check(region)
         if not check:
             raise Notice("这条原文疑点已处理。")
         if shown != [region.source, check["quote"], check["fix"]]:
-            raise ValueError(CHANGED_CHECK)
+            raise ValueError(changed)
+        return check
+
+    def _op_adoptCheck(self, page_id, body) -> Result:
+        """采用原文疑点建议: only the suggestion that was shown (_shown_check)."""
+        region = self._bubble(page_id, body.get("id"))
+        check = self._shown_check(region, body, MISSING_CHECK, CHANGED_CHECK)
         fixed = region.source.replace(check["quote"], check["fix"], 1)
         self.project.update_bubble(replace(region, source=fixed, source_origin="manual"), expected=region)
         return Result(region.id, f"原文已改为「{check['fix']}」，译文未变。")
@@ -687,8 +694,11 @@ class Editor:
         return Result(body.get("id"), f"已按建议改正 {count} 处原文，译文未变。")
 
     def _op_dismissCheck(self, page_id, body) -> Result:
-        region = self._bubble(page_id, body.get("id"))
+        """忽略原文疑点: only the one that was shown (_shown_check). Dismissing keeps this source from
+        being doubted again, so an old window must not dismiss a doubt raised about a newer source."""
         with self.project.transaction():
+            region = self._bubble(page_id, body.get("id"))
+            self._shown_check(region, body, MISSING_DISMISS, CHANGED_DISMISS)
             self.project.dismiss_source_check(region)
         return Result(region.id, "已忽略这条原文疑点，原文保持不变；这句原文不再提示疑点。")
 

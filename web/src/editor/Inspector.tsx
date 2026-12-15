@@ -369,7 +369,11 @@ function Fields({ bubble }: { bubble: BubbleData }) {
                 type="button"
                 className="btn btn-sm btn-quiet"
                 title="原文没认错，保持不变；这句原文以后不再提示疑点"
-                onClick={() => void ed.resolveDoubt('dismissCheck', bubble.id)}
+                onClick={() => {
+                  // Names the doubt on screen: one changed since (another window) is not dismissed.
+                  const { check } = bubble;
+                  if (check) void ed.resolveDoubt('dismissCheck', bubble.id, { source: bubble.source, quote: check.quote, fix: check.fix });
+                }}
               >
                 忽略
               </button>

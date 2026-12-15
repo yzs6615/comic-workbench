@@ -13,6 +13,8 @@ export interface EditTarget {
   bubbleId: number;
   page: number;
   line: number;
+  /** The reader opening the line was chosen in: a save after another chapter was opened is refused. */
+  reading: string;
 }
 
 interface Fields {
@@ -45,7 +47,7 @@ export function ReaderEdit({
 
   useEffect(() => {
     let alive = true;
-    api<ReaderEditData>('GET', `/api/reader/pages/${target.pageId}/bubbles/${target.bubbleId}`)
+    api<ReaderEditData>('GET', `/api/reader/pages/${target.pageId}/bubbles/${target.bubbleId}`, undefined, { reading: target.reading })
       .then((d) => {
         if (!alive) return;
         setData(d);
@@ -79,12 +81,12 @@ export function ReaderEdit({
       return;
     }
     const timer = window.setTimeout(() => {
-      api<ReaderDraft>('POST', '/api/reader/draft', { pageId: target.pageId, bubbleId: target.bubbleId, fields })
+      api<ReaderDraft>('POST', '/api/reader/draft', { pageId: target.pageId, bubbleId: target.bubbleId, fields }, { reading: target.reading })
         .then((d) => ticket === seq.current && setDraft(d))
         .catch((e) => ticket === seq.current && setError(message(e)));
     }, DRAFT_MS);
     return () => window.clearTimeout(timer);
-  }, [data, fields, dirty, target.pageId, target.bubbleId]);
+  }, [data, fields, dirty, target.pageId, target.bubbleId, target.reading]);
 
   const set = (patch: Partial<Fields>) => {
     setError('');
@@ -105,7 +107,7 @@ export function ReaderEdit({
         bubbleId: target.bubbleId,
         base: data.base,
         fields,
-      });
+      }, { reading: target.reading });
       if (result.saved) onSaved(result);
       else onClose();
       return true;

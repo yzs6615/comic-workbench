@@ -500,6 +500,8 @@ export interface ReaderBookmark {
 }
 
 export interface ReaderData {
+  /** This opening of the chapter: sent with everything asked of it (X-Reading-Id, ?r= on images). */
+  reading: string;
   book: { id: number; title: string };
   chapters: { id: number; title: string; isRead: boolean; exists: boolean }[];
   chapter: { id: number; title: string; isRead: boolean; path: string; current: boolean } | null;

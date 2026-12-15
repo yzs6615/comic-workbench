@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from export_dialog import FORMATS, PAGE_FORMATS
-from exports import export_chapter, export_effect_layer, export_folder, export_page, export_pages
+from exports import export_chapter, export_effect_layer, export_folder, export_page, export_pages, file_signature
 
 DIRECTIONS = (("auto", "翻页方向 · 根据原文自动判断"), ("rtl", "从右向左翻页"), ("ltr", "从左向右翻页"))
 PAGE_FILES = (".png", ".jpg", ".jpeg", ".webp", ".psd")
@@ -88,18 +88,21 @@ class Export:
             "lastOutput": str(last) if last is not None and last.is_dir() else None,
         }
 
-    def check(self, extension: str, folder: str | None, replace: bool) -> Path:
-        """Before the job starts: a known format, and a chapter file is replaced only when asked."""
+    def check(self, extension: str, folder: str | None, replace: bool) -> tuple[Path, str | None]:
+        """Before the job starts: a known format, and a chapter file is replaced only when asked.
+        Also what that file is now (file_signature): only that is replaced, never one that appears
+        or changes while the chapter is being written."""
         if extension not in NAMES:
             raise ValueError("不支持该导出格式。")
         self._pages()
         base = _absolute(folder, "导出位置") or export_folder(self.project.path)
         target = self.target(base, extension, self.project.path.stem)
-        if extension not in PAGE_FORMATS and target.exists() and not replace:
+        seen = None if extension in PAGE_FORMATS else file_signature(target)
+        if seen is not None and not replace:
             raise RuntimeError(f"「{target.name}」已经存在，要替换它吗？")
-        return target
+        return target, seen
 
-    def run(self, job, extension: str, target: Path, direction: str = "auto") -> dict:
+    def run(self, job, extension: str, target: Path, direction: str = "auto", agreed: str | None = None) -> dict:
         """ExportActions.export_to's perform + done, reporting each page to the job."""
         project = self.project
         if direction not in ("auto", "rtl", "ltr"):
@@ -120,14 +123,15 @@ class Export:
             files = [str(path) for path in written]
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            export_chapter(project, target, progress, epub_direction=direction)
+            export_chapter(project, target, progress, epub_direction=direction,
+                           replace=agreed is not None, expect=agreed)
             folder = target.parent
             message = f"已导出到「{folder.name}」：{target.name}"
             files = [str(target)]
         job.report(message, done=total)
         session = self.host.session
         if session is not None:
-            session.mark_exported(folder, started)
+            session.mark_exported(folder, started, files)
         return {"folder": str(folder), "files": files, "message": message, "extension": extension,
                 "name": NAMES[extension]}
 
@@ -171,19 +175,24 @@ class Export:
         return {"folder": str(start), "name": Path(page.name).stem + suffix}
 
     def exists(self, kind: str, raw: str, page_id: int | None) -> dict:
+        """Whether the chosen file is there, and what it is now (``seen``): replacing it, once agreed
+        to, replaces only that file, never one changed since."""
         target = self.file_target(kind, raw, page_id)
-        return {"path": str(target), "exists": target.exists()}
+        seen = file_signature(target)
+        return {"path": str(target), "exists": seen is not None, "seen": seen or ""}
 
-    def write_file(self, job, kind: str, raw: str, page_id: int | None) -> dict:
-        """ExportActions.start_export: one file, then 「已导出到 …」."""
+    def write_file(self, job, kind: str, raw: str, page_id: int | None, seen: str = "") -> dict:
+        """ExportActions.start_export: one file, then 「已导出到 …」. ``seen``: the file there that the
+        user agreed to replace (exists' answer); without it, nothing that is there is replaced."""
         target = self.file_target(kind, raw, page_id)
         target.parent.mkdir(parents=True, exist_ok=True)
         job.report("正在导出…", done=0, total=1)
+        agreed = {"replace": bool(seen), "expect": seen or None}
         if kind == "book":
-            export_chapter(self.project, target)
+            export_chapter(self.project, target, **agreed)
         elif kind == "effects":
-            export_effect_layer(self.project, page_id, target)
+            export_effect_layer(self.project, page_id, target, **agreed)
         else:
-            export_page(self.project, page_id, target)
+            export_page(self.project, page_id, target, **agreed)
         job.report(done=1)
         return {"path": str(target), "message": f"已导出到 {target}"}

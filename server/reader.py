@@ -10,6 +10,7 @@ Core thread only.
 from __future__ import annotations
 
 import hashlib
+import secrets
 import sqlite3
 from collections import OrderedDict
 from contextlib import closing
@@ -35,6 +36,7 @@ READ_ERRORS = (ValueError, OSError, sqlite3.Error)
 NO_CHAPTERS = "这部作品尚未添加章节。"
 NO_PAGES = "这一章还没有页面。"
 MOVED = "这处对白已移动或删除，请重新选择。"
+STALE_READING = "阅读器已在别处换了章节或关闭，请从书架重新打开。"
 
 
 def _missing(error: Exception, raw) -> ValueError:
@@ -68,6 +70,10 @@ class Reader:
         self.folders = folders
         self.book_id: int | None = None
         self.chapter = None
+        # One id per opening of a chapter (open, go): the page sends it with everything it asks of
+        # that chapter, so a window still showing a chapter left since (another window opened
+        # another one, or this one was closed) can neither read nor write the one open now.
+        self.reading: str | None = None
         self.project: Project | None = None
         self._pages: OrderedDict = OrderedDict()   # (path, page id, stamp) → encoded translated page
         self._sources: OrderedDict = OrderedDict()  # (path, page id, version) → QImage
@@ -140,6 +146,19 @@ class Reader:
         self.project = None
         self.chapter = None
         self.book_id = None
+        self.reading = None
+
+    def close_reading(self, reading: str):
+        """Leaving the reader: only the opening it was made for. A close that arrives after the
+        chapter was opened again (from the shelf, or in another window) leaves that one open."""
+        if reading and reading == self.reading:
+            self.close()
+
+    def within(self, reading: str, work, *args):
+        """Run ``work`` for the opening the page names, refused once another one took its place."""
+        if not reading or reading != self.reading:
+            raise LookupError(STALE_READING)
+        return work(*args)
 
     def open(self, book_id: int, chapter_id: int | None = None) -> dict:
         """ReaderDialog.__init__: the chapter asked for, else where the book was left, else the first."""
@@ -171,6 +190,7 @@ class Reader:
             self.project.close()
             self.project = None
         self.chapter = chapter
+        self.reading = secrets.token_hex(8)
         pages, message, progress, read, marks = [], NO_CHAPTERS, None, False, []
         with self._library() as library:
             chapters = library.chapters(self.book_id)
@@ -193,6 +213,7 @@ class Reader:
                 self.project, pages = None, []
                 message = f"无法打开本章，请在书架核对工程路径。\n{exc}"
         return {
+            "reading": self.reading,
             "book": {"id": self.book_id, "title": title},
             "chapters": [{"id": c.id, "title": c.title, "isRead": c.is_read, "exists": c.path.is_file()}
                          for c in chapters],

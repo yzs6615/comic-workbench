@@ -60,12 +60,22 @@ class ReaderTest(unittest.TestCase):
         cls.ctx.close()
         cls.tmp.cleanup()
 
+    reading = ""
+
     def tearDown(self):
         self.ctx.core.run(self.ctx.reader.close)
         self.ctx.core.run(self.ctx.host.close)
+        self.reading = ""
 
     def api(self, method, url, **kwargs):
-        return self.client.request(method, url, headers=AUTH, **kwargs)
+        """As the page asks: naming the reader opening it was last given (X-Reading-Id)."""
+        headers = {**AUTH, **({"X-Reading-Id": self.reading} if self.reading else {}), **kwargs.pop("headers", {})}
+        response = self.client.request(method, url, headers=headers, **kwargs)
+        if response.status_code == 200 and response.headers.get("content-type", "").startswith("application/json"):
+            body = response.json()
+            if isinstance(body, dict) and body.get("reading"):
+                self.reading = body["reading"]
+        return response
 
     def ok(self, method, url, **kwargs) -> dict:
         response = self.api(method, url, **kwargs)
@@ -166,9 +176,9 @@ class ReaderTest(unittest.TestCase):
         self.assertGreater(pages[0]["width"], 0)
         self.assertFalse(opened["chapter"]["current"])
 
-        lettered = self.api("GET", f"/api/reader/pages/{pages[0]['id']}/image", params={"k": pages[0]["stamp"]})
+        lettered = self.api("GET", f"/api/reader/pages/{pages[0]['id']}/image", params={"k": pages[0]["stamp"], "r": self.reading})
         self.assertEqual(lettered.headers["content-type"], "image/png")
-        source = self.api("GET", f"/api/reader/pages/{pages[0]['id']}/image", params={"layer": "source"})
+        source = self.api("GET", f"/api/reader/pages/{pages[0]['id']}/image", params={"layer": "source", "r": self.reading})
         self.assertEqual(source.content, self.ctx.core.run(png))
         self.assertNotEqual(lettered.content, source.content)
         detail = self.ok("GET", f"/api/reader/pages/{pages[1]['id']}")
@@ -246,6 +256,59 @@ class ReaderTest(unittest.TestCase):
         bubbles = self.ctx.core.run(lambda: self.ctx.host.session.project.bubbles(page["id"]))
         self.assertEqual((bubbles[0].source, bubbles[0].source_origin), ("改过的原文", "manual"))
 
+
+    def test_a_window_left_on_another_chapter_neither_reads_nor_writes_the_one_open_now(self):
+        # Two chapters made alike: page 1, line 1 carry the same text, so the old snapshot of one
+        # would match the other. Window A shows chapter 1; window B then opens chapter 2.
+        book, paths = self.book("窗口第1话", "窗口第2话")
+        one = self.ok("POST", "/api/reader/open", json={"bookId": book})
+        page = one["pages"][0]
+        bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
+        edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        a = self.reading
+        two = self.ok("POST", "/api/reader/open", json={"bookId": book, "chapterId": one["chapters"][1]["id"]})
+        b = self.reading
+        self.assertNotEqual(a, b)
+
+        # A's save of a line of chapter 1 is refused: chapter 2 is the one open now.
+        self.refused("POST", "/api/reader/save", 404, "阅读器已在别处换了章节或关闭", headers={"X-Reading-Id": a},
+                     json={"pageId": page["id"], "bubbleId": bubble, "base": edit["base"],
+                           "fields": {"translation": "只属于第一章"}})
+        for request in (("GET", f"/api/reader/pages/{page['id']}"),
+                        ("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}"),
+                        ("POST", "/api/reader/go", {"chapterId": one["chapters"][0]["id"]}),
+                        ("POST", "/api/reader/bookmarks", {"pageId": page["id"], "offset": 0.5})):
+            method, url, *body = request
+            self.refused(method, url, 404, "请从书架重新打开", headers={"X-Reading-Id": a},
+                         **({"json": body[0]} if body else {}))
+        self.refused("GET", f"/api/reader/pages/{page['id']}", 404, "请从书架重新打开", headers={"X-Reading-Id": ""})
+        self.assertEqual(self.api("GET", f"/api/reader/pages/{page['id']}/image", params={"r": a}).status_code, 404)
+
+        def translations():
+            from storage import Project
+            out = []
+            for path in paths:
+                project = Project.open(path, readonly=True)
+                try:
+                    out.append(project.bubbles(project.pages()[0].id)[0].translation)
+                finally:
+                    project.close()
+            return out
+        self.assertEqual(self.ctx.core.run(translations), ["译文1", "译文1"])
+
+        # A's late close (from leaving the reader before) leaves B's chapter open.
+        self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": a})
+        self.assertEqual(self.ok("GET", f"/api/reader/pages/{two['pages'][0]['id']}",
+                                 headers={"X-Reading-Id": b})["lines"][0]["translation"], "译文1")
+        saved = self.ok("POST", "/api/reader/save", headers={"X-Reading-Id": b}, json={
+            "pageId": two["pages"][0]["id"], "bubbleId": bubble, "base": edit["base"],
+            "fields": {"translation": "第二章的新译文"}})
+        self.assertTrue(saved["saved"])
+        self.assertEqual(self.ctx.core.run(translations), ["译文1", "第二章的新译文"])
+        # B's own close does let go of it.
+        self.ok("POST", "/api/reader/close", headers={"X-Reading-Id": b})
+        self.refused("GET", f"/api/reader/pages/{two['pages'][0]['id']}", 404, "请从书架重新打开",
+                     headers={"X-Reading-Id": b})
 
 if __name__ == "__main__":
     unittest.main()

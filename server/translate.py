@@ -596,7 +596,14 @@ class Translation:
             error = str(exc)
         except Exception as exc:  # reported to the page, never raised into the worker
             error = str(exc) or type(exc).__name__
-        run.done = run.total if not (error or (record and record["error"])) else run.done
+        # 停止 while the last text batch was finishing: the text is all saved, but the generated
+        # lettering after it never began. That is a stop, not a finished run.
+        text_ok = record is None or record["status"] == "success"
+        ink_skipped = bool(planned.ink) and ink_result is None and run.cancelled and not error and text_ok
+        if ink_skipped:
+            run.done = len(plan.requests) if plan.targets else 0
+        elif not (error or (record and record["error"])):
+            run.done = run.total
         if record:
             run.lines_done = record["completed_count"]
         run.batch_ids, run.batch_page_ids = [], []
@@ -619,7 +626,10 @@ class Translation:
         if ink_result:
             detail += (f'生成字层 {ink_result["generated"]} 处，本地嵌字 {ink_result["local"]} 处，'
                        f'跳过 {ink_result["skipped"]} 处。')
-        stopped = run.cancelled and (error == STOPPED or (record is not None and record["error"] == STOPPED))
+        elif ink_skipped:
+            detail += f'生成字层 {len(planned.ink)} 处未开始。'
+        stopped = run.cancelled and (error == STOPPED or (record is not None and record["error"] == STOPPED)
+                                     or ink_skipped)
         if stopped:
             error = ""
             detail = f"{STOPPED} {detail}".strip()
@@ -630,7 +640,9 @@ class Translation:
         run.stopped = stopped
         run.detail = detail
         run.error = error
-        run.continue_check = bool(record and record["status"] == "success" and planned.scope == "chapter")
+        # 自动接续 only after a whole chapter ran to its end: never after 停止.
+        run.continue_check = bool(record and record["status"] == "success" and planned.scope == "chapter"
+                                  and not run.cancelled)
         run.message = detail or error
         run.finished = True
         self._publish()

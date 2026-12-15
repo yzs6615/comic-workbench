@@ -71,6 +71,9 @@ async function shelfTab(page: Page, theme: 'light' | 'dark') {
 }
 
 const odometer = (page: Page) => page.locator('.cap-jump');
+/** The reader opening the page shows (its images name it in ?r=), for asking the service as it does. */
+const reading = async (page: Page) =>
+  ({ 'X-Reading-Id': new URL((await page.locator('.rd-lettered').first().getAttribute('src'))!, 'http://x').searchParams.get('r') ?? '' });
 const status = (page: Page) => page.locator('.statusbar');
 
 test('书架: a new book takes chapters in natural order; they move, get read marks and come off the shelf', async ({ page }) => {
@@ -140,7 +143,7 @@ test('阅读: keys turn pages in 0ms, Space and a held press show the original, 
   // Hover a bubble: its outline; hold the press: the original.
   const pageBox = (await page.locator('.rd-page').boundingBox())!;
   const pageId = Number(await page.locator('.rd-page').getAttribute('data-page-id'));
-  const detail = await api<{ regions: { id: number; points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`);
+  const detail = await api<{ regions: { id: number; points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`, undefined, undefined, await reading(page));
   const natural = await page.locator('.rd-lettered').evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight]);
   const centre = (points: [number, number][]) => {
     const cx = points.reduce((s, p) => s + p[0], 0) / points.length;
@@ -296,7 +299,7 @@ test('原位校改: Enter lists the page’s lines; a line is corrected with its
   // A click on the same bubble opens it again, as saved.
   const pageBox = (await page.locator('.rd-page').boundingBox())!;
   const pageId = Number(await page.locator('.rd-page').getAttribute('data-page-id'));
-  const detail = await api<{ regions: { points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`);
+  const detail = await api<{ regions: { points: [number, number][] }[] }>('GET', `/api/reader/pages/${pageId}`, undefined, undefined, await reading(page));
   const natural = await page.locator('.rd-lettered').evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight]);
   const pts = detail.regions[0].points;
   const x = pageBox.x + ((pts.reduce((s, p) => s + p[0], 0) / pts.length) * pageBox.width) / natural[0];

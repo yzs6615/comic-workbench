@@ -188,6 +188,34 @@ class ReviewModeApiTest(unittest.TestCase):
         self.assertIn("大丈夫", adopted["message"])
         self.assertEqual(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["source"], "大丈夫だ")
 
+    def test_dismissing_an_old_doubt_leaves_the_new_one_raised_since(self):
+        # Window A shows a doubt about source A; window B then changes the source and a new doubt
+        # about it comes up. A's 忽略 must not dismiss B's doubt (dismissing mutes that source for good).
+        session = self.ok("POST", "/api/projects/practice")
+        page_id = session["pages"][0]["id"]
+        url = f"/api/session/pages/{page_id}/edit"
+
+        def doubt(source, check):
+            def run():
+                project = self.ctx.host.session.project
+                project.update_bubble(replace(project.bubbles(page_id)[0], source=source, source_origin="ocr"))
+                project.set_source_check(project.bubbles(page_id)[0], check)
+            self.ctx.core.run(run)
+
+        doubt("大丈天です", CHECK)
+        line = self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]
+        seen = {"source": line["source"], "quote": line["check"]["quote"], "fix": line["check"]["fix"]}
+        doubt("大丈天だ", {**CHECK})
+        refused = self.client.request("POST", url, headers=AUTH, json={"op": "dismissCheck", "id": line["id"], **seen})
+        self.assertEqual(refused.status_code, 400, refused.text)
+        self.assertIn("没有忽略", refused.json()["detail"])
+        now = self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]
+        self.assertEqual((now["source"], now["status"]), ("大丈天だ", "doubt"))
+        # As shown now, it is dismissed.
+        self.ok("POST", url, json={"op": "dismissCheck", "id": now["id"], "source": now["source"],
+                                   "quote": now["check"]["quote"], "fix": now["check"]["fix"]})
+        self.assertIsNone(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["check"])
+
 
 if __name__ == "__main__":
     unittest.main()

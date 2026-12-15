@@ -311,6 +311,37 @@ class TranslateTest(unittest.TestCase):
         self.ok("POST", f"/api/session/pages/{self.pages[0]}/edit",
                 json=update(self.client, self.pages[0], ids[0][0], {"translation": "手写"}, AUTH))
 
+    def test_a_stop_during_the_last_text_batch_skips_the_lettering_and_says_so(self):
+        """生成式嵌字, 停止 while the last text batch is out: the text is kept, the generated lettering
+        never begins, and the run is reported stopped at the stage it reached, without 自动接续."""
+        self.chapter(((("Good morning.",), ("Nice work.",))))
+        self.server.delay = 0.8
+        plan = self.plan(scope="chapter", tier="generative", channel="api", endpoint=self.endpoint,
+                         model="test-model", key=SECRET, imageEndpoint=self.endpoint, imageModel="test-image",
+                         imageKey=SECRET)
+        started = self.ok("POST", "/api/translate/start", json={"planId": plan["planId"], "key": SECRET,
+                                                                "imageKey": SECRET, "remember": False})
+        batches = started["batches"]
+        self.assertGreaterEqual(batches, 1)
+        self.assertEqual(started["total"], batches + 2)              # each text batch, then two letterings
+        deadline = time.monotonic() + 15
+        while len(self.server.seen) < batches:                       # the last text batch is out
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        running = self.ok("GET", "/api/translate")
+        self.ok("POST", "/api/translate/stop", json={"token": running["token"]})
+        state = self.wait()
+        self.assertTrue(state["stopped"])
+        self.assertEqual(state["error"], "")
+        self.assertFalse(state["continueCheck"])
+        self.assertEqual((state["done"], state["total"]), (batches, batches + 2))
+        self.assertIn("已停止翻译", state["detail"])
+        self.assertIn("生成字层 2 处未开始", state["detail"])
+        self.assertEqual(len(self.server.seen), batches)            # no image request went out
+        again = self.plan(scope="chapter", tier="generative", channel="api", endpoint=self.endpoint,
+                          model="test-model", imageEndpoint=self.endpoint, imageModel="test-image")
+        self.assertIn("待处理 2 个气泡", again["count"])
+
     def test_accepting_every_suggestion_corrects_doubted_sources_as_the_run_ends(self):
         self.server.check = {"quote": "大丈天", "fix": "大丈夫", "reason": "「天」与「夫」形近。"}
         for mode, source, task in (("anomalies", "大丈天です", "doubt"), ("accept", "大丈夫です", "export")):

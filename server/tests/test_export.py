@@ -172,6 +172,16 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(self.ok("GET", "/api/export/output")["path"], str(folder))
         self.assertEqual(self.ok("GET", "/api/export/plan")["lastOutput"], str(folder))
 
+        # A page file moved away (the folder kept): not 已导出 any more, and it says why.
+        moved = folder / "02.png"
+        moved.rename(self.root / f"挪走-{time.monotonic_ns()}.png")
+        workflow = self.state()
+        self.assertFalse(workflow["exportUpToDate"])
+        self.assertEqual((workflow["task"]["title"], workflow["task"]["action"]), ("导出的成品找不到了", "export"))
+        self.assertFalse(workflow["steps"][4]["done"])
+        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".png"}))
+        self.assertTrue(self.state()["exportUpToDate"])
+
         # An edit after the export: the files no longer match, the step goes out again.
         def touch():
             project = self.ctx.host.session.project
@@ -231,7 +241,7 @@ class ExportTest(unittest.TestCase):
 
         target = self.root / "单页" / "二"
         self.assertEqual(self.ok("POST", "/api/export/exists", json={"kind": "page", "path": str(target), "pageId": page}),
-                         {"path": str(target) + ".png", "exists": False})
+                         {"path": str(target) + ".png", "exists": False, "seen": ""})
         result = self.wait(self.ok("POST", "/api/export/file",
                                    json={"kind": "page", "path": str(target) + ".webp", "pageId": page}))
         self.assertEqual(result["message"], f"已导出到 {target}.webp")
@@ -247,6 +257,63 @@ class ExportTest(unittest.TestCase):
                                                                     "pageId": page})
         self.refused("POST", "/api/export/file", 404, "找不到这一页", json={"kind": "page", "path": str(target),
                                                                        "pageId": 99999})
+
+    def test_a_file_that_appears_or_changes_while_exporting_is_never_replaced_unasked(self):
+        import exports
+        path = self.chapter(2)
+        target = self.folder() / f"{path.stem}.cbz"
+        real = exports._render
+
+        def meanwhile(write):
+            """exports._render, with ``write`` done to the target once, as page 1 is drawn."""
+            done = []
+
+            def render(project, page_id):
+                if not done:
+                    done.append(True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    write()
+                return real(project, page_id)
+            return mock.patch.object(exports, "_render", render)
+
+        def old_book(name="old.png"):
+            with ZipFile(target, "w") as archive:
+                archive.writestr(name, b"x")
+
+        def names():
+            with ZipFile(target) as archive:
+                return archive.namelist()
+
+        # Not there when 导出 was pressed, there before it was written (a sync tool): kept.
+        with meanwhile(old_book):
+            error = self.failed(self.ok("POST", "/api/export/start", json={"extension": ".cbz"}))
+        self.assertIn("出现了同名文件，没有覆盖它", error)
+        self.assertEqual(names(), ["old.png"])
+        # Replacing was agreed to, then the file changed again: kept as it is now.
+        with meanwhile(lambda: old_book("newer.png")):
+            error = self.failed(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True}))
+        self.assertIn("确认替换之后又被改过", error)
+        self.assertEqual(names(), ["newer.png"])
+        # Agreed to and unchanged: replaced.
+        self.wait(self.ok("POST", "/api/export/start", json={"extension": ".cbz", "replace": True}))
+        self.assertEqual(names(), ["0001.png", "0002.png"])
+
+        # …另存到…: the same, through what /api/export/exists saw.
+        single = self.root / "另存" / "全章.cbz"
+        single.parent.mkdir(parents=True, exist_ok=True)
+        seen = self.ok("POST", "/api/export/exists", json={"kind": "book", "path": str(single)})["seen"]
+        self.assertEqual(seen, "")
+        target = single
+        with meanwhile(old_book):
+            error = self.failed(self.ok("POST", "/api/export/file", json={"kind": "book", "path": str(single), "seen": seen}))
+        self.assertIn("出现了同名文件", error)
+        self.assertEqual(names(), ["old.png"])
+        seen = self.ok("POST", "/api/export/exists", json={"kind": "book", "path": str(single)})["seen"]
+        self.wait(self.ok("POST", "/api/export/file", json={"kind": "book", "path": str(single), "seen": seen}))
+        self.assertEqual(names(), ["0001.png", "0002.png"])
+        leftovers = [p.name for folder in (self.folder(), single.parent) for p in folder.iterdir()
+                     if p.name.startswith(".comic-export-")]
+        self.assertEqual(leftovers, [])
 
     def test_export_waits_for_translation_and_dialogue_finding(self):
         self.chapter(1)

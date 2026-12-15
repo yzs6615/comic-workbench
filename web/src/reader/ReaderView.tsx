@@ -125,6 +125,9 @@ export function ReaderView() {
   const pages = useMemo(() => data?.pages ?? [], [data]);
   // Images are cached by the browser: their address names the chapter, since page ids repeat.
   const chapterKey = data?.chapter?.id ?? 0;
+  // The opening every request below is made for; images name it in ?r= (they cannot send headers).
+  const reading = data?.reading ?? '';
+  const readingRef = useRef('');
   const layout = useMemo(() => layoutOf(pages, mode, index, zoom, box.w, box.h), [pages, mode, index, zoom, box]);
   const live = useRef({ data, layout, mode, zoom, box, view, pages });
   live.current = { data, layout, mode, zoom, box, view, pages };
@@ -223,6 +226,7 @@ export function ReaderView() {
           offset = 0;
         }
         saved.current = '';
+        readingRef.current = d.reading;
         setData(d);
         setDetails({});
         setHover(null);
@@ -249,17 +253,19 @@ export function ReaderView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.stamp]);
 
-  // Leaving: write where reading stopped, then let go of the chapter.
+  // Leaving: write where reading stopped, then let go of the chapter. Only this opening: a close
+  // that arrives late never closes the chapter opened again since (here or in another window).
   useEffect(
     () => () => {
-      void saveNow().finally(() => void api('POST', '/api/reader/close').catch(() => undefined));
+      const opening = readingRef.current;
+      void saveNow().finally(() => void api('POST', '/api/reader/close', undefined, { reading: opening }).catch(() => undefined));
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
   const openChapter = (chapterId: number, edge?: 'first' | 'last') =>
-    load(() => api<ReaderData>('POST', '/api/reader/go', { chapterId }), edge);
+    load(() => api<ReaderData>('POST', '/api/reader/go', { chapterId }, { reading: readingRef.current }), edge);
 
   const chapterAt = data?.chapter ? data.chapters.findIndex((c) => c.id === data.chapter!.id) : -1;
   const changeChapter = (delta: number) => {
@@ -356,7 +362,7 @@ export function ReaderView() {
     const key = `${page.id}:${page.stamp}`;
     const pending = inflight.current.get(key);
     if (pending) return pending;
-    const request = api<ReaderPageDetail>('GET', `/api/reader/pages/${page.id}`)
+    const request = api<ReaderPageDetail>('GET', `/api/reader/pages/${page.id}`, undefined, { reading: readingRef.current })
       .then((detail) => {
         if (asked !== generation.current) return null;
         setDetails((all) => ({ ...all, [page.id]: { ...detail, stamp: page.stamp } }));
@@ -394,9 +400,9 @@ export function ReaderView() {
     if (mode !== 'paged') return;
     for (const i of [index + 1, index - 1]) {
       const page = pages[i];
-      if (page) new Image().src = assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp });
+      if (page) new Image().src = assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp, r: reading });
     }
-  }, [mode, index, pages, chapterKey]);
+  }, [mode, index, pages, chapterKey, reading]);
 
   const hitAt = (clientX: number, clientY: number) => {
     const el = scroller.current;
@@ -437,7 +443,7 @@ export function ReaderView() {
     const detail = details[target.pageId] ?? (await fetchDetail(pages[page]));
     const line = detail?.lines.find((l) => l.id === target.id);
     setHover(null);
-    setEditing({ pageId: target.pageId, bubbleId: target.id, page: page + 1, line: line?.number ?? 0 });
+    setEditing({ pageId: target.pageId, bubbleId: target.id, page: page + 1, line: line?.number ?? 0, reading: readingRef.current });
   };
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -602,7 +608,7 @@ export function ReaderView() {
       const result = await api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
         pageId: pages[i].id,
         offset,
-      });
+      }, { reading: readingRef.current });
       setData((d) => d && { ...d, bookmarks: result.bookmarks });
       wb.say(result.message);
     } catch (error) {
@@ -613,7 +619,7 @@ export function ReaderView() {
 
   const removeBookmark = async (mark: ReaderBookmark) => {
     try {
-      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`);
+      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading: readingRef.current });
       setData((d) => d && { ...d, bookmarks: result.bookmarks });
       wb.say(`已移出书签：${mark.label}`);
     } catch (error) {
@@ -848,13 +854,13 @@ export function ReaderView() {
                 <div key={page.id} className="rd-page" style={{ left: r.x, top: r.y, width: r.w, height: r.h }} data-page={i + 1} data-page-id={page.id}>
                   <img
                     className="rd-source"
-                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { layer: 'source', c: chapterKey, k: page.stamp })}
+                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { layer: 'source', c: chapterKey, k: page.stamp, r: reading })}
                     alt={showOriginal ? `第 ${i + 1} 页原图` : ''}
                     draggable={false}
                   />
                   <img
                     className="rd-lettered"
-                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp })}
+                    src={assetUrl(`/api/reader/pages/${page.id}/image`, { c: chapterKey, k: page.stamp, r: reading })}
                     alt={showOriginal ? '' : `第 ${i + 1} 页`}
                     draggable={false}
                     data-hidden={showOriginal || undefined}

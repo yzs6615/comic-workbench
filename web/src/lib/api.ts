@@ -42,6 +42,9 @@ export interface ApiOptions {
   open?: string | null;
   /** Let the request finish even if the page is being closed (the last save before leaving). */
   keepalive?: boolean;
+  /** The reader opening this request belongs to (ReaderData.reading): refused once the reader was
+   *  closed or another chapter opened in its place, here or in another window. */
+  reading?: string | null;
 }
 
 export async function api<T>(method: string, path: string, body?: unknown, options: ApiOptions = {}): Promise<T> {
@@ -53,6 +56,7 @@ export async function api<T>(method: string, path: string, body?: unknown, optio
         Authorization: `Bearer ${launch.token}`,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(options.open ? { 'X-Open-Id': options.open } : {}),
+        ...(options.reading ? { 'X-Reading-Id': options.reading } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       keepalive: options.keepalive || undefined,

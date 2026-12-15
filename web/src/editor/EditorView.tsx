@@ -614,8 +614,13 @@ function OcrResultSheet() {
       : '识别出的原文还没有替换到对白里。',
   });
   if (!result) return null;
-  // A corrected reading is work: closing without using it asks first.
-  const tryClose = () => (corrected || theirs !== null ? setAsking(true) : close());
+  // A corrected reading is work: closing without using it asks first. While it is being written the
+  // sheet stays and takes no more typing: the text sent is the text shown, and a refusal finds it here.
+  const tryClose = () => {
+    if (saving) return;
+    if (corrected || theirs !== null) setAsking(true);
+    else close();
+  };
   if (asking) {
     return (
       <AskDiscard eyebrow={<Eyebrow no="03" zh="識別" en="RECOGNISED" />} title="放弃改过的识别结果？"
@@ -627,7 +632,7 @@ function OcrResultSheet() {
     <Sheet eyebrow={<Eyebrow no="03" zh="識別" en="RECOGNISED" />} title="识别出的原文" detail="核对后替换这处对白的原文；译文保持不变。" onClose={tryClose}
       footer={
         <>
-          <button type="button" className="btn btn-quiet" onClick={theirs !== null ? close : tryClose}>
+          <button type="button" className="btn btn-quiet" disabled={saving} onClick={theirs !== null ? close : tryClose}>
             {theirs !== null ? '保留现在的原文' : '取消'}
           </button>
           <button type="button" className="btn btn-primary" disabled={!text.trim() || saving} onClick={() => void replace()}>
@@ -651,7 +656,7 @@ function OcrResultSheet() {
       )}
       <label className="sheet-field">
         <span className="field-label">识别结果</span>
-        <textarea ref={field} className="field" rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
+        <textarea ref={field} className="field" rows={4} value={text} readOnly={saving} onChange={(e) => setText(e.target.value)} autoFocus />
       </label>
     </Sheet>
   );

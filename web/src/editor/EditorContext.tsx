@@ -381,7 +381,7 @@ function useEditorState() {
     else if (t.detail) say(t.detail, 'info', 12000);
     // resume_pending_continuation("check"), by 校对方式: the first 原文疑点 when there is one; 整章校对
     // when every line waits for 定稿; 选择导出格式 when the chapter is ready to export.
-    if (t.continueCheck && wb.prefs.autoContinue) {
+    if (t.continueCheck && !t.stopped && wb.prefs.autoContinue) {
       setTimeout(() => {
         const action = live.current.session.workflow.task.action;
         if (action === 'doubt') continueRef.current.doubt();
@@ -426,15 +426,16 @@ function useEditorState() {
   useEffect(() => registerPending({
     flush: () => drafts.flushAll(),
     retry: () => drafts.retryAll(),
-    // Words still waiting for their typing delay are saved by flush, or sent by the beacon when the
-    // tab goes away, so a quick close of the tab after typing does not ask. A refused change needs
-    // the user, and so does a line whose earlier save is unanswered: a request sent as the tab goes
-    // would name words the service may no longer hold, and be refused with nobody left to see it.
-    dirty: () => drafts.unsaved().some((line) => line.refusal !== null || line.sending),
+    // Anything typed that the service has not taken yet counts: words still waiting for their typing
+    // delay too. Ways out inside the workbench save them first (flush), so they ask only when a save
+    // is refused; but when the tab itself goes away the last request can only be sent blind (the
+    // beacon) and, refused because the line changed elsewhere, nobody would be left to see it. So
+    // the browser asks first, and staying lets the save go on in its usual order.
+    dirty: () => drafts.unsaved().length > 0,
     discard: () => drafts.discardAll(),
     beacon: () => drafts.beacon(),
     describe: () => {
-      const items = drafts.unsaved().filter((line) => line.refusal !== null || line.sending);
+      const items = drafts.unsaved();
       const order = live.current.session.pages.map((p) => p.id);
       const where = [...new Set(items.map((i) => order.indexOf(i.page) + 1))].filter((n) => n > 0)
         .sort((a, b) => a - b).map((n) => `第 ${n} 页`).join('、');
@@ -444,7 +445,7 @@ function useEditorState() {
       return `${where || '本章'}有 ${items.length} 句对白的修改还没有保存`
         + (elsewhere ? '：这句在别处改过了，要先选用哪一版。'
           : reason ? `：${reason.replace(/。$/, '')}。`
-          : saving ? '：上一次保存还没有回应，稍等一下再离开。' : '。');
+          : saving ? '：正在保存，稍等一下再离开。' : '。');
     },
     focus: () => {
       const first = drafts.unsaved().find((line) => line.refusal !== null) ?? drafts.unsaved()[0];
@@ -520,8 +521,11 @@ function useEditorState() {
   /** 采用 / 忽略 one 原文疑点. Unless every line is proofread (逐句定稿), the next doubt comes up at
    *  once: with nothing else waiting, handling the doubts is the whole of proofreading. */
   const resolveDoubt = useCallback(
-    async (op: 'adoptCheck' | 'dismissCheck', id: number, shown: Record<string, unknown> = {}) => {
-      const response = await edit(op, { id, ...shown });
+    async (op: 'adoptCheck' | 'dismissCheck', id: number, shown: { source: string; quote: string; fix: string },
+      page: number | null = live.current.pageId) => {
+      if (page === null) return;
+      // Sent for the page the doubt was shown on, whatever page is open by the time it goes.
+      const response = await edit(op, { id, ...shown }, { pageId: page });
       if (!response?.changed || live.current.review === 'every') return;
       const l = response.lines;
       const found = nextPlace(l.doubts, l, response.session.pages.map((x) => x.id), live.current.pageId, id);
@@ -541,11 +545,12 @@ function useEditorState() {
   const adoptDoubt = useCallback(
     async (id: number, shown: { source: string; quote: string; fix: string }) => {
       const page = live.current.pageId;
-      if (page !== null && !(await drafts.flushLine(page, id))) {
+      if (page === null) return;
+      if (!(await drafts.flushLine(page, id))) {
         say('这句的修改还没有保存成功，没有采用建议。请先处理保存提示。', 'warn');
         return;
       }
-      await resolveDoubt('adoptCheck', id, shown);
+      await resolveDoubt('adoptCheck', id, shown, page);
     },
     [drafts, resolveDoubt, say],
   );
@@ -861,11 +866,19 @@ function useEditorState() {
       // From the canvas (no field of its own): everything typed is saved first; the line being
       // made final must be saved (a refused change of another line stays where it is).
       const here = live.current;
+      // The line Ctrl+Enter was pressed on: only that one is made final.
+      const target = { page: here.pageId, id: here.selectedId };
       const own = here.pageId !== null && here.selectedId !== null ? drafts.flushLine(here.pageId, here.selectedId) : Promise.resolve(true);
       const saved = flush ? await flush() : (await Promise.all([own, flushAll()]))[0];
       if (!saved) {
         say('这句的新译文没能保存，所以没有定稿，也没有跳到下一句。按提示改好后再按 Ctrl+Enter。', 'warn', 12000);
         setFocusRequest({ field: 'translation', stamp: Date.now() });
+        return;
+      }
+      // Another page or line chosen while the save was on its way: the one chosen now is not made
+      // final in its place (its wording could even match), and the view is left where it was taken.
+      if (live.current.pageId !== target.page || live.current.selectedId !== target.id) {
+        say('保存期间换了页面或句子，这次没有定稿。回到那句再按 Ctrl+Enter。', 'warn', 8000);
         return;
       }
       const { selectedId: id, detail: page } = live.current;
@@ -879,7 +892,7 @@ function useEditorState() {
         }
         if (bubble && bubble.state !== 'confirmed') {
           // Names the wording made final: the one in the field, else the one the canvas shows.
-          const result = await edit('confirm', { id, text: text ?? bubble.translation });
+          const result = await edit('confirm', { id, text: text ?? bubble.translation }, target.page === null ? {} : { pageId: target.page });
           if (!result || !result.confirmed) {
             if (!result) setFocusRequest({ field: 'translation', stamp: Date.now() });
             return;
@@ -910,10 +923,15 @@ function useEditorState() {
       say('还有修改没有保存成功，没有定稿。请先处理保存提示。', 'warn');
       return;
     }
+    // Only the page the button was pressed on: another page turned to while saving is not made final.
+    if (live.current.pageId !== page || live.current.detail?.page.id !== page) {
+      say('保存期间换了页面，这次没有定稿。回到那一页再选「本页机器草稿全部定稿」。', 'warn', 8000);
+      return;
+    }
     const shown = Object.fromEntries((live.current.detail?.bubbles ?? [])
       .filter((b) => b.state === 'machine' && b.translation.trim())
       .map((b) => [String(b.id), b.translation]));
-    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown });
+    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown }, { pageId: page });
     if (!response && live.current.pageId === page) void loadPage(page, live.current.selectedId);
   }, [drafts, edit, loadPage, say]);
 
@@ -1339,6 +1357,20 @@ function useEditorState() {
     }
   }, [fail, say, wb]);
 
+  /** Before anything is exported: every change typed is saved and every edit on its way answered,
+   *  so the file is drawn from what the chapter really holds. A change that could not be saved (a
+   *  refusal, or a line changed elsewhere waiting for the choice) stops the export and is shown. */
+  const settleForExport = useCallback(async (): Promise<boolean> => {
+    await queue.current.catch(() => undefined);
+    const saved = await drafts.flushAll();
+    await queue.current.catch(() => undefined);
+    if (saved) return true;
+    say('还有对白的修改没有保存成功，没有导出。请先处理保存提示（在别处改过的句子要先选用哪一版），再导出。', 'warn', 12000);
+    const first = drafts.unsaved().find((line) => line.refusal !== null) ?? drafts.unsaved()[0];
+    if (first) void goToLine(first.page, first.id, true);
+    return false;
+  }, [drafts, goToLine, say]);
+
   /** export_current, export_sound_effects, export_book: a save dialog, then one file. */
   const exportFile = useCallback(
     async (kind: ExportKind) => {
@@ -1350,18 +1382,26 @@ function useEditorState() {
       if (wb.busy) return;
       setMenu(null);
       const pageId = kind === 'book' ? null : live.current.pageId;
+      if (!(await settleForExport())) return;
       try {
         const query = new URLSearchParams({ kind, ...(pageId !== null ? { pageId: String(pageId) } : {}) });
         const suggestion = await api<{ folder: string; name: string }>('GET', `/api/export/suggest?${query}`);
         const chosen = await shell.pickSave(suggestion.folder, suggestion.name, kind);
         if (!chosen) return;
-        const target = await api<{ path: string; exists: boolean }>('POST', '/api/export/exists', { kind, path: chosen, pageId });
+        const target = await api<{ path: string; exists: boolean; seen: string }>('POST', '/api/export/exists', { kind, path: chosen, pageId });
         // The system dialog already asked before replacing; the browser preview asks here.
         if (target.exists && !shell.hasDialogs()
           && !window.confirm(`「${target.path.split(/[\\/]/).pop()}」已经存在，要替换它吗？`)) return;
+        // Anything typed while the dialog was open is saved too; the page is still the one asked for.
+        if (!(await settleForExport())) return;
+        if (pageId !== null && live.current.pageId !== pageId) {
+          say('选择保存位置期间换了页面，没有导出。请回到那一页再导出。', 'warn');
+          return;
+        }
         const title = '正在导出…';
         wb.setBusy({ title, message: title, done: 0, total: 0 });
-        const job = await api<Job<{ path: string; message: string }>>('POST', '/api/export/file', { kind, path: target.path, pageId });
+        // ``seen``: the file there that replacing was agreed to; one that appears or changes meanwhile stays.
+        const job = await api<Job<{ path: string; message: string }>>('POST', '/api/export/file', { kind, path: target.path, pageId, seen: target.seen });
         const result = await waitJob(job, (j) => wb.setBusy({ title, message: j.message || title, done: j.done, total: j.total }));
         say(result.message, 'info', 15000, { label: '打开位置', run: () => void wb.reveal(result.path) });
       } catch (error) {
@@ -1370,7 +1410,7 @@ function useEditorState() {
         wb.setBusy(null);
       }
     },
-    [exportBlocked, fail, say, wb],
+    [exportBlocked, fail, say, settleForExport, wb],
   );
 
   /** start_ocr(True): read the selected region, then confirm the text before it replaces the source. */
@@ -1507,7 +1547,7 @@ function useEditorState() {
     zoom, menu, working, focusRequest, helpOpen, renaming, ocrResult, refindAsk, ocrLanguage, canvas, copiedText,
     translating, historyOpen, setTranslating, setHistoryOpen, openTranslation, retranslateSelected, stopTranslation,
     review, setReview, openReview, closeReview,
-    exporting, setExporting, openExport, openOutput, exportFile,
+    exporting, setExporting, openExport, openOutput, exportFile, settleForExport,
     roleRoom, openRoles, closeRoles, retryRoles, advising, setAdvising, openAdvice, notesOpen, setNotesOpen, openNotes,
     variantFor, setVariantFor, openVariants, sizesOpen, setSizesOpen, openSizes, chapterWriting,
     effectEdit, setEffectEdit, effectsPreview, setEffectsPreview, startEffectDraw, editEffect, saveEffect, toggleEffect,

@@ -8,15 +8,15 @@ export function server(): { origin: string; token: string } {
 
 /** A request as the page makes it: a write names the chapter opening it is for (X-Open-Id), the
  *  one open when it is sent; ``open`` names another (or '' for none) to test a refusal. */
-export async function api<T = unknown>(method: string, url: string, body?: unknown, open?: string): Promise<T> {
-  const response = await apiResponse(method, url, body, open);
+export async function api<T = unknown>(method: string, url: string, body?: unknown, open?: string, extra: Record<string, string> = {}): Promise<T> {
+  const response = await apiResponse(method, url, body, open, extra);
   if (!response.ok) throw new Error(`${method} ${url} → ${response.status} ${await response.text()}`);
   return (await response.json()) as T;
 }
 
-export async function apiResponse(method: string, url: string, body?: unknown, open?: string): Promise<Response> {
+export async function apiResponse(method: string, url: string, body?: unknown, open?: string, extra: Record<string, string> = {}): Promise<Response> {
   const { origin, token } = server();
-  const headers: Record<string, string> = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...extra };
   if (open === undefined && method !== 'GET') {
     const state = await fetch(origin + '/api/session/state', { headers: { Authorization: `Bearer ${token}` } });
     open = ((await state.json()) as { session: { openId?: string } | null }).session?.openId ?? '';

@@ -113,6 +113,7 @@ def compute_workflow_state(
     selected_bubble=None,
     last_output: Path | None = None,
     output_revision=None,
+    output_files=(),
     review_mode: str = "every",
 ) -> WorkflowSnapshot:
     """Single source of truth for chapter progress, next task, and export freshness."""
@@ -121,19 +122,29 @@ def compute_workflow_state(
     rev = project.edit_revision()
     # Outside 逐句定稿 a translated line is ready as it is; only 原文疑点 hold the chapter back.
     ready = n["final"] if review_mode == "every" else n["translated"]
-    export_up_to_date = bool(
+    complete = bool(
         not running
-        and last_output is not None
-        and last_output.is_dir()
-        and output_revision == rev
         and n["pages"]
         and ready == n["regions"]
         and not n["doubts"]
         and n["scanned"] == n["pages"]
         and scan["failed"] == 0
     )
+    # Exported from the chapter as it is now (nothing changed since)…
+    unchanged = last_output is not None and output_revision == rev
+    # …and what was written is still there: the folder, and every file the export made.
+    present = bool(last_output is not None and last_output.is_dir()
+                   and all(Path(f).is_file() for f in output_files))
+    export_up_to_date = complete and unchanged and present
     blank = len(project.empty_sources()) if n["regions"] > n["translated"] else 0
-    if export_up_to_date:
+    if complete and unchanged and not present:
+        task = Task(
+            "导出的成品找不到了",
+            "工程没有改动，但上次导出的文件已被移走或删除。重新导出一次即可。",
+            "重新导出",
+            "export",
+        )
+    elif export_up_to_date:
         task = Task(
             f"已导出全章 {n['pages']} 页",
             "打开文件夹查看成品。要换格式，请按 Ctrl + Alt + E。",

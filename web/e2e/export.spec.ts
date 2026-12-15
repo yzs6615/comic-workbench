@@ -196,3 +196,60 @@ test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere;
   await page.keyboard.press('Escape');
   await expect(sheet).toHaveCount(0);
 });
+
+test('an export waits for the typed change to be saved, and stops at one changed in another window', async ({ page }) => {
+  await api('PUT', '/api/prefs', { theme: 'light', largeText: false, autoFind: false, autoContinue: false, tint: true, railOpen: true, inspectorOpen: true });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  await page.getByRole('button', { name: '试用示例' }).first().click();
+  await page.locator('.cv-page').waitFor();
+  const field = page.locator('#f-translation');
+  await expect(field).toBeFocused();
+  const s = await api<State>('GET', '/api/session/state');
+  const pageId = s.session.pages[0].id;
+  const [one] = (await api<Detail>('GET', `/api/session/pages/${pageId}`)).bubbles;
+  const order: string[] = [];
+  page.on('request', (request) => {
+    if (/\/api\/export\/(suggest|exists|file)/.test(request.url())) order.push(new URL(request.url()).pathname);
+  });
+  // The save of what is typed is held back; 导出当前页 is chosen meanwhile.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op === 'update' && body.fields && 'translation' in body.fields) {
+      order.push('save');
+      await held;
+    }
+    await route.continue();
+  });
+  await field.press('End');
+  await field.pressSequentially('！');
+  const target = path.join(ELSEWHERE, '等保存.png');
+  page.once('dialog', (dialog) => void dialog.accept(target));
+  const flow = page.getByRole('group', { name: /章节流程/ });
+  await flow.getByRole('button', { name: /^导出/ }).click();
+  await page.getByRole('menu', { name: '导出' }).locator('[role^="menuitem"]').filter({ hasText: /^导出当前页/ }).click();
+  await page.waitForTimeout(800);
+  expect(order).toEqual(['save']);                 // nothing about the export left while the save was out
+  release();
+  await expect(page.locator('.sb-message')).toHaveText(`已导出到 ${target}`);
+  expect(order).toEqual(['save', '/api/export/suggest', '/api/export/exists', '/api/export/file']);
+  expect((await api<Detail>('GET', `/api/session/pages/${pageId}`)).bubbles[0].translation).toBe(`${one.translation}！`);
+  await page.unroute('**/api/session/pages/*/edit');
+
+  // Another window rewrites the line; what is typed here waits for the choice: no export.
+  await updateLine(pageId, one.id, { translation: 'OTHER NEW' });
+  await field.focus();
+  await field.press('End');
+  await field.pressSequentially('？');
+  await expect(page.locator('.conflict-note')).toBeVisible();
+  order.length = 0;
+  await flow.getByRole('button', { name: /^导出/ }).click();
+  await page.getByRole('menu', { name: '导出' }).locator('[role^="menuitem"]').filter({ hasText: /^导出当前页/ }).click();
+  await expect(page.locator('.sb-message')).toContainText('还有对白的修改没有保存成功，没有导出');
+  expect(order).toEqual([]);
+  await expect(page.locator('.conflict-note')).toBeVisible();
+  await page.locator('.conflict-note').getByRole('button', { name: '改用这一版' }).click();
+  await expect(field).toHaveValue('OTHER NEW');
+});

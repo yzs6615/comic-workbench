@@ -400,7 +400,8 @@ function useWorkbenchState() {
    *  is chosen only once that is done, so the reader never ends on another tab than the one asked. */
   const closeReader = useCallback(async (tab: HomeTab = 'shelf') => {
     if (!(await settleEdits())) return;
-    void api('POST', '/api/reader/close').catch(() => undefined);
+    // The reader lets go of its chapter itself as it closes, naming its own opening: a second,
+    // anonymous close sent from here could arrive late and close the chapter opened after it.
     setReading(null);
     setHomeTab(tab);
     setView('home');

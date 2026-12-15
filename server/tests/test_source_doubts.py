@@ -133,7 +133,16 @@ class DoubtEditorTest(unittest.TestCase):
         self.assertEqual(first["check"]["quoteMeaning"], MEANINGS["quote_meaning"])
         self.assertEqual(first["check"]["fixMeaning"], MEANINGS["fix_meaning"])
 
-        self.ok("POST", f"/api/session/pages/{page_id}/edit", json={"op": "dismissCheck", "id": first["id"]})
+        shown = {"source": first["source"], "quote": first["check"]["quote"], "fix": first["check"]["fix"]}
+        url = f"/api/session/pages/{page_id}/edit"
+        # It names the doubt it dismisses: nothing named, or another one than the line's now, is refused.
+        for body, words in (({}, "没有说明忽略的是哪一条"),
+                            ({**shown, "fix": "別の読み"}, "没有忽略")):
+            response = self.client.request("POST", url, headers=AUTH, json={"op": "dismissCheck", "id": first["id"], **body})
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertIn(words, response.json()["detail"])
+        self.assertEqual(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["status"], "doubt")
+        self.ok("POST", url, json={"op": "dismissCheck", "id": first["id"], **shown})
         again = self.ctx.core.run(lambda: self.ctx.host.session.project.set_source_check(
             self.ctx.host.session.project.bubbles(page_id)[0], CHECK))
         self.assertFalse(again, "the next translation's doubt about the same text is not recorded")

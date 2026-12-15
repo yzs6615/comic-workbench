@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -504,6 +504,8 @@ class ExportFileBody(BaseModel):
     kind: str = Field(pattern="^(page|effects|book)$")
     path: str = Field(max_length=4096)
     pageId: int | None = None
+    # The file there that the user agreed to replace, as /api/export/exists described it.
+    seen: str = Field(default="", max_length=64)
 
 
 _SAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -980,9 +982,9 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.post("/api/export/start")
     async def export_start(body: ExportBody):
         ensure_exportable()
-        target = await core.call(export.check, body.extension, body.folder or None, body.replace)
+        target, seen = await core.call(export.check, body.extension, body.folder or None, body.replace)
         return jobs.start("export", "正在导出整章…",
-                          lambda job: export.run(job, body.extension, target, body.direction)).as_dict()
+                          lambda job: export.run(job, body.extension, target, body.direction, seen)).as_dict()
 
     @app.get("/api/export/output")
     async def export_output():
@@ -1001,7 +1003,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         ensure_exportable()
         await core.call(export.file_target, body.kind, body.path, body.pageId)
         return jobs.start("export", "正在导出…",
-                          lambda job: export.write_file(job, body.kind, body.path, body.pageId)).as_dict()
+                          lambda job: export.write_file(job, body.kind, body.path, body.pageId, body.seen)).as_dict()
 
     # -- 作品书架 (shelf_dialog.ShelfDialog) and the reader (reader_dialog, reader_edit)
 
@@ -1048,23 +1050,28 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     async def reader_open(body: ReaderOpenBody):
         return await core.call(reader.open, body.bookId, body.chapterId)
 
+    # Everything asked of the open chapter names the opening it was made for (X-Reading-Id, or ?r=
+    # for an <img>), checked in the core thread right before it runs: see Reader.within.
+    Reading = Header("", alias="X-Reading-Id", max_length=64)
+
     @app.post("/api/reader/go")
-    async def reader_go(body: ReaderGoBody):
-        return await core.call(reader.go, body.chapterId)
+    async def reader_go(body: ReaderGoBody, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.go, body.chapterId)
 
     @app.post("/api/reader/close")
-    async def reader_close():
-        await core.call(reader.close)
+    async def reader_close(reading: str = Reading):
+        # Without an opening (tests, shutting down) everything is let go of.
+        await core.call(reader.close_reading if reading else reader.close, *([reading] if reading else []))
         return {"ok": True}
 
     @app.get("/api/reader/pages/{page_id}")
-    async def reader_page(page_id: int):
-        return await core.call(reader.page, page_id)
+    async def reader_page(page_id: int, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.page, page_id)
 
     @app.get("/api/reader/pages/{page_id}/image")
     async def reader_image(page_id: int, layer: str = Query("translated", pattern="^(translated|source)$"),
-                           k: str = Query("", max_length=64)):
-        data, kind = await core.call(reader.image, page_id, layer)
+                           k: str = Query("", max_length=64), r: str = Query("", max_length=64)):
+        data, kind = await core.call(reader.within, r, reader.image, page_id, layer)
         return Response(data, media_type=kind, headers={"cache-control": "private, max-age=600"})
 
     @app.post("/api/reader/progress")
@@ -1073,20 +1080,21 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return {"ok": True}
 
     @app.post("/api/reader/bookmarks")
-    async def reader_bookmark(body: BookmarkBody):
-        return await core.call(reader.add_bookmark, body.pageId, body.offset)
+    async def reader_bookmark(body: BookmarkBody, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.add_bookmark, body.pageId, body.offset)
 
     @app.delete("/api/reader/bookmarks/{bookmark_id}")
-    async def reader_unbookmark(bookmark_id: int):
-        return await core.call(reader.remove_bookmark, bookmark_id)
+    async def reader_unbookmark(bookmark_id: int, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.remove_bookmark, bookmark_id)
 
     @app.get("/api/reader/pages/{page_id}/bubbles/{bubble_id}")
-    async def reader_edit(page_id: int, bubble_id: int):
-        return await core.call(reader.edit, page_id, bubble_id)
+    async def reader_edit(page_id: int, bubble_id: int, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.edit, page_id, bubble_id)
 
     @app.post("/api/reader/draft")
-    async def reader_draft(body: ReaderDraftBody):
-        return await core.call(reader.draft, body.pageId, body.bubbleId, body.fields.model_dump(exclude_none=True))
+    async def reader_draft(body: ReaderDraftBody, reading: str = Reading):
+        return await core.call(reader.within, reading, reader.draft, body.pageId, body.bubbleId,
+                               body.fields.model_dump(exclude_none=True))
 
     @app.get("/api/reader/draft.png")
     async def reader_draft_png(k: str = Query(min_length=1, max_length=64)):
@@ -1094,13 +1102,14 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
         return Response(data, media_type="image/png", headers={"cache-control": "private, max-age=600"})
 
     @app.post("/api/reader/save")
-    async def reader_save(body: ReaderSaveBody):
+    async def reader_save(body: ReaderSaveBody, reading: str = Reading):
         # The chapter open in the editor waits like any other edit of it.
         if await core.call(lambda: reader.chapter is not None and reader._is_session(reader.chapter.path)):
             ensure_quiet()
             if scan.running():
                 raise RuntimeError("正在找对白，完成或停止后再修改。")
-        return await core.call(reader.save, body.pageId, body.bubbleId, body.base,
+        # Checked and written in one core call: the chapter saved to is the one the line was shown in.
+        return await core.call(reader.within, reading, reader.save, body.pageId, body.bubbleId, body.base,
                                body.fields.model_dump(exclude_none=True))
 
     @app.get("/api/events")

@@ -113,8 +113,8 @@ function beaconAll() {
 }
 window.addEventListener('pagehide', beaconAll);
 window.addEventListener('beforeunload', (event) => {
-  // A change that cannot simply be sent as the page goes (refused, or its line's earlier save still
-  // unanswered): ask before it is lost.
+  // Anything the service has not taken yet: once the page is gone, a refusal of the last request
+  // would have nobody to tell, so ask before it can be lost.
   if (hasUnsaved()) {
     event.preventDefault();
     event.returnValue = '';

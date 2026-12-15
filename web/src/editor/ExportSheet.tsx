@@ -132,7 +132,13 @@ export function ExportSheet() {
     }
     setAsk(null);
     setError('');
-    setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在导出整章…', result: null, instant: keyed });
+    setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在保存修改…', result: null, instant: keyed });
+    // What is typed is saved first; a change that cannot be saved stops the export (it is shown).
+    if (!(await live.current.ed.settleForExport())) {
+      setRun(IDLE);
+      return;
+    }
+    setRun((r) => ({ ...r, message: '正在导出整章…' }));
     try {
       const job = await api<Job<ExportResult>>('POST', '/api/export/start', { extension, folder, direction, replace });
       const result = await waitJob(job, (j) =>
