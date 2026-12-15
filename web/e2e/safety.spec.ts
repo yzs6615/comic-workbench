@@ -3,7 +3,7 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import path from 'node:path';
 import { DATA } from './global-setup';
-import { api, openWorkbench } from './helpers';
+import { api, apiResponse, openWorkbench } from './helpers';
 
 const RAW = path.join(DATA, 'raw', '灯下的修锁铺', '第01话 开张');
 
@@ -18,13 +18,39 @@ async function detail(index = 0) {
   const id = (await session()).pages[index].id;
   return api<Detail>('GET', `/api/session/pages/${id}`);
 }
-async function job(id: string) {
-  let state = await api<{ status: string; error: string | null }>('GET', `/api/jobs/${id}`);
+async function job<T = unknown>(id: string): Promise<T> {
+  let state = await api<{ status: string; error: string | null; result: T }>('GET', `/api/jobs/${id}`);
   while (state.status === 'running') {
     await new Promise((r) => setTimeout(r, 120));
     state = await api('GET', `/api/jobs/${id}`);
   }
   if (state.status !== 'done') throw new Error(state.error ?? 'job failed');
+  return state.result;
+}
+
+/** 整章校对 makes line 1 the setup of line 2, with 结束 as the secret line 1 must not give away. */
+async function foreshadow() {
+  type Line = { id: number; target: string; base: string };
+  const started = await api<{ id: string }>('POST', '/api/review/scan');
+  const { lines } = await job<{ lines: Line[] }>(started.id);
+  const [setup, reveal] = lines;
+  await api('POST', '/api/review/save', {
+    id: setup.id, base: setup.base, text: setup.target,
+    partner: reveal.id, partnerBase: reveal.base, otherText: reveal.target, secret: '结束',
+  });
+  await api('POST', '/api/review/close');
+}
+
+/** Every translation save the page sends, with the status it got back. */
+function watchSaves(page: Page) {
+  const saves: number[] = [];
+  page.on('response', (response) => {
+    const request = response.request();
+    if (request.method() !== 'POST' || !/\/api\/session\/pages\/\d+\/edit$/.test(request.url())) return;
+    const body = request.postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op === 'update' && body.fields && 'translation' in body.fields) saves.push(response.status());
+  });
+  return saves;
 }
 /** Whether a request is a translation save. */
 function translationSave(route: Route) {
@@ -105,12 +131,13 @@ test('a translation save held up on its way never lands in the chapter opened af
   });
   await page.keyboard.type('！');
   await expect.poll(() => held.length).toBe(1);
-  // Leaving waits a moment for it, says so, and stays; a second try leaves without it.
+  // Leaving waits a moment for it, then asks; only 放弃修改并离开 leaves without it.
   const home = page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' });
   await home.click();
-  await expect(page.locator('.sb-message')).toContainText('还在保存', { timeout: 8000 });
+  const ask = page.getByRole('dialog', { name: '上一处修改还在保存' });
+  await expect(ask).toBeVisible({ timeout: 8000 });
   await expect(page.locator('.cv-page')).toBeVisible();
-  await home.click();
+  await ask.getByRole('button', { name: '放弃修改并离开' }).click();
   await page.getByRole('button', { name: '试用示例' }).first().click();
   await page.locator('.cv-page').waitFor();
   const second = await session();
@@ -154,6 +181,122 @@ test('a late save reply does not pull the view back to the page it came from', a
   await page.waitForTimeout(500);
   await expect(page.locator('.cap-odometer b')).toHaveText('02');
   await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('a save refused by a rule is sent once, not again by itself; Ctrl+Enter tries once more', async ({ page }) => {
+  await practice(page);
+  await foreshadow();
+  const [one] = (await detail()).bubbles;
+  const saves = watchSaves(page);
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('结束');
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]).toBe(400);
+  // Hands off the keyboard: nothing more is sent, and the refusal is said once.
+  await page.waitForTimeout(3000);
+  expect(saves).toHaveLength(1);
+  await expect(page.locator('.toast.error')).toHaveCount(1);
+  await expect(page.locator('#f-translation')).toHaveValue(`${one.translation}结束`);
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+  // Ctrl+Enter is a retry: one more request, refused again, nothing made final, the line stays.
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(() => saves.length).toBe(2);
+  await page.waitForTimeout(1500);
+  expect(saves).toHaveLength(2);
+  const kept = (await detail()).bubbles[0];
+  expect([kept.translation, kept.state]).toEqual([one.translation, one.state]);
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(one.id));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  // Rewritten, it is saved at once.
+  await page.locator('#f-translation').fill('我们走吧，快！');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('我们走吧，快！');
+  expect(saves.at(-1)).toBe(200);
+});
+
+test('leaving with a refused change asks; a double click is one request, and only 放弃 gives it up', async ({ page }) => {
+  await practice(page);
+  await foreshadow();
+  const first = await session();
+  const [one] = (await detail()).bubbles;
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('结束');
+  await expect(page.locator('.toast.error').first()).toBeVisible();
+  const home = page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' });
+  await home.dblclick();
+  const ask = page.getByRole('dialog', { name: '有一处修改没有保存' });
+  await expect(ask).toBeVisible();
+  await expect(ask.getByRole('button', { name: '继续修改' })).toBeFocused();
+  // 继续修改: back in the field, the text still there.
+  await ask.getByRole('button', { name: '继续修改' }).click();
+  await expect(ask).toBeHidden();
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await expect(page.locator('#f-translation')).toHaveValue(`${one.translation}结束`);
+  expect((await session()).path).toBe(first.path);
+  // 重试保存 is refused by the same rule: asked again. Esc is 继续修改.
+  await home.click();
+  await ask.getByRole('button', { name: '重试保存' }).click();
+  await expect(ask).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(ask).toBeHidden();
+  await expect(page.locator('.cv-page')).toBeVisible();
+  // Only 放弃修改并离开 leaves without it.
+  await home.click();
+  await ask.getByRole('button', { name: '放弃修改并离开' }).click();
+  await expect(page.getByRole('button', { name: '试用示例' }).first()).toBeVisible();
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+});
+
+test('a line changed in another window is not overwritten: both versions, and the choice', async ({ page }) => {
+  await practice(page);
+  const [one] = (await detail()).bubbles;
+  const saves = watchSaves(page);
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
+  // Another window of the same chapter rewrites the line.
+  await api('POST', `/api/session/pages/${(await detail()).page.id}/edit`,
+    { op: 'update', id: one.id, fields: { translation: 'OTHER NEW' } });
+  await page.keyboard.type('？');
+  const note = page.locator('.conflict-note');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText('「OTHER NEW」');
+  expect((await detail()).bubbles[0].translation).toBe('OTHER NEW');
+  const sent = saves.length;
+  expect(saves.at(-1)).toBe(409);
+  // Nothing is sent over it by itself, not even when typing on.
+  await page.keyboard.type('？');
+  await page.waitForTimeout(1500);
+  expect(saves).toHaveLength(sent);
+  await expect(page.locator('#f-translation')).toHaveValue(`${one.translation}！？？`);
+  // 改用这一版: their text in the field, and typing on from it saves.
+  await note.getByRole('button', { name: '改用这一版' }).click();
+  await expect(note).toBeHidden();
+  await expect(page.locator('#f-translation')).toHaveValue('OTHER NEW');
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('!');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('OTHER NEW!');
+  // Changed elsewhere again; 保留我的 saves the typed text over it, knowingly.
+  await api('POST', `/api/session/pages/${(await detail()).page.id}/edit`,
+    { op: 'update', id: one.id, fields: { translation: 'THIRD' } });
+  await page.keyboard.type('!');
+  await expect(note).toContainText('「THIRD」');
+  await note.getByRole('button', { name: '保留我的' }).click();
+  await expect(note).toBeHidden();
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('OTHER NEW!!');
+});
+
+test('a write to the chapter that names no opening is refused', async () => {
+  await api('POST', '/api/projects/practice');
+  const d = await detail();
+  const refused = await apiResponse('POST', `/api/session/pages/${d.page.id}/edit`,
+    { op: 'update', id: d.bubbles[0].id, fields: { translation: '没有批次' } }, '');
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { stale: boolean }).stale).toBe(true);
+  expect((await detail()).bubbles[0].translation).toBe(d.bubbles[0].translation);
 });
 
 test('a translation the service refused to save is not finalised by Ctrl+Enter', async ({ page }) => {

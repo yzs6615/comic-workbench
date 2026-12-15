@@ -26,10 +26,13 @@ export class ApiError extends Error {
   status: number;
   /** The request was made for a chapter that is no longer the open one; nothing was written. */
   stale: boolean;
-  constructor(message: string, status: number, stale = false) {
+  /** A typed change refused because the line changed elsewhere: what each field holds now. */
+  conflict: Record<string, string> | null;
+  constructor(message: string, status: number, stale = false, conflict: Record<string, string> | null = null) {
     super(message);
     this.status = status;
     this.stale = stale;
+    this.conflict = conflict;
   }
 }
 
@@ -60,15 +63,17 @@ export async function api<T>(method: string, path: string, body?: unknown, optio
   if (!response.ok) {
     let message = response.status === 401 ? '本地服务拒绝了请求：启动令牌无效，请重新启动工作台。' : `请求失败（${response.status}）`;
     let stale = false;
+    let conflict: Record<string, string> | null = null;
     try {
       const data = await response.json();
       if (data?.detail && typeof data.detail === 'string') message = data.detail;
       else if (Array.isArray(data?.detail)) message = '请求内容不完整，请重试。';
       stale = data?.stale === true;
+      if (data?.conflict && typeof data.conflict === 'object') conflict = data.conflict;
     } catch {
       /* plain-text error */
     }
-    throw new ApiError(message, response.status, stale);
+    throw new ApiError(message, response.status, stale, conflict);
   }
   return (await response.json()) as T;
 }

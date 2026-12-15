@@ -15,6 +15,7 @@ import home_view
 from server import imaging, session_host
 from server.app import AppContext, create_app
 from server.prefs import Folders
+from server.tests.support import PageClient
 
 TOKEN = "test-token-123"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -67,7 +68,7 @@ class ApiTest(unittest.TestCase):
         (dist / "app.js").write_text("console.log(1)", encoding="utf-8")
         cls.folders = Folders(root / "projects", root / "data" / "library.sqlite3")
         cls.ctx = AppContext.create(folders=cls.folders, token=TOKEN, web_root=dist)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.root = root
 
     @classmethod

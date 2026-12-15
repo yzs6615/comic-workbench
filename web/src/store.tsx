@@ -7,6 +7,10 @@ import { currentTheme, paintLarge, paintTheme } from './lib/theme';
 import type { Bootstrap, ImportPlan, Job, Prefs, RecentCard, ScanState, Session, SettingsSection, ShelfBook, Theme, TranslateState } from './lib/types';
 import type { ToastItem } from './components/Chrome';
 
+/** Why leaving the chapter stopped to ask, and what the user chose. */
+export type LeaveReason = 'refused' | 'slow';
+export type LeaveChoice = 'stay' | 'retry' | 'discard';
+
 export interface StatusLine {
   text: string;
   kind: 'info' | 'warn';
@@ -98,24 +102,46 @@ function useWorkbenchState() {
   // -- leaving the open chapter
 
   /** Before the chapter is left (home, another chapter, the reader, closing the window): every typed
-   *  change is saved and every save on its way has landed. A change the server refused keeps the user
-   *  where they are, with a word on how to go on; doing the same again soon after leaves without it. */
-  const leaveArmed = useRef(0);
-  const settleEdits = useCallback(async () => {
-    const settled = await settle();
-    if (settled === 'ok') return true;
-    if (Date.now() - leaveArmed.current < 10000) {
-      leaveArmed.current = 0;
-      discardAll();
+   *  change is saved and every save on its way has landed. If one was refused (or the service does not
+   *  answer), the user chooses: 继续修改, 重试保存, or 放弃修改并离开 — nothing is given up unasked.
+   *  A second request to leave while the first is still deciding (a double click, a repeated key)
+   *  joins the first instead of counting as an answer. */
+  const [leaveAsk, setLeaveAsk] = useState<LeaveReason | null>(null);
+  const leaveAnswer = useRef<((choice: LeaveChoice) => void) | null>(null);
+  const leaving = useRef<Promise<boolean> | null>(null);
+  const answerLeave = useCallback((choice: LeaveChoice) => {
+    const answer = leaveAnswer.current;
+    leaveAnswer.current = null;
+    setLeaveAsk(null);
+    answer?.(choice);
+  }, []);
+  const settleEdits = useCallback((): Promise<boolean> => {
+    if (leaving.current) return leaving.current;
+    const run = (async () => {
+      let settled = await settle();
+      while (settled !== 'ok') {
+        const reason = settled;
+        const choice = await new Promise<LeaveChoice>((resolve) => {
+          leaveAnswer.current = resolve;
+          setLeaveAsk(reason);
+        });
+        if (choice === 'stay') {
+          window.dispatchEvent(new CustomEvent('cw:editor', { detail: 'focusTranslation' }));
+          return false;
+        }
+        if (choice === 'discard') {
+          discardAll();
+          return true;
+        }
+        settled = await settle({ retry: true });
+      }
       return true;
-    }
-    leaveArmed.current = Date.now();
-    say(settled === 'slow'
-      ? '上一处修改还在保存，服务没有回应。稍等再离开；或在 10 秒内再操作一次，放弃这处修改。'
-      : '有一处修改没能保存（原因见错误提示），已留在当前页面。改好后再离开；或在 10 秒内再操作一次，放弃这处修改。',
-    'warn', 10000);
-    return false;
-  }, [say]);
+    })().finally(() => {
+      leaving.current = null;
+    });
+    leaving.current = run;
+    return run;
+  }, []);
 
   // -- start-up
 
@@ -415,7 +441,7 @@ function useWorkbenchState() {
     setHomeTab, setPaletteOpen, setDragging, setPending, dismissToast, toast, fail,
     savePrefs, setTheme, toggleTheme, toggleLarge, refreshHome,
     openProject, chooseProject, newProject, practice, importImages, importFolder, importPaths, runImport,
-    insertAfter, pasteFiles, goHome, closeProject, closeWindow, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
+    insertAfter, pasteFiles, goHome, closeProject, closeWindow, leaveAsk, answerLeave, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
     setBusy, setReviewing, reading, openReader, closeReader, refreshSession,
   };
 }

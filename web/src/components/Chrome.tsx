@@ -239,6 +239,31 @@ export function AskDiscard({ eyebrow, title, detail, keep, onKeep, onDiscard }: 
   );
 }
 
+/** Leaving the chapter stopped at a change that is not saved: stay (the safe answer, focused),
+ *  try the save again, or leave without it. Nothing is given up unless asked here. */
+export function LeaveAsk({ reason, onAnswer }: {
+  reason: 'refused' | 'slow';
+  onAnswer: (choice: 'stay' | 'retry' | 'discard') => void;
+}) {
+  const refused = reason === 'refused';
+  return (
+    <Sheet
+      title={refused ? '有一处修改没有保存' : '上一处修改还在保存'}
+      detail={refused
+        ? '服务拒绝了这处修改（原因见错误提示），它还留在输入框里。现在离开会丢掉它。'
+        : '本地服务暂时没有回应。可以再等一等，也可以放弃这处修改离开。'}
+      onClose={() => onAnswer('stay')}
+      footer={
+        <>
+          <button type="button" className="btn btn-quiet" autoFocus onClick={() => onAnswer('stay')}>继续修改</button>
+          <button type="button" className="btn" onClick={() => onAnswer('retry')}>{refused ? '重试保存' : '再等一等'}</button>
+          <button type="button" className="btn btn-danger" onClick={() => onAnswer('discard')}>放弃修改并离开</button>
+        </>
+      }
+    />
+  );
+}
+
 export interface ToastItem {
   id: number;
   text: string;

@@ -12,6 +12,7 @@ from workbench_service import ChapterSession
 
 from . import imaging
 from .catalog import STEP_NAMES
+from .core import MISSING_OPEN
 from .prefs import Preferences
 
 _models_checked: tuple[float, bool] | None = None
@@ -73,9 +74,14 @@ class SessionHost:
     def open_id(self) -> str:
         return str(self.serial) if self.session is not None else ""
 
-    def check_open(self, expected: str):
-        """Core thread: refuse work meant for a chapter other than the one open now."""
-        if expected and expected != self.open_id:
+    def check_open(self, expected: str, required: bool = False):
+        """Core thread: refuse work meant for a chapter other than the one open now, and, where the
+        work must name its chapter (``required``), work that does not say which one it is for."""
+        if not expected:
+            if required:
+                raise StaleOpen(MISSING_OPEN)
+            return
+        if expected != self.open_id:
             raise StaleOpen()
 
     # -- opening and closing

@@ -16,6 +16,7 @@ from typing import Callable
 # hands to the core thread is checked against the chapter open *when it runs* there, so an edit made
 # in one chapter never lands in another one opened in the meantime.
 EXPECTED_OPEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("expected_open", default=None)
+MISSING_OPEN = "请求没有说明是对哪一次打开的工程做的，没有写入。请刷新页面后再试。"
 
 
 class CoreWorker:

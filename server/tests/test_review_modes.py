@@ -7,13 +7,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import home_view
 from server.app import AppContext, create_app
 from server.editor import adopt_source_checks
 from server.prefs import Folders, Preferences
+from server.tests.support import PageClient
 from storage import Project
 from workflow_service import compute_workflow_state, next_task
 
@@ -109,7 +109,7 @@ class ReviewModeApiTest(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(root / "projects", root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
 
     @classmethod

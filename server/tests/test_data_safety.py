@@ -13,7 +13,6 @@ from unittest import mock
 
 import cv2
 import numpy as np
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import auto_dialogue
@@ -24,6 +23,7 @@ from server.core import EXPECTED_OPEN
 from server.prefs import Folders
 from server.session_host import StaleOpen
 from server.tests.test_editor import FakeFinder, png
+from server.tests.support import PageClient
 from translation_pictures import MAX_SHARE, MAX_SPAN, crop_box, region_picture
 
 TOKEN = "safety-token-789"
@@ -61,7 +61,7 @@ class SafetyTest(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(cls.root / "projects", cls.root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False, "reviewMode": "every"})
 
     @classmethod
@@ -78,7 +78,7 @@ class SafetyTest(unittest.TestCase):
     # -- helpers
 
     def api(self, method, url, open_id=None, **kwargs):
-        headers = {**AUTH, **({"X-Open-Id": open_id} if open_id else {})}
+        headers = {**AUTH, **({"X-Open-Id": open_id} if open_id is not None else {})}
         return self.client.request(method, url, headers=headers, **kwargs)
 
     def ok(self, method, url, open_id=None, **kwargs) -> dict:
@@ -201,6 +201,69 @@ class SafetyTest(unittest.TestCase):
         self.assertEqual(len(self.ok("GET", "/api/session")["session"]["pages"]), 1)
 
     # -- 2. a refused save is never made final
+
+    def test_a_write_to_the_chapter_that_names_no_opening_is_refused(self):
+        b, (line,) = self.chapter([[("行くぞ", "走吧", "machine")]], "B")
+        page = b["pages"][0]["id"]
+        for missing in ("", "   "):
+            refused = self.api("POST", f"/api/session/pages/{page}/edit", missing,
+                               json={"op": "update", "id": line, "fields": {"fontSize": 87}})
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertTrue(refused.json()["stale"])
+            self.assertIn("没有说明", refused.json()["detail"])
+        for url, body in (("/api/session/undo", None), ("/api/translate/stop", None), ("/api/review/close", None),
+                          ("/api/sizes", {"pageIds": [page]})):
+            self.assertEqual(self.api("POST", url, "", json=body).status_code, 409, url)
+        into = self.api("POST", "/api/import/run", "", json={"paths": [str(self.folder(1, "more"))], "intoCurrent": True})
+        self.assertEqual(into.status_code, 409)
+        self.assertNotEqual(self.bubble(page, line)["font"]["size"], 87)
+        self.assertEqual(len(self.ok("GET", "/api/session")["session"]["pages"]), 1)
+        # Reading, preferences, opening and closing chapters name no opening.
+        self.assertEqual(self.api("GET", f"/api/session/pages/{page}", "").status_code, 200)
+        self.assertEqual(self.api("PUT", "/api/prefs", "", json={}).status_code, 200)
+        self.assertEqual(self.api("POST", "/api/projects/open", "", json={"path": b["path"]}).status_code, 200)
+        # Naming the opening open now, the same write goes through.
+        self.ok("POST", f"/api/session/pages/{page}/edit", b["openId"],
+                json={"op": "update", "id": line, "fields": {"fontSize": 87}})
+        self.assertEqual(self.bubble(page, line)["font"]["size"], 87)
+        self.assertEqual(self.api("POST", "/api/session/close", "").status_code, 200)
+
+    # -- 2. a typed change never overwrites text changed elsewhere
+
+    def test_a_typed_change_over_a_line_changed_elsewhere_is_refused_with_both_versions(self):
+        a, (line,) = self.chapter([[("行くぞ", "old", "machine")]], "A")
+        page = a["pages"][0]["id"]
+        url = f"/api/session/pages/{page}/edit"
+
+        def elsewhere():   # another window, through its own connection to the file
+            from storage import Project
+            other = Project.open(Path(a["path"]))
+            try:
+                region = next(b for b in other.bubbles(page) if b.id == line)
+                other.set_translation(region, "OTHER NEW", "manual", "zh-Hans")
+            finally:
+                other.close()
+        self.ctx.core.run(elsewhere)
+        clash = self.api("POST", url, json={"op": "update", "id": line, "fields": {"translation": "old revised"},
+                                            "expect": {"translation": "old"}})
+        self.assertEqual(clash.status_code, 409, clash.text)
+        self.assertEqual(clash.json()["conflict"], {"translation": "OTHER NEW"})
+        self.assertIn("别处改过", clash.json()["detail"])
+        self.assertEqual(self.bubble(page, line)["translation"], "OTHER NEW")
+        # Kept on purpose (the page now names the newer text it replaces), it is saved.
+        self.ok("POST", url, json={"op": "update", "id": line, "fields": {"translation": "old revised"},
+                                   "expect": {"translation": "OTHER NEW"}})
+        self.assertEqual(self.bubble(page, line)["translation"], "old revised")
+        # Typing on in one window: each save names the text the one before left; none is refused.
+        for before, after in (("old revised", "old revised!"), ("old revised!", "old revised!!")):
+            self.ok("POST", url, json={"op": "update", "id": line, "fields": {"translation": after},
+                                       "expect": {"translation": before}})
+        self.assertEqual(self.bubble(page, line)["translation"], "old revised!!")
+        # Names are saved trimmed, and compared trimmed; fields not typed are not checked.
+        self.ok("POST", url, json={"op": "update", "id": line, "fields": {"speaker": " 丙 "}, "expect": {"speaker": "甲 "}})
+        self.ok("POST", url, json={"op": "update", "id": line, "fields": {"speaker": "丁"},
+                                   "expect": {"speaker": " 丙", "translation": "stale, not typed"}})
+        self.assertEqual(self.bubble(page, line)["speaker"], "丁")
 
     def test_making_final_names_the_wording_and_an_unsaved_one_is_refused(self):
         _summary, (line,) = self.chapter([[("行くぞ", "我们走吧！", "machine")]])

@@ -593,6 +593,24 @@ textarea.field { min-height: 52px; }
 .doubt-actions { display: grid; gap: 4px; align-content: start; }
 .doubt-actions .btn-sm { height: 24px; padding: 0 10px; justify-content: center; }
 
+/* the line changed elsewhere while being typed here: both versions, nothing saved yet */
+.conflict-note {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 8px 8px 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 40%, var(--border-subtle));
+  border-left: 2px solid var(--accent-primary);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent-primary) 5%, var(--bg-surface));
+}
+.conflict-words { flex: 1; min-width: 0; }
+.conflict-text { margin: 0; color: var(--text-primary); font-size: var(--fs-small); }
+.conflict-theirs { margin: 4px 0 0; color: var(--text-secondary); font-size: var(--fs-hint); line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
+.conflict-theirs span { margin-right: 6px; color: var(--text-muted); }
+.conflict-actions { display: grid; gap: 4px; align-content: start; }
+.conflict-actions .btn-sm { height: 24px; padding: 0 10px; justify-content: center; white-space: nowrap; }
+
 /* the model's note on a pun it reworked: quiet, read beside the translation */
 .pun-note {
   display: flex;

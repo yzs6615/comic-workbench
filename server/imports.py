@@ -137,8 +137,8 @@ def run(host, job, raw_paths, *, choice: int | None = None, chapter_choices: dic
 
     ``expect_open``: the chapter the page meant when it said "into the current chapter"; if another
     chapter has been opened since, nothing is imported into it."""
-    if into_current and expect_open:
-        host.check_open(expect_open)
+    if into_current:
+        host.check_open(expect_open, required=True)
     drop = read_drop(_paths(raw_paths))
     chapter_choices = {int(k): int(v) for k, v in (chapter_choices or {}).items()}
     if drop.project is not None:
@@ -191,8 +191,8 @@ def run(host, job, raw_paths, *, choice: int | None = None, chapter_choices: dic
 def run_pasted(host, job, items: list[tuple[str, bytes]], *, into_current: bool = False,
                expect_open: str = "") -> dict:
     """Pasted screenshots or copied pictures: into the open chapter, else a new project named for today."""
-    if into_current and expect_open:
-        host.check_open(expect_open)
+    if into_current:
+        host.check_open(expect_open, required=True)
     stamp = datetime.now()
     pages = [(name, (lambda data=data: data)) for name, data in items]
     if into_current and host.session is not None:

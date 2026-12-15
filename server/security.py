@@ -11,7 +11,23 @@ from __future__ import annotations
 import secrets
 from urllib.parse import parse_qs
 
-from .core import EXPECTED_OPEN
+import json
+
+from .core import EXPECTED_OPEN, MISSING_OPEN
+
+# Writes that act on the chapter open now. The page must say which opening it made them for
+# (X-Open-Id); one that does not is refused rather than applied to whatever chapter is open.
+# Opening, creating and closing chapters, preferences, the shelf and the reader name no opening.
+_CHAPTER_WRITES = ("/api/session/", "/api/review/", "/api/roles/", "/api/sizes", "/api/writing/",
+                   "/api/prepare/", "/api/translate/plan", "/api/translate/start", "/api/translate/stop",
+                   "/api/export/start", "/api/notes")
+_OPENING_FREE = ("/api/session/close",)
+
+
+def needs_open(method: str, path: str) -> bool:
+    if method in ("GET", "HEAD", "OPTIONS") or path in _OPENING_FREE:
+        return False
+    return path.startswith(_CHAPTER_WRITES)
 
 
 def new_token() -> str:
@@ -46,6 +62,8 @@ class GuardMiddleware:
 
         # The chapter this request was made for; work it hands to the core thread is checked there.
         expected = headers.get("x-open-id", "").strip()[:40] if is_api else ""
+        if is_api and not expected and needs_open(scope.get("method", ""), path):
+            return await _reject_json(send, 409, {"detail": MISSING_OPEN, "stale": True})
         marker = EXPECTED_OPEN.set(expected or None)
         try:
             return await self.app(scope, receive, send_with_headers)
@@ -67,6 +85,15 @@ async def _reject(send, status: int, text: str):
     body = text.encode()
     await send({"type": "http.response.start", "status": status,
                 "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode()),
+                            (b"cache-control", b"no-store")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _reject_json(send, status: int, data: dict):
+    body = json.dumps(data, ensure_ascii=False).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json"),
                             (b"content-length", str(len(body)).encode()),
                             (b"cache-control", b"no-store")]})
     await send({"type": "http.response.body", "body": body})

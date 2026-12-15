@@ -8,7 +8,6 @@ from unittest import mock
 
 import cv2
 import numpy as np
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
@@ -21,6 +20,7 @@ from generated_pixels import rgba
 from margin_notes import place_caption, place_captions
 from server.app import AppContext, create_app
 from server.prefs import Folders
+from server.tests.support import PageClient
 from storage import Project
 
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
@@ -216,7 +216,7 @@ class MoveCaptionTest(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(root / "projects", root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
 
     @classmethod

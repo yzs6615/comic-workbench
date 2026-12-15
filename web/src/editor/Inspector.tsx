@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Eyebrow } from '../components/Chrome';
 import { Icon } from '../components/Icon';
 import { InkSwitch } from '../components/InkSwitch';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { registerPending } from '../lib/pending';
 import type { BubbleData, FontMenu, StatusKey } from '../lib/types';
 import { STATUS_HINTS, STATUS_LABELS, STATUS_ORDER } from '../lib/types';
@@ -16,92 +16,181 @@ import { MenuButton, type MenuEntry } from './Menu';
 type Field = 'source' | 'translation' | 'speaker' | 'listener';
 const SAVE_DELAY = 320;
 
+type Job = { id: number; page: number; fields: Partial<Record<Field, string>> };
+/** A save of this line the server refused; ``theirs`` when it was because the line changed elsewhere. */
+export type Refusal = { id: number; theirs: Partial<Record<Field, string>> | null };
+const FIELDS: Field[] = ['source', 'translation', 'speaker', 'listener'];
+
 /** The fields being typed, saved a moment after the last key.
- *  A save the server refuses keeps the typed text in its field (``held``): it is not overwritten by
- *  the saved value, it is tried again on the next save, and confirming or moving on waits for it. */
+ *  Each save names the text it replaces (what this page last knew the line to hold), so a line
+ *  changed meanwhile in another window is never overwritten: the save is refused and both versions
+ *  are shown, for the user to choose. A refused save keeps the typed text in its field (``held``).
+ *  It is sent again only when the user acts — types on, presses Ctrl+Enter, chooses 保留我的 or
+ *  重试保存 — never by itself, and leaving the line or the chapter waits for it. */
 function useDrafts(bubble: BubbleData | null) {
   const ed = useEditor();
+  // The editor changes with every reply: read it through a ref, so the save functions below stay
+  // the same functions and a re-render never starts a save by itself.
+  const edRef = useRef(ed);
+  edRef.current = ed;
   const [draft, setDraft] = useState<Record<Field, string>>({ source: '', translation: '', speaker: '', listener: '' });
-  type Job = { id: number; page: number; fields: Partial<Record<Field, string>> };
+  const [refusal, setRefusalState] = useState<Refusal | null>(null);
+  const refusalRef = useRef<Refusal | null>(null);
+  const setRefusal = useCallback((next: Refusal | null) => {
+    refusalRef.current = next;
+    setRefusalState(next);
+  }, []);
   const pending = useRef<Job | null>(null);
   const held = useRef<Job | null>(null);       // refused by the server, still on screen
+  // What the server holds for each line, as far as this page knows: what each save replaces.
+  const known = useRef(new Map<number, Record<Field, string>>());
   const inFlight = useRef<Promise<boolean>>(Promise.resolve(true));
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const focused = useRef<Field | null>(null);
   const shownId = useRef<number | null>(null);
 
-  const flush = useCallback((): Promise<boolean> => {
-    clearTimeout(timer.current);
-    const job = pending.current;
-    pending.current = null;
-    if (!job || !Object.keys(job.fields).length) {
-      // Nothing new: wait for the save on its way; a refused change still on screen is tried once
-      // more as it is (a passing fault or conflict), and confirming waits for that answer.
-      return inFlight.current.then((ok) => {
-        if (held.current === null) return ok;
-        if (!pending.current) pending.current = held.current;
-        return flush();
-      });
-    }
+  const keep = useCallback((job: Job) => {
+    // Refused: keep it typed, together with anything typed since.
+    const newer = pending.current;
+    if (newer && newer.id === job.id) newer.fields = { ...job.fields, ...newer.fields };
+    held.current = newer && newer.id === job.id ? newer : job;
+  }, []);
+
+  const send = useCallback((job: Job): Promise<boolean> => {
     const run = inFlight.current.then(async () => {
-      const response = await ed.edit('update', { id: job.id, fields: job.fields }, { select: false, pageId: job.page });
+      // A line whose change elsewhere is still to be settled is not sent again over it.
+      if (refusalRef.current?.id === job.id && refusalRef.current.theirs) {
+        keep(job);
+        return false;
+      }
+      const base = known.current.get(job.id);
+      const expect = base ? Object.fromEntries(Object.keys(job.fields).map((f) => [f, base[f as Field]])) : undefined;
+      let theirs: Refusal['theirs'] = null;
+      const response = await edRef.current.edit('update', { id: job.id, fields: job.fields, expect }, {
+        select: false,
+        pageId: job.page,
+        onError: (error) => {
+          if (!(error instanceof ApiError) || !error.conflict) return false;
+          theirs = error.conflict as Refusal['theirs'];
+          return true;
+        },
+      });
       if (response) {
+        if (base) Object.assign(base, job.fields);
         if (held.current?.id === job.id) held.current = null;
+        if (refusalRef.current?.id === job.id) setRefusal(null);
         return true;
       }
-      // Refused (a rule, a conflict, the chapter closed): keep it typed, unless typed over since.
-      const newer = pending.current;
-      if (newer && newer.id === job.id) newer.fields = { ...job.fields, ...newer.fields };
-      held.current = newer && newer.id === job.id ? newer : job;
+      keep(job);
+      setRefusal({ id: job.id, theirs });
       return false;
     });
     inFlight.current = run;
     return run;
-  }, [ed]);
+  }, [keep, setRefusal]);
 
-  // Take in the server's values for every field not being typed in.
+  /** Save what is typed now, and wait for the saves on their way: false while a refused one stands. */
+  const flush = useCallback((): Promise<boolean> => {
+    clearTimeout(timer.current);
+    const job = pending.current;
+    pending.current = null;
+    if (!job || !Object.keys(job.fields).length) return inFlight.current.then((ok) => ok && held.current === null);
+    return send(job);
+  }, [send]);
+
+  /** Asked for (Ctrl+Enter, 重试保存): a refused change is sent once more as it is. */
+  const retry = useCallback((): Promise<boolean> => {
+    if (!pending.current && held.current) pending.current = held.current;
+    return flush();
+  }, [flush]);
+
+  /** 保留我的: the line changed elsewhere; save the typed text over it, knowingly. */
+  const keepMine = useCallback(() => {
+    const current = refusalRef.current;
+    if (!current?.theirs) return Promise.resolve(false);
+    const base = known.current.get(current.id);
+    if (base) Object.assign(base, current.theirs);
+    setRefusal(null);
+    return retry();
+  }, [retry, setRefusal]);
+
+  /** 改用这一版: drop what was typed in the fields changed elsewhere and show their text. */
+  const takeTheirs = useCallback(() => {
+    const current = refusalRef.current;
+    if (!current?.theirs) return;
+    const theirs = current.theirs;
+    const base = known.current.get(current.id);
+    if (base) Object.assign(base, theirs);
+    setRefusal(null);
+    const rest = (job: Job | null) => {
+      if (!job || job.id !== current.id) return job;
+      const fields = Object.fromEntries(Object.entries(job.fields).filter(([f]) => !(f in theirs)));
+      return Object.keys(fields).length ? { ...job, fields } : null;
+    };
+    held.current = rest(held.current);
+    pending.current = rest(pending.current);
+    if (shownId.current === current.id) setDraft((d) => ({ ...d, ...theirs }));
+    if (held.current) void retry();
+  }, [retry, setRefusal]);
+
+  // Take in the server's values for every field not being typed in; a field typed in keeps what
+  // the page last knew, so its save is checked against that.
   useEffect(() => {
-    const next = bubble
-      ? { source: bubble.source, translation: bubble.translation, speaker: bubble.speaker, listener: bubble.listener }
-      : { source: '', translation: '', speaker: '', listener: '' };
-    if (shownId.current !== (bubble?.id ?? null)) {
-      shownId.current = bubble?.id ?? null;
-      const kept = held.current && held.current.id === bubble?.id ? held.current.fields : {};
+    if (!bubble) {
+      shownId.current = null;
+      setDraft({ source: '', translation: '', speaker: '', listener: '' });
+      return;
+    }
+    const next = { source: bubble.source, translation: bubble.translation, speaker: bubble.speaker, listener: bubble.listener };
+    const typed = (f: Field) =>
+      (pending.current?.id === bubble.id && f in pending.current.fields) || (held.current?.id === bubble.id && f in held.current.fields);
+    const fresh = shownId.current !== bubble.id;
+    const base = known.current.get(bubble.id);
+    if (!base) known.current.set(bubble.id, { ...next });
+    else FIELDS.forEach((f) => {
+      if (!typed(f) && (fresh || focused.current !== f)) base[f] = next[f];
+    });
+    if (fresh) {
+      shownId.current = bubble.id;
+      const kept = held.current?.id === bubble.id ? held.current.fields : {};
       setDraft({ ...next, ...kept });
       return;
     }
     setDraft((old) => {
       const merged = { ...old };
-      (Object.keys(next) as Field[]).forEach((f) => {
-        const typed = (pending.current && f in pending.current.fields) || (held.current && f in held.current.fields);
-        if (focused.current !== f && !typed) merged[f] = next[f];
+      FIELDS.forEach((f) => {
+        if (focused.current !== f && !typed(f)) merged[f] = next[f];
       });
       return merged;
     });
   }, [bubble]);
 
-  // Leaving the line or the page saves what was typed.
+  // Leaving the line or the page saves what was typed (only then: not on every re-render).
   useEffect(() => () => void flush(), [bubble?.id, flush]);
 
   // Leaving the chapter or closing the window waits for these fields; the page going away sends
   // what is still waiting for its typing delay in a request that outlives the page.
   useEffect(() => registerPending({
     flush,
+    retry,
     dirty: () => held.current !== null,
     discard: () => {
       clearTimeout(timer.current);
       pending.current = null;
       held.current = null;
+      setRefusal(null);
     },
     beacon: () => {
       const job = pending.current;
       if (!job || !Object.keys(job.fields).length) return;
       clearTimeout(timer.current);
       pending.current = null;
-      void ed.api('POST', `/api/session/pages/${job.page}/edit`, { op: 'update', id: job.id, fields: job.fields },
+      const base = known.current.get(job.id);
+      const expect = base ? Object.fromEntries(Object.keys(job.fields).map((f) => [f, base[f as Field]])) : undefined;
+      void edRef.current.api('POST', `/api/session/pages/${job.page}/edit`, { op: 'update', id: job.id, fields: job.fields, expect },
         { keepalive: true }).catch(() => undefined);
     },
-  }), [ed, flush]);
+  }), [flush, retry, setRefusal]);
 
   const change = (field: Field, value: string) => {
     if (!bubble || ed.pageId === null) return;
@@ -130,18 +219,20 @@ function useDrafts(bubble: BubbleData | null) {
     },
   });
 
-  return { draft, bind, flush };
+  const shownRefusal = refusal && bubble && refusal.id === bubble.id ? refusal : null;
+  return { draft, bind, flush, retry, refusal: shownRefusal, keepMine, takeTheirs };
 }
 
 /** Field keys: Ctrl+Enter confirms and moves on, Alt+↓/↑ changes line, Esc returns to the canvas.
- *  A refused save stops both: the line stays, with the typed text and the cursor in place. */
-function useFieldKeys(flush: () => Promise<boolean>, text?: () => string) {
+ *  A refused save stops both: the line stays, with the typed text and the cursor in place.
+ *  Ctrl+Enter is also the way to try a refused save again (once per press). */
+function useFieldKeys(flush: () => Promise<boolean>, retry: () => Promise<boolean>, text?: () => string) {
   const ed = useEditor();
   return (event: React.KeyboardEvent) => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
-      void ed.confirmNext(flush, text?.());
+      void ed.confirmNext(retry, text?.());
     } else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault();
       event.stopPropagation();
@@ -157,6 +248,34 @@ function useFieldKeys(flush: () => Promise<boolean>, text?: () => string) {
       ed.focusCanvas();
     }
   };
+}
+
+const FIELD_NAMES: Record<Field, string> = { source: '原文', translation: '译文', speaker: '说话人', listener: '听话人' };
+
+/** The line changed elsewhere while it was being typed here: both versions, and the choice. */
+function ConflictNote({ theirs, onKeepMine, onTakeTheirs }: {
+  theirs: Partial<Record<Field, string>>;
+  onKeepMine: () => void;
+  onTakeTheirs: () => void;
+}) {
+  const fields = FIELDS.filter((f) => f in theirs);
+  return (
+    <div className="conflict-note" role="alert">
+      <div className="conflict-words">
+        <p className="conflict-text">这句在别处改过了。你输入的还在框里，没有保存。</p>
+        {fields.map((f) => (
+          <p key={f} className="conflict-theirs">
+            <span>别处的{FIELD_NAMES[f]}</span>
+            {theirs[f] ? `「${theirs[f]}」` : '（空）'}
+          </p>
+        ))}
+      </div>
+      <div className="conflict-actions">
+        <button type="button" className="btn btn-sm btn-primary" title="用你输入的内容覆盖别处的修改" onClick={onKeepMine}>保留我的</button>
+        <button type="button" className="btn btn-sm btn-quiet" title="放弃你在这些栏里的输入，改用别处的版本" onClick={onTakeTheirs}>改用这一版</button>
+      </div>
+    </div>
+  );
 }
 
 function oneLine(text: string) {
@@ -315,11 +434,11 @@ function Section({
 function Fields({ bubble }: { bubble: BubbleData }) {
   const ed = useEditor();
   const wb = useWorkbench();
-  const { draft, bind, flush } = useDrafts(bubble);
+  const { draft, bind, flush, retry, refusal, keepMine, takeTheirs } = useDrafts(bubble);
   // The chapter's one recommended step is exporting (只看异常 / 全按建议 need no line made final):
   // making lines final here is then optional, so this button is not a second red one.
   const exportReady = ed.session.workflow.task.action === 'export' && !wb.translate.running;
-  const keys = useFieldKeys(flush, () => draft.translation);
+  const keys = useFieldKeys(flush, retry, () => draft.translation);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
   const translationRef = useRef<HTMLTextAreaElement>(null);
 
@@ -412,6 +531,7 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             {...bind('translation')}
           />
         </EmphasisField>
+        {refusal?.theirs && <ConflictNote theirs={refusal.theirs} onKeepMine={() => void keepMine()} onTakeTheirs={takeTheirs} />}
         {bubble.beside && (
           <div className="pun-note" role="note">
             <span className="pun-note-label">画面字</span>
@@ -453,7 +573,7 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             type="button"
             className={`btn btn-sm ${exportReady ? 'btn-quiet' : 'btn-primary'}`}
             title={'把这句标为定稿，并跳到下一处还没定稿的对白（Ctrl+Enter）\n只换句不定稿：Alt+↓ / Alt+↑　回到画布：Esc'}
-            onClick={() => void ed.confirmNext(flush, draft.translation)}
+            onClick={() => void ed.confirmNext(retry, draft.translation)}
           >
             {bubble.state === 'confirmed' ? '已定稿 · 下一句' : '定稿 · 下一句'}
             <span className="kbd">Ctrl Enter</span>
@@ -647,15 +767,17 @@ function Lettering({ bubble, flush }: { bubble: BubbleData; flush: () => Promise
   // The size step waiting for its short delay: its line and page are fixed when it is made, and it
   // leaves at once if the line, the page or the chapter is left first.
   const sizeSave = useRef<{ page: number; id: number; size: number } | null>(null);
+  const edRef = useRef(ed);   // through a ref: a re-render never sends the step early
+  edRef.current = ed;
   useEffect(() => setSize(String(bubble.font.size)), [bubble.font.size]);
   const sendSize = useCallback(() => {
     clearTimeout(sizeTimer.current);
     const job = sizeSave.current;
     sizeSave.current = null;
     if (!job) return Promise.resolve(true);
-    return ed.edit('update', { id: job.id, fields: { fontSize: job.size } }, { select: false, pageId: job.page })
+    return edRef.current.edit('update', { id: job.id, fields: { fontSize: job.size } }, { select: false, pageId: job.page })
       .then((response) => Boolean(response));
-  }, [ed]);
+  }, []);
   useEffect(() => () => void sendSize(), [bubble.id, sendSize]);
   useEffect(() => registerPending({
     flush: sendSize,
@@ -665,10 +787,10 @@ function Lettering({ bubble, flush }: { bubble: BubbleData; flush: () => Promise
       if (!job) return;
       clearTimeout(sizeTimer.current);
       sizeSave.current = null;
-      void ed.api('POST', `/api/session/pages/${job.page}/edit`, { op: 'update', id: job.id, fields: { fontSize: job.size } },
+      void edRef.current.api('POST', `/api/session/pages/${job.page}/edit`, { op: 'update', id: job.id, fields: { fontSize: job.size } },
         { keepalive: true }).catch(() => undefined);
     },
-  }), [ed, sendSize]);
+  }), [sendSize]);
   const status = fitMessage(bubble);
   const overflow = status.includes('未能完整排入');
   const summary = overflow ? '排不下 · 缩短译文或扩大排版区' : [bubble.font.label || bubble.font.family, status.split('\n')[0] || `${bubble.font.size} px`].filter(Boolean).join(' · ');

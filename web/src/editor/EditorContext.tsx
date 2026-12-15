@@ -216,9 +216,11 @@ function useEditorState() {
     [fail, toast],
   );
 
-  /** One edit at a time, in order: a reply never lands on a page newer than itself. */
+  /** One edit at a time, in order: a reply never lands on a page newer than itself.
+   *  ``onError`` may take a refusal itself (returning true), instead of the usual error notice. */
   const edit = useCallback(
-    (op: string, body: Record<string, unknown> = {}, { select = true, pageId: target }: { select?: boolean; pageId?: number } = {}) => {
+    (op: string, body: Record<string, unknown> = {},
+      { select = true, pageId: target, onError }: { select?: boolean; pageId?: number; onError?: (error: unknown) => boolean } = {}) => {
       const page = target ?? live.current.pageId;
       if (page === null) return Promise.resolve(null);
       const sent = pageRequest.current;
@@ -229,7 +231,7 @@ function useEditorState() {
           return response;
         } catch (error) {
           if (error instanceof ApiError && error.status === 404) void loadPage(live.current.pageId, live.current.selectedId);
-          failEdit(error);
+          if (!onError?.(error)) failEdit(error);
           return null;
         }
       });

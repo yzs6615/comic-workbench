@@ -6,15 +6,23 @@ export function server(): { origin: string; token: string } {
   return JSON.parse(readFileSync(STATE, 'utf8'));
 }
 
-export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
-  const { origin, token } = server();
-  const response = await fetch(origin + url, {
-    method,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+/** A request as the page makes it: a write names the chapter opening it is for (X-Open-Id), the
+ *  one open when it is sent; ``open`` names another (or '' for none) to test a refusal. */
+export async function api<T = unknown>(method: string, url: string, body?: unknown, open?: string): Promise<T> {
+  const response = await apiResponse(method, url, body, open);
   if (!response.ok) throw new Error(`${method} ${url} → ${response.status} ${await response.text()}`);
   return (await response.json()) as T;
+}
+
+export async function apiResponse(method: string, url: string, body?: unknown, open?: string): Promise<Response> {
+  const { origin, token } = server();
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  if (open === undefined && method !== 'GET') {
+    const state = await fetch(origin + '/api/session/state', { headers: { Authorization: `Bearer ${token}` } });
+    open = ((await state.json()) as { session: { openId?: string } | null }).session?.openId ?? '';
+  }
+  if (open !== undefined && method !== 'GET') headers['X-Open-Id'] = open;
+  return fetch(origin + url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
 }
 
 /** Open the workbench as the desktop shell would: token in the fragment; ?chrome=1 shows — □ ×. */

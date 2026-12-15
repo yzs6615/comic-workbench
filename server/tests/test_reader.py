@@ -8,13 +8,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import home_view
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
+from server.tests.support import PageClient
 
 TOKEN = "reader-token-321"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -51,7 +51,7 @@ class ReaderTest(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(cls.root / "projects", cls.root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
 
     @classmethod

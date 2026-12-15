@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import home_view
@@ -17,6 +16,7 @@ from library_store import LibraryStore
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
+from server.tests.support import PageClient
 
 TOKEN = "review-token-456"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -53,7 +53,7 @@ class ReviewTest(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(cls.root / "projects", cls.root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         # 逐句定稿: the dialog's checks in full, an untouched machine draft among them.
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False, "reviewMode": "every"})
 

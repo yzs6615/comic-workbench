@@ -11,7 +11,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import home_view
@@ -19,6 +18,7 @@ import secret_store
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
+from server.tests.support import PageClient
 
 TOKEN = "translate-token-789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -106,7 +106,7 @@ class TranslateTest(unittest.TestCase):
         cls.root = root
         cls.ctx = AppContext.create(folders=Folders(root / "projects", root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
         cls.server.seen, cls.server.delay, cls.server.need_key, cls.server.check = [], 0.0, False, None

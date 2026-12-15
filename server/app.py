@@ -19,8 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import catalog, editor as editing, imaging, imports, model_catalog, session_host, showcase
-from .core import CoreWorker
-from .editor import Editor
+from .core import MISSING_OPEN, CoreWorker
+from .editor import EditConflict, Editor
 from .events import EventBus
 from .export import Export
 from .reader import Reader
@@ -507,6 +507,11 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     app = FastAPI(title="Comic Workbench", version=VERSION, docs_url=None, redoc_url=None, openapi_url=None)
     core, host, jobs = ctx.core, ctx.host, ctx.jobs
 
+    @app.exception_handler(EditConflict)
+    async def edit_conflict(_request: Request, exc: EditConflict):
+        # Both versions go back to the page: what the line holds now, and the typing kept there.
+        return JSONResponse({"detail": str(exc), "conflict": exc.theirs}, status_code=409)
+
     @app.exception_handler(ValueError)
     async def bad_request(_request: Request, exc: ValueError):
         return JSONResponse({"detail": str(exc) or "请求无效。"}, status_code=400)
@@ -658,10 +663,20 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     def open_header(request: Request) -> str:
         return request.headers.get("x-open-id", "").strip()[:40]
 
+    def into_current_opening(request: Request, into_current: bool) -> str:
+        """Pages added to the open chapter: the request must name that opening (checked again when
+        the import runs, in case another chapter is opened in between)."""
+        if not into_current:
+            return ""
+        expect = open_header(request)
+        if not expect:
+            raise StaleOpen(MISSING_OPEN)
+        return expect
+
     @app.post("/api/import/run")
     async def import_run(body: ImportBody, request: Request):
         ensure_idle()
-        expect = open_header(request) if body.intoCurrent else ""
+        expect = into_current_opening(request, body.intoCurrent)
         job = jobs.start("import", "正在导入…", lambda job: after_import(imports.run(
             host, job, body.paths, choice=body.choice, chapter_choices=body.chapterChoices,
             into_current=body.intoCurrent, after=body.after, expect_open=expect)))
@@ -678,7 +693,7 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
                 raise ValueError(f"无法读取粘贴的图片：{item.name}") from None
             name = _SAFE_NAME.sub("", item.name).strip(" .") or "粘贴.png"
             items.append((name, data))
-        expect = open_header(request) if body.intoCurrent else ""
+        expect = into_current_opening(request, body.intoCurrent)
         job = jobs.start("import", "正在导入粘贴的图片…", lambda job: after_import(
             imports.run_pasted(host, job, items, into_current=body.intoCurrent, expect_open=expect)))
         return job.as_dict()

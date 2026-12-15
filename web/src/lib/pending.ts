@@ -5,6 +5,8 @@
 type Flusher = {
   /** Save now; resolves false when the save was refused (the change is kept in its field). */
   flush: () => Promise<boolean>;
+  /** Asked for by the user (重试保存): send a refused change once more. Never called by itself. */
+  retry?: () => Promise<boolean>;
   /** Whether there is anything typed and not yet saved. */
   dirty: () => boolean;
   /** Give the unsaved change up (the user chose to leave without it). */
@@ -29,15 +31,21 @@ export async function flushAll(): Promise<boolean> {
 /** Leaving the chapter: like flushAll, but a save that has not answered within ``wait`` ms is
  *  reported as 'slow' instead of holding the user on this page with no word. A late answer can no
  *  longer land in another chapter: the service refuses requests from an earlier opening. */
-export async function settle(wait = 5000): Promise<'ok' | 'refused' | 'slow'> {
+export async function settle({ wait = 5000, retry = false } = {}): Promise<'ok' | 'refused' | 'slow'> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const slow = new Promise<'slow'>((resolve) => { timer = setTimeout(() => resolve('slow'), wait); });
-  const done = flushAll().then((ok) => (ok ? 'ok' as const : 'refused' as const));
+  const done = (retry ? retryAll() : flushAll()).then((ok) => (ok ? 'ok' as const : 'refused' as const));
   try {
     return await Promise.race([done, slow]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** 重试保存: each refused change is sent once more, and everything on its way is waited for. */
+export async function retryAll(): Promise<boolean> {
+  const results = await Promise.all([...flushers].map((f) => (f.retry ?? f.flush)().catch(() => false)));
+  return results.every(Boolean);
 }
 
 export function hasUnsaved(): boolean {

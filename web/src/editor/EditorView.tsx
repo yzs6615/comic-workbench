@@ -244,6 +244,7 @@ function Editor() {
       else if (command === 'stopTranslate') void ed.stopTranslation();
       else if (command === 'markChecked') ed.markChecked();
       else if (command === 'confirmNext') void ed.confirmNext();
+      else if (command === 'focusTranslation') ed.setFocusRequest({ field: 'translation', stamp: Date.now() });
       else if (command === 'confirmAs') ed.openConfirmAs();
       else if (command === 'localInk') ed.localInk();
       else if (command === 'nextDoubt') ed.nextDoubt();

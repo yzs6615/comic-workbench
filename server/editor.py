@@ -61,6 +61,18 @@ class Notice(Exception):
     """A refusal that is not an error: the desktop window shows these in its status bar."""
 
 
+class EditConflict(ValueError):
+    """A typed change made over text that has changed since (another window, another tool): nothing
+    is saved, and the page is told what the line holds now, to show both versions."""
+
+    def __init__(self, theirs: dict):
+        super().__init__("这句在别处改过了，你的修改没有保存，还留在输入框里。")
+        self.theirs = theirs
+
+
+_TEXT_FIELDS = ("source", "translation", "speaker", "listener")
+
+
 def _room(rect) -> list[list[float]] | None:
     """A caption's rectangle as the outline the canvas draws round it."""
     if rect is None:
@@ -380,6 +392,20 @@ class Editor:
         """save_region: the inspector's text, role and font fields, saved as typed."""
         old = self._bubble(page_id, body.get("id"))
         fields = body.get("fields") or {}
+        # What the page last knew each typed field to hold: a field changed since is not overwritten.
+        expect = body.get("expect")
+        if isinstance(expect, dict):
+            theirs = {}
+            for name in _TEXT_FIELDS:
+                seen = expect.get(name)
+                if name not in fields or not isinstance(seen, str):
+                    continue
+                if name in ("speaker", "listener"):
+                    seen = seen.strip()        # saved stripped, so compared stripped
+                if seen != getattr(old, name):
+                    theirs[name] = getattr(old, name)
+            if theirs:
+                raise EditConflict(theirs)
         changes: dict = {}
         if "source" in fields:
             source = str(fields["source"])

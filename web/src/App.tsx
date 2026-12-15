@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { nudgeSheet, StatusBar, Toasts, useSheetOpen, VerticalIndex, type IndexItem } from './components/Chrome';
+import { LeaveAsk, nudgeSheet, StatusBar, Toasts, useSheetOpen, VerticalIndex, type IndexItem } from './components/Chrome';
 import { CommandPalette } from './components/CommandPalette';
 import { DropOverlay } from './components/DropOverlay';
 import { Icon } from './components/Icon';
@@ -57,14 +57,14 @@ export default function App() {
   const wb = useWorkbench();
   const stopScan = async () => {
     try {
-      wb.setScan(await api('POST', '/api/session/scan/stop'));
+      wb.setScan(await api('POST', '/api/session/scan/stop', undefined, { open: wb.session?.openId }));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }
   };
   const stopTranslation = async () => {
     try {
-      wb.setTranslate(await api('POST', '/api/translate/stop'));
+      wb.setTranslate(await api('POST', '/api/translate/stop', undefined, { open: wb.session?.openId }));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -368,6 +368,7 @@ export default function App() {
       {wb.settings && <SettingsRoom />}
       <ImportSheet />
       <BusySheet />
+      {wb.leaveAsk && <LeaveAsk reason={wb.leaveAsk} onAnswer={wb.answerLeave} />}
       <Toasts items={wb.toasts} dismiss={wb.dismissToast} />
       {wb.showWindowControls && wb.inShell && !wb.maximized && <ResizeGrips />}
     </div>

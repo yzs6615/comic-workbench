@@ -6,13 +6,13 @@ from unittest import mock
 
 import cv2
 import numpy as np
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 
 import home_view
 from margin_notes import note_size, note_text, place_note
 from server.app import AppContext, create_app
 from server.prefs import Folders
+from server.tests.support import PageClient
 
 TEXT = note_text("日语“干物”既指鱼干，也指不打扮、窝在家的人。")
 
@@ -128,7 +128,7 @@ class NoteOutTest(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(root / "projects", root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
 
     @classmethod

@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from fastapi.testclient import TestClient
 from PySide6 import QtCore
 from PySide6.QtCore import QBuffer, QIODevice, QRect
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -19,6 +18,7 @@ import ocr_engine
 from ocr_engine import OcrLine
 from server.app import AppContext, create_app
 from server.prefs import Folders
+from server.tests.support import PageClient
 
 TOKEN = "prepare-token-321"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -72,7 +72,7 @@ class PrepareTest(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.ctx = AppContext.create(folders=Folders(cls.root / "projects", cls.root / "data" / "library.sqlite3"),
                                     token=TOKEN, web_root=None)
-        cls.client = TestClient(create_app(cls.ctx))
+        cls.client = PageClient(create_app(cls.ctx), cls.ctx)
         cls.client.request("PUT", "/api/prefs", headers=AUTH, json={"autoFind": False})
 
     @classmethod
