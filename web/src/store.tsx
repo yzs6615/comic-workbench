@@ -395,13 +395,14 @@ function useWorkbenchState() {
     setView('reader');
   }, [settleEdits]);
 
-  /** 返回书架: the shelf again, with the progress and read marks just made. A change being typed
-   *  in the reader is settled first, as for any other way out. */
-  const closeReader = useCallback(async () => {
+  /** 返回书架 (or 首页 / 最近打开 with ``tab``): home again, with the progress and read marks just
+   *  made. A change being typed in the reader is settled first, as for any other way out; the tab
+   *  is chosen only once that is done, so the reader never ends on another tab than the one asked. */
+  const closeReader = useCallback(async (tab: HomeTab = 'shelf') => {
     if (!(await settleEdits())) return;
     void api('POST', '/api/reader/close').catch(() => undefined);
     setReading(null);
-    setHomeTab('shelf');
+    setHomeTab(tab);
     setView('home');
     void refreshHome();
   }, [refreshHome, settleEdits]);

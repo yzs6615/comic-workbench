@@ -29,6 +29,7 @@ type Line = {
   known: Words;              // what the service holds, as far as this page knows (what a save replaces)
   seen: Words;               // the line as the page data last showed it (to notice a real change)
   refusal: Refusal | null;
+  sending: boolean;          // a save of this line has gone out and is not answered yet
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -81,7 +82,7 @@ export class Drafts {
     const key = keyOf(page, bubble.id);
     let line = this.lines.get(key);
     if (!line) {
-      line = { page, id: bubble.id, typed: {}, due: false, known: { ...now }, seen: { ...now }, refusal: null };
+      line = { page, id: bubble.id, typed: {}, due: false, known: { ...now }, seen: { ...now }, refusal: null, sending: false };
       this.lines.set(key, line);
       return line;
     }
@@ -93,9 +94,10 @@ export class Drafts {
     return line;
   }
 
-  /** Lines with words typed and not held by the service, in the order they were first shown. */
-  unsaved(): { page: number; id: number; refusal: Refusal | null }[] {
-    return [...this.lines.values()].filter(hasTyped).map(({ page, id, refusal }) => ({ page, id, refusal }));
+  /** Lines with words typed and not held by the service, in the order they were first shown;
+   *  ``sending`` while a save of the line has gone out and is not answered yet. */
+  unsaved(): { page: number; id: number; refusal: Refusal | null; sending: boolean }[] {
+    return [...this.lines.values()].filter(hasTyped).map(({ page, id, refusal, sending }) => ({ page, id, refusal, sending }));
   }
 
   /** The wording the service holds for a line, as far as this page knows (null: never shown here). */
@@ -135,6 +137,8 @@ export class Drafts {
       const expect = Object.fromEntries(names.map((f) => [f, line.known[f]]));
       let refusal: Refusal = { theirs: null, message: '' };
       let gone = false;
+      line.sending = true;
+      this.changed();
       const response = await this.io.current.edit('update', { id: line.id, fields, expect }, {
         select: false,
         pageId: line.page,
@@ -147,7 +151,7 @@ export class Drafts {
           gone = error instanceof ApiError && error.status === 404;
           return false;
         },
-      });
+      }).finally(() => { line.sending = false; });
       if (response) {
         Object.assign(line.known, fields);
         for (const f of names) if (line.typed[f] === fields[f]) delete line.typed[f];
@@ -252,7 +256,9 @@ export class Drafts {
   }
 
   /** The page is going away: words still waiting for their typing delay leave in requests that
-   *  outlive it (a refused change cannot be sent as it is: the browser asks instead). */
+   *  outlive it. Called only on the way out (pagehide), never while the user may still stay. A
+   *  refused change, or one typed while an earlier save of its line is unanswered (its request
+   *  names words the service may no longer hold), is asked about before the page goes. */
   beacon() {
     for (const line of this.lines.values()) {
       if (!line.due || !hasTyped(line) || line.refusal?.theirs) continue;

@@ -152,6 +152,15 @@ test('看图校对: the numbered page, marks, a WorkBuddy reply, and only the ch
   await ex.getByRole('textbox', { name: 'WorkBuddy 的回复' }).fill('好的');
   await ex.getByRole('button', { name: '核对识别建议' }).click();
   await expect(ex.locator('.ro-sheet-note')).toHaveText('角色判断回复不是有效的 JSON。');
+  // A pasted reply is not lost to Esc or 取消: closing asks first, and 继续核对 brings it back.
+  await page.keyboard.press('Escape');
+  const askReply = page.getByRole('dialog', { name: '放弃粘贴的回复？' });
+  await expect(askReply).toBeVisible();
+  await askReply.getByRole('button', { name: '继续核对' }).click();
+  await expect(ex.getByRole('textbox', { name: 'WorkBuddy 的回复' })).toHaveValue('好的');
+  await ex.getByRole('button', { name: '取消' }).click();
+  await askReply.getByRole('button', { name: '继续核对' }).click();
+  await expect(ex.getByRole('textbox', { name: 'WorkBuddy 的回复' })).toHaveValue('好的');
   await ex.getByRole('textbox', { name: 'WorkBuddy 的回复' }).fill(reply(room));
   await page.screenshot({ path: path.join(SHOTS, '30-roles-workbuddy-light.png') });
   await ex.getByRole('button', { name: '核对识别建议' }).click();

@@ -1357,16 +1357,20 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.post(page_path + "/prepare")
     async def prepare_apply(page_id: int, body: PrepareBody):
         ensure_quiet()
-        data = await core.call(pages.source, page_id, body.version)
+        # The run is registered before the page is read, and a 取消 for it is checked between every
+        # step up to the saving: a 取消 sent right after 应用 is never answered "idle" and then ignored.
         job = pages.begin(page_id, body.scale, body.run or uuid.uuid4().hex, host.open_id)
         try:
+            data = await core.call(pages.source, page_id, body.version)
+            pages.go_on(job)
             prepared = await run_in_threadpool(pages.make, job, data, body.margins.model_dump(), body.scale)
+
+            def work():
+                pages.go_on(job, storing=True)
+                return respond(page_id, message=pages.store(page_id, prepared, body.version))
+            return await core.call(work)
         finally:
             pages.end(job)
-
-        def work():
-            return respond(page_id, message=pages.store(page_id, prepared, body.version))
-        return await core.call(work)
 
     @app.get("/api/prepare")
     async def prepare_progress():

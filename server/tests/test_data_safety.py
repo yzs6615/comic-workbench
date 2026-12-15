@@ -429,6 +429,40 @@ class SafetyTest(unittest.TestCase):
             self.settle_scan()
         self.assertLess(finder.calls, 1 + len(pages))
 
+    def test_a_cancel_sent_while_the_page_is_still_being_read_stops_that_processing(self):
+        summary, _ = self.chapter([[]], "裁边")
+        page = summary["pages"][0]["id"]
+        url = f"/api/session/pages/{page}"
+        version = self.ok("GET", url)["page"]["version"]
+        reading, release = threading.Event(), threading.Event()
+        source = self.ctx.pages.source
+
+        def slow_source(*args):
+            reading.set()
+            release.wait(10)
+            return source(*args)
+
+        answer = {}
+        body = {"version": version, "margins": {"left": 20}, "run": "run-early"}
+        with mock.patch.object(self.ctx.pages, "source", side_effect=slow_source):
+            worker = threading.Thread(target=lambda: answer.update(r=self.api("POST", url + "/prepare", json=body)))
+            worker.start()
+            self.assertTrue(reading.wait(10))
+            # 取消 right after 应用, while the page is still being read: the run is already there.
+            for token, status in (("", 400), ("another-run", 409)):
+                self.assertEqual(self.api("POST", "/api/prepare/cancel", json={"token": token}).status_code, status)
+            stopped = self.ok("POST", "/api/prepare/cancel", json={"token": "run-early"})
+            self.assertEqual((stopped["running"], stopped["cancelling"], stopped["run"]), (True, True, "run-early"))
+            release.set()
+            worker.join(10)
+        self.assertEqual(answer["r"].status_code, 409, answer["r"].text)
+        self.assertIn("已取消", answer["r"].json()["detail"])
+        self.assertEqual(self.ok("GET", url)["page"]["version"], version, "nothing was stored")
+        self.assertFalse(self.ok("GET", "/api/prepare")["running"])
+        # The next processing of the page goes through as usual.
+        self.assertIn("处理版已保存", self.ok("POST", url + "/prepare", json={**body, "run": "run-next"})["message"])
+        self.assertNotEqual(self.ok("GET", url)["page"]["version"], version)
+
     def test_importing_a_series_searches_the_chapter_it_opens_on(self):
         series = self.root / f"作品-{time.monotonic_ns()}"
         data = self.ctx.core.run(png)

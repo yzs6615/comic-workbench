@@ -3,7 +3,7 @@
 // API, or a WorkBuddy reply pasted back); nothing changes until 确认角色修改, and only the lines
 // whose roles changed are offered for retranslation afterwards (role_changes).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eyebrow, Sheet, useHold } from '../components/Chrome';
+import { AskDiscard, Eyebrow, Sheet, useHold } from '../components/Chrome';
 import { CopyMorph } from '../components/CopyMorph';
 import { Icon } from '../components/Icon';
 import { PaperFold } from '../components/PaperFold';
@@ -742,15 +742,26 @@ function WorkBuddySheet({
   const [reply, setReply] = useState('');
   const [note, setNote] = useState<{ text: string; warn?: boolean } | null>(null);
   const [checking, setChecking] = useState(false);
+  const [asking, setAsking] = useState(false);
   const replyRef = useRef<HTMLTextAreaElement>(null);
 
   // A pasted reply exists only here until it is checked: leaving the work asks about it too. Checking
   // it only brings suggestions into the room (nothing is saved), so there is no 重试保存 for it.
   useUnsaved(Boolean(reply.trim()), {
     discard: onClose,
-    focus: () => replyRef.current?.focus(),
+    focus: () => {
+      setAsking(false);
+      requestAnimationFrame(() => replyRef.current?.focus());
+    },
     describe: '粘贴的 WorkBuddy 看图回复还没有核对。',
   });
+  // Closing this sheet (取消, Esc, ×) asks the same about a pasted reply; nothing closes while it is
+  // being checked, so a refusal still finds the reply here.
+  const tryClose = () => {
+    if (checking) return;
+    if (reply.trim()) setAsking(true);
+    else onClose();
+  };
 
   useEffect(() => {
     api<{ prompt: string }>('GET', '/api/roles/prompt')
@@ -798,17 +809,29 @@ function WorkBuddySheet({
     }
   };
 
+  if (asking) {
+    return (
+      <AskDiscard eyebrow={<Eyebrow no="04" zh="角色" en="WORKBUDDY" />} title="放弃粘贴的回复？"
+        detail="WorkBuddy 的看图回复还没有核对，关闭后要回 WorkBuddy 重新复制。" keep="继续核对"
+        onKeep={() => {
+          setAsking(false);
+          requestAnimationFrame(() => replyRef.current?.focus());
+        }}
+        onDiscard={onClose} />
+    );
+  }
+
   return (
     <Sheet
       eyebrow={<Eyebrow no="04" zh="角色" en="WORKBUDDY" />}
       title="用 WorkBuddy 看图"
       detail="在支持看图的 WorkBuddy 新任务里，先粘贴编号页图，再粘贴提示并发送。也可以将 PNG 保存后作为附件上传。"
-      onClose={onClose}
+      onClose={tryClose}
       wide
       footer={
         <>
           <p className={`ro-sheet-note ${note?.warn ? 'warn' : ''}`} aria-live="polite">{note?.text ?? ''}</p>
-          <button type="button" className="btn btn-quiet" onClick={onClose}>取消</button>
+          <button type="button" className="btn btn-quiet" disabled={checking} onClick={tryClose}>取消</button>
           <button type="button" className="btn btn-primary" disabled={!reply.trim() || checking} onClick={() => void check()}>
             {checking ? '正在核对…' : '核对识别建议'}
           </button>
@@ -831,7 +854,7 @@ function WorkBuddySheet({
         <textarea className="field ro-prompt" value={prompt} readOnly aria-label="文字提示" spellCheck={false} />
         <div className="ro-reply-head">
           <span className="ro-step"><b className="num">3</b><span className="field-label">WorkBuddy 的回复</span></span>
-          <button type="button" className="link" onClick={() => void paste()}>
+          <button type="button" className="link" disabled={checking} onClick={() => void paste()}>
             <Icon name="clipboard" size={12} />
             从剪贴板粘贴
           </button>
@@ -843,6 +866,7 @@ function WorkBuddySheet({
           placeholder="粘贴 WorkBuddy 的完整 JSON 回复"
           aria-label="WorkBuddy 的回复"
           spellCheck={false}
+          readOnly={checking}
           onChange={(e) => {
             setReply(e.target.value);
             if (note?.warn) setNote(null);

@@ -153,6 +153,41 @@ class ReviewModeApiTest(unittest.TestCase):
         again = self.ok("POST", f"/api/session/pages/{page_id}/edit", json={"op": "adoptAllChecks"})
         self.assertFalse(again["changed"])
 
+    def test_adopting_one_doubt_takes_only_the_suggestion_that_was_shown(self):
+        session = self.ok("POST", "/api/projects/practice")
+        page_id = session["pages"][0]["id"]
+        url = f"/api/session/pages/{page_id}/edit"
+
+        def doubt(source, check):
+            def run():
+                project = self.ctx.host.session.project
+                project.update_bubble(replace(project.bubbles(page_id)[0], source=source, source_origin="ocr"))
+                project.set_source_check(project.bubbles(page_id)[0], check)
+            self.ctx.core.run(run)
+
+        doubt("大丈天です", CHECK)
+        line = self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]
+        seen = {"source": line["source"], "quote": line["check"]["quote"], "fix": line["check"]["fix"]}
+        self.assertEqual(self.client.request("POST", url, headers=AUTH, json={"op": "adoptCheck", "id": line["id"]})
+                         .status_code, 400, "names no suggestion")
+        # Meanwhile a newer check replaced the one on screen: the old click does not take the new one.
+        doubt("大丈天です", {**CHECK, "fix": "大丈犬"})
+        refused = self.client.request("POST", url, headers=AUTH, json={"op": "adoptCheck", "id": line["id"], **seen})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("原文疑点已经变了", refused.json()["detail"])
+        self.assertEqual(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["source"], "大丈天です")
+        # The source changed elsewhere and the shown doubt went with it: nothing is written.
+        doubt("大丈天だ", {**CHECK})
+        refused = self.client.request("POST", url, headers=AUTH, json={"op": "adoptCheck", "id": line["id"], **seen})
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["source"], "大丈天だ")
+        # The suggestion as shown now is taken.
+        line = self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]
+        adopted = self.ok("POST", url, json={"op": "adoptCheck", "id": line["id"], "source": line["source"],
+                                             "quote": line["check"]["quote"], "fix": line["check"]["fix"]})
+        self.assertIn("大丈夫", adopted["message"])
+        self.assertEqual(self.ok("GET", f"/api/session/pages/{page_id}")["bubbles"][0]["source"], "大丈夫だ")
+
 
 if __name__ == "__main__":
     unittest.main()

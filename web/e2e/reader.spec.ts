@@ -311,6 +311,23 @@ test('原位校改: Enter lists the page’s lines; a line is corrected with its
   await expect(sheet).toHaveCount(0);
 });
 
+test('首页 in the reader lands on 最近打开, 作品书架 on the shelf, each once the reader is settled', async ({ page }) => {
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.reader')).toBeVisible();
+  await page.locator('.tb-crumb').getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '最近打开' })).toBeVisible();
+  await page.waitForTimeout(300);                              // nothing turns it back to the shelf later
+  await expect(page.getByRole('region', { name: '最近打开' })).toBeVisible();
+
+  await page.getByRole('tab', { name: /作品书架/ }).click();
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.reader')).toBeVisible();
+  await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
+  await expect(page.getByRole('region', { name: '作品书架' })).toBeVisible();
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

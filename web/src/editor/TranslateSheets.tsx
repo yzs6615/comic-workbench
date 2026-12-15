@@ -476,17 +476,27 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
   const pasted = drafts.filter((d) => d.trim()).length;
   // Pasted replies exist nowhere else: leaving the work asks about them like any other unsaved change.
   // They are used only through 使用全部译文 once every batch checks out, so there is no 重试保存.
-  useUnsaved(pasted > 0 && !sending, {
+  // While they are being written (sending) they stay registered: the write may still be refused,
+  // and then they are all that is left of the replies.
+  useUnsaved(pasted > 0, {
     discard: onClose,
     focus: () => {
       setLeaving(null);
       requestAnimationFrame(() => reply.current?.focus());
     },
-    describe: `WorkBuddy 翻译里粘贴的 ${pasted} 批回复还没有用到画布上。`,
+    describe: sending
+      ? `正在把 WorkBuddy 翻译的 ${pasted} 批回复用到画布上，还没有完成。`
+      : `WorkBuddy 翻译里粘贴的 ${pasted} 批回复还没有用到画布上。`,
   });
 
   if (!info) return null;
-  const leave = (then: () => void) => () => (pasted && !sending ? setLeaving({ then }) : then());
+  // While the replies are being written the sheet stays (and takes no new text): if the write is
+  // refused, the replies are still here with the reason; once it succeeds the sheet closes itself.
+  const leave = (then: () => void) => () => {
+    if (sending) return;
+    if (pasted) setLeaving({ then });
+    else then();
+  };
   if (leaving) {
     return (
       <AskDiscard
@@ -534,7 +544,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
       wide
       footer={
         <>
-          <button type="button" className="btn btn-quiet btn-sm mr-auto" onClick={leave(onBack)}>
+          <button type="button" className="btn btn-quiet btn-sm mr-auto" disabled={sending} onClick={leave(onBack)}>
             <Icon name="chevronLeft" size={13} />
             返回设置
           </button>
@@ -578,7 +588,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
           <div className="wb-part-head">
             <span className="wb-no">2</span>
             <span className="wb-title">粘贴 WorkBuddy 的完整回复</span>
-            <button type="button" className="btn btn-quiet btn-sm" onClick={() => void paste()}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={sending} onClick={() => void paste()}>
               <Icon name="clipboard" size={13} />
               从剪贴板粘贴
             </button>
@@ -589,6 +599,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending }: {
             aria-label="WorkBuddy 的完整回复"
             placeholder="粘贴本批完整回复，可在这里修正格式或译文。"
             spellCheck={false}
+            readOnly={sending}
             value={drafts[index] ?? ''}
             onChange={(e) => {
               const text = e.target.value;

@@ -426,20 +426,25 @@ function useEditorState() {
   useEffect(() => registerPending({
     flush: () => drafts.flushAll(),
     retry: () => drafts.retryAll(),
-    // Only a refused change needs the user: words on their way are saved by flush, or sent by the
-    // beacon when the tab goes away, so a quick close of the tab after typing does not ask.
-    dirty: () => drafts.unsaved().some((line) => line.refusal !== null),
+    // Words still waiting for their typing delay are saved by flush, or sent by the beacon when the
+    // tab goes away, so a quick close of the tab after typing does not ask. A refused change needs
+    // the user, and so does a line whose earlier save is unanswered: a request sent as the tab goes
+    // would name words the service may no longer hold, and be refused with nobody left to see it.
+    dirty: () => drafts.unsaved().some((line) => line.refusal !== null || line.sending),
     discard: () => drafts.discardAll(),
     beacon: () => drafts.beacon(),
     describe: () => {
-      const items = drafts.unsaved().filter((line) => line.refusal !== null);
+      const items = drafts.unsaved().filter((line) => line.refusal !== null || line.sending);
       const order = live.current.session.pages.map((p) => p.id);
       const where = [...new Set(items.map((i) => order.indexOf(i.page) + 1))].filter((n) => n > 0)
         .sort((a, b) => a - b).map((n) => `第 ${n} 页`).join('、');
       const elsewhere = items.some((i) => i.refusal?.theirs);
       const reason = items.find((i) => i.refusal?.message && !i.refusal.theirs)?.refusal?.message;
+      const saving = items.every((i) => i.refusal === null);
       return `${where || '本章'}有 ${items.length} 句对白的修改还没有保存`
-        + (elsewhere ? '：这句在别处改过了，要先选用哪一版。' : reason ? `：${reason.replace(/。$/, '')}。` : '。');
+        + (elsewhere ? '：这句在别处改过了，要先选用哪一版。'
+          : reason ? `：${reason.replace(/。$/, '')}。`
+          : saving ? '：上一次保存还没有回应，稍等一下再离开。' : '。');
     },
     focus: () => {
       const first = drafts.unsaved().find((line) => line.refusal !== null) ?? drafts.unsaved()[0];
@@ -515,8 +520,8 @@ function useEditorState() {
   /** 采用 / 忽略 one 原文疑点. Unless every line is proofread (逐句定稿), the next doubt comes up at
    *  once: with nothing else waiting, handling the doubts is the whole of proofreading. */
   const resolveDoubt = useCallback(
-    async (op: 'adoptCheck' | 'dismissCheck', id: number) => {
-      const response = await edit(op, { id });
+    async (op: 'adoptCheck' | 'dismissCheck', id: number, shown: Record<string, unknown> = {}) => {
+      const response = await edit(op, { id, ...shown });
       if (!response?.changed || live.current.review === 'every') return;
       const l = response.lines;
       const found = nextPlace(l.doubts, l, response.session.pages.map((x) => x.id), live.current.pageId, id);
@@ -528,6 +533,21 @@ function useEditorState() {
       say(`${response.message} 下一处原文疑点 ${found.index}/${found.total}。`);
     },
     [edit, goToLine, say],
+  );
+
+  /** 采用原文疑点建议 (right panel or canvas menu): what is typed in the line is saved first (nothing
+   *  is adopted over a change that could not be saved), and the request names the source and the
+   *  suggestion that were on screen; the service refuses one that is no longer the line's doubt. */
+  const adoptDoubt = useCallback(
+    async (id: number, shown: { source: string; quote: string; fix: string }) => {
+      const page = live.current.pageId;
+      if (page !== null && !(await drafts.flushLine(page, id))) {
+        say('这句的修改还没有保存成功，没有采用建议。请先处理保存提示。', 'warn');
+        return;
+      }
+      await resolveDoubt('adoptCheck', id, shown);
+    },
+    [drafts, resolveDoubt, say],
   );
 
   /** 校对方式, kept for every chapter. 全按建议 also takes every open doubt's suggestion right away. */
@@ -880,7 +900,22 @@ function useEditorState() {
     [drafts, edit, goToLine, say],
   );
 
-  const confirmPage = useCallback(() => void edit('confirmPage', { id: live.current.selectedId }), [edit]);
+  /** 本页机器草稿全部定稿: what is typed is saved first, and the request names the machine drafts the
+   *  page shows (id → wording). If the page now holds others (a translation landed meanwhile, a line
+   *  changed elsewhere), nothing is made final and the page is shown again to be looked over. */
+  const confirmPage = useCallback(async () => {
+    const page = live.current.pageId;
+    if (page === null) return;
+    if (!(await drafts.flushAll())) {
+      say('还有修改没有保存成功，没有定稿。请先处理保存提示。', 'warn');
+      return;
+    }
+    const shown = Object.fromEntries((live.current.detail?.bubbles ?? [])
+      .filter((b) => b.state === 'machine' && b.translation.trim())
+      .map((b) => [String(b.id), b.translation]));
+    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown });
+    if (!response && live.current.pageId === page) void loadPage(page, live.current.selectedId);
+  }, [drafts, edit, loadPage, say]);
 
   const history = useCallback(
     async (reverse: boolean) => {
@@ -1479,7 +1514,7 @@ function useEditorState() {
     deleteEffect, setEffectsLayer,
     setPeek, setOriginal, setZoom, setMenu, setHelpOpen, setRenaming, setOcrResult, setRefindAsk, setOcrLanguage,
     setFocusRequest, select, pick, activate, edit, post, loadPage, refreshState, goToPage, goToLine, stepPage,
-    stepRegion, nextDoubt, nextReview, resolveDoubt, setReviewMode, jumpTo, jumpToStatus, editTranslation, focusCanvas, setMode, toggleMode,
+    stepRegion, nextDoubt, nextReview, resolveDoubt, adoptDoubt, setReviewMode, jumpTo, jumpToStatus, editTranslation, focusCanvas, setMode, toggleMode,
     startDraw, drawShape, cancelDraw, startSplit, startMerge, strokeDone, confirmSplit, pickMerge, confirmMerge,
     deleteSelected, reshape, moveRegion, resetMasks, confirmNext, confirmPage, history, copyBubble, duplicateBubble,
     pasteBubble, renamePage, orderPages, movePage, deletePage, startScan, refind, stopScan, recognize,

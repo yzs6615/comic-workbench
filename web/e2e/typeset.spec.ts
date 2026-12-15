@@ -147,6 +147,12 @@ test('a WorkBuddy short candidate is tried out first, kept only when saved', asy
   await wb.getByLabel('WorkBuddy 的回复').fill('{"answer":"太长了"}');
   await wb.getByRole('button', { name: '试排回复' }).click();
   await expect(wb.locator('.ro-sheet-note')).toHaveText('精简稿回复只应包含一个 short 字段。');
+  // A pasted reply is not lost to Esc: closing asks first, and 继续试排 brings it back as it was.
+  await page.keyboard.press('Escape');
+  const askShort = page.getByRole('dialog', { name: '放弃粘贴的回复？' });
+  await expect(askShort).toBeVisible();
+  await askShort.getByRole('button', { name: '继续试排' }).click();
+  await expect(wb.getByLabel('WorkBuddy 的回复')).toHaveValue('{"answer":"太长了"}');
   await wb.getByLabel('WorkBuddy 的回复').fill('```json\n{"short":"她不肯呢？"}\n```');
   await wb.getByRole('button', { name: '试排回复' }).click();
 

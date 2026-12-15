@@ -481,7 +481,26 @@ function ShortWorkBuddy({
   const [reply, setReply] = useState('');
   const [note, setNote] = useState<Note>(null);
   const [checking, setChecking] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const replyRef = useRef<HTMLTextAreaElement>(null);
   const url = `/api/session/pages/${pageId}/bubbles/${bubbleId}/variants`;
+
+  // A pasted reply exists only here until it is tried out: leaving the work asks about it, and so
+  // does closing this sheet (取消, Esc, ×). Nothing closes while it is being checked, so a refusal
+  // still finds the reply here. Trying it only previews a candidate, so there is no 重试保存.
+  useUnsaved(Boolean(reply.trim()), {
+    discard: onClose,
+    focus: () => {
+      setAsking(false);
+      requestAnimationFrame(() => replyRef.current?.focus());
+    },
+    describe: '粘贴的 WorkBuddy 精简回复还没有试排。',
+  });
+  const tryClose = () => {
+    if (checking) return;
+    if (reply.trim()) setAsking(true);
+    else onClose();
+  };
 
   useEffect(() => {
     let alive = true;
@@ -513,17 +532,29 @@ function ShortWorkBuddy({
     }
   };
 
+  if (asking) {
+    return (
+      <AskDiscard eyebrow={<Eyebrow no="05" zh="嵌字" en="WORKBUDDY" />} title="放弃粘贴的回复？"
+        detail="WorkBuddy 的精简回复还没有试排，关闭后要回 WorkBuddy 重新复制。" keep="继续试排"
+        onKeep={() => {
+          setAsking(false);
+          requestAnimationFrame(() => replyRef.current?.focus());
+        }}
+        onDiscard={onClose} />
+    );
+  }
+
   return (
     <Sheet
       eyebrow={<Eyebrow no="05" zh="嵌字" en="WORKBUDDY" />}
       title="从 WorkBuddy 获取精简候选"
       detail="在 WorkBuddy 新任务里发送下面的提示，再把它的完整 JSON 回复贴回来试排。"
-      onClose={onClose}
+      onClose={tryClose}
       wide
       footer={
         <>
           <p className={`ro-sheet-note ${note?.warn ? 'warn' : ''}`} aria-live="polite">{note?.text ?? ''}</p>
-          <button type="button" className="btn btn-quiet" onClick={onClose}>取消</button>
+          <button type="button" className="btn btn-quiet" disabled={checking} onClick={tryClose}>取消</button>
           <button type="button" className="btn btn-primary" disabled={!asked || !reply.trim() || checking} onClick={() => void check()}>
             {checking ? '正在核对…' : '试排回复'}
           </button>
@@ -544,17 +575,19 @@ function ShortWorkBuddy({
         )}
         <div className="ro-reply-head">
           <span className="ro-step"><b className="num">2</b><span className="field-label">WorkBuddy 的回复</span></span>
-          <button type="button" className="link" onClick={() => void paste()}>
+          <button type="button" className="link" disabled={checking} onClick={() => void paste()}>
             <Icon name="clipboard" size={12} />
             从剪贴板粘贴
           </button>
         </div>
         <textarea
+          ref={replyRef}
           className="field ro-reply"
           value={reply}
           placeholder='将 WorkBuddy 的完整 JSON 回复粘贴在这里，例如 {"short":"精简译文"}'
           aria-label="WorkBuddy 的回复"
           spellCheck={false}
+          readOnly={checking}
           onChange={(e) => {
             setReply(e.target.value);
             if (note?.warn) setNote(null);

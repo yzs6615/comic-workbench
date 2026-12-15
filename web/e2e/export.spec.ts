@@ -14,7 +14,7 @@ const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'shots');
 const ELSEWHERE = path.join(DATA, '交付 e2e');
 
 interface State { session: { path: string; name: string; pages: { id: number }[]; workflow: { exportUpToDate: boolean } } }
-interface Detail { page: { id: number }; bubbles: { id: number }[] }
+interface Detail { page: { id: number }; bubbles: { id: number; state: string; translation: string }[] }
 
 /** The practice chapter, both speakers named and every line final: nothing left but exporting. */
 async function practice(page: Page, theme: 'light' | 'dark') {
@@ -25,7 +25,10 @@ async function practice(page: Page, theme: 'light' | 'dark') {
   for (const b of d.bubbles) {
     await updateLine(d.page.id, b.id, { speaker: '阿明', listener: '小林' });
   }
-  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id });
+  const drafts = await api<Detail>('GET', `/api/session/pages/${d.page.id}`);
+  const shown = Object.fromEntries(drafts.bubbles.filter((b) => b.state === 'machine' && b.translation.trim())
+    .map((b) => [String(b.id), b.translation]));
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'confirmPage', id: d.bubbles[0].id, drafts: shown });
   await openWorkbench(page);
   await page.locator('.cv-page').waitFor();
   const project = s.session.path;

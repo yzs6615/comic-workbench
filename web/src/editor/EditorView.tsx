@@ -252,7 +252,7 @@ function Editor() {
       else if (command === 'nextDoubt') ed.nextDoubt();
       else if (command === 'nextReview') ed.nextReview();
       else if (command.startsWith('reviewMode:')) void ed.setReviewMode(command.slice('reviewMode:'.length) as ReviewMode);
-      else if (command === 'confirmPage') ed.confirmPage();
+      else if (command === 'confirmPage') void ed.confirmPage();
       else if (command === 'effectsLayer' && ed.pageId !== null) {
         api<EffectsView>('GET', `/api/session/pages/${ed.pageId}/effects`)
           .then((view) => ed.setEffectsLayer(!view.visible, view.version))
@@ -412,7 +412,11 @@ function CanvasMenu() {
   const entries: MenuEntry[] = [];
   if (region) {
     entries.push({ heading: `对白 ${region.index}` });
-    if (region.check) entries.push({ label: '采用原文疑点建议', onSelect: () => void ed.edit('adoptCheck', { id: region.id }) });
+    const check = region.check;
+    if (check) {
+      entries.push({ label: '采用原文疑点建议',
+        onSelect: () => void ed.adoptDoubt(region.id, { source: region.source, quote: check.quote, fix: check.fix }) });
+    }
     if (region.translation.trim() && region.state !== 'confirmed') {
       entries.push({ label: '定稿并跳到下一句', hint: 'Ctrl+Enter', onSelect: () => void ed.confirmNext() });
     }
@@ -599,11 +603,15 @@ function OcrResultSheet() {
     return false;
   };
   // A corrected reading (or one waiting for the choice) is work: leaving asks about it too.
+  // 重试保存 on leaving sends it only as a plain replacement: once the source has changed elsewhere,
+  // writing over it is the user's own choice (仍然替换 here), never a general retry's.
   useUnsaved(corrected || theirs !== null, {
-    save: replace,
+    save: theirs === null ? () => (saving ? Promise.resolve(false) : replace()) : undefined,
     discard: close,
     focus: () => field.current?.focus(),
-    describe: '识别出的原文还没有替换到对白里。',
+    describe: theirs !== null
+      ? '识别期间这处原文在别处改过了，要先在识别结果里选择仍然替换还是保留现在的原文。'
+      : '识别出的原文还没有替换到对白里。',
   });
   if (!result) return null;
   // A corrected reading is work: closing without using it asks first.

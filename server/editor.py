@@ -85,6 +85,14 @@ def _same_wording(region, body):
         raise ValueError(CHANGED_WORDING)
 
 
+MISSING_CHECK = "没有说明采用的是哪一条原文疑点建议，没有改动原文。请刷新页面后再试。"
+CHANGED_CHECK = ("这条原文疑点已经变了（原文在别处改过，或有了新的建议），没有采用。"
+                 "页面已更新，请看过现在的建议再选。")
+MISSING_DRAFTS = "没有说明要定稿的是哪些机器草稿，没有定稿。请刷新页面后再试。"
+CHANGED_DRAFTS = ("本页的机器草稿已经变了（有新的译文写入，或在别处改过），没有定稿。"
+                  "页面已更新，请看过现在的译文再定稿。")
+
+
 MISSING_EXPECT = ("这次修改没有说明改之前的内容，无法确认会不会覆盖别处的修改，没有保存。"
                   "请刷新页面后再试。")
 
@@ -615,7 +623,15 @@ class Editor:
         return Result(region.id, "", changed=bool(count), extra={"confirmed": count})
 
     def _op_confirmPage(self, page_id, body) -> Result:
+        """本页机器草稿全部定稿: the page names the machine drafts it showed (id → wording); when the
+        page now holds any other set or wording (a translation landed meanwhile, a line changed
+        elsewhere), nothing is made final, so no wording is made final unseen."""
+        shown = body.get("drafts")
+        if not isinstance(shown, dict) or not all(isinstance(text, str) for text in shown.values()):
+            raise ValueError(MISSING_DRAFTS)
         drafts = [b for b in self.project.bubbles(page_id) if b.translation.strip() and b.translation_state == "machine"]
+        if {str(b.id): b.translation for b in drafts} != {str(key): text for key, text in shown.items()}:
+            raise ValueError(CHANGED_DRAFTS)
         count = self._confirm_lines(page_id, drafts, "本页全部定稿", body.get("id")) if drafts else 0
         return Result(body.get("id"), f"本页 {count} 句机器草稿已定稿。Ctrl+Z 可撤回。" if count
                       else "本页没有待定稿的机器草稿。", changed=bool(count))
@@ -647,10 +663,18 @@ class Editor:
         return Result(region.id, "已改用本地嵌字。")
 
     def _op_adoptCheck(self, page_id, body) -> Result:
+        """采用原文疑点建议: the page names the source and the suggestion it showed; a suggestion
+        that is no longer the one on this source (the source changed, or a newer check replaced it)
+        is not taken in its place."""
         region = self._bubble(page_id, body.get("id"))
+        shown = [body.get(key) for key in ("source", "quote", "fix")]
+        if not all(isinstance(value, str) for value in shown):
+            raise ValueError(MISSING_CHECK)
         check = self.project.source_check(region)
         if not check:
             raise Notice("这条原文疑点已处理。")
+        if shown != [region.source, check["quote"], check["fix"]]:
+            raise ValueError(CHANGED_CHECK)
         fixed = region.source.replace(check["quote"], check["fix"], 1)
         self.project.update_bubble(replace(region, source=fixed, source_origin="manual"), expected=region)
         return Result(region.id, f"原文已改为「{check['fix']}」，译文未变。")

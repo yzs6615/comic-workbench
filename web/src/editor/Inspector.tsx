@@ -358,7 +358,10 @@ function Fields({ bubble }: { bubble: BubbleData }) {
                 type="button"
                 className="btn btn-sm btn-primary"
                 title="按建议改正原文，译文保持不变"
-                onClick={() => void flush().then(() => ed.resolveDoubt('adoptCheck', bubble.id))}
+                onClick={() => {
+                  const { check } = bubble;
+                  if (check) void ed.adoptDoubt(bubble.id, { source: bubble.source, quote: check.quote, fix: check.fix });
+                }}
               >
                 采用
               </button>

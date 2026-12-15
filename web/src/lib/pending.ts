@@ -106,14 +106,15 @@ export function discardAll() {
 }
 
 // The tab or window is going away (closed, reloaded): what is still typed leaves in a request that
-// the browser lets finish after the page is gone.
+// the browser lets finish after the page is gone. Only once it is really going (pagehide): at
+// beforeunload the user may still choose to stay, and the change then goes on in its usual order.
 function beaconAll() {
   flushers.forEach((f) => f.beacon?.());
 }
 window.addEventListener('pagehide', beaconAll);
 window.addEventListener('beforeunload', (event) => {
-  beaconAll();
-  // A change whose save was refused cannot be sent again as it is: ask before it is lost.
+  // A change that cannot simply be sent as the page goes (refused, or its line's earlier save still
+  // unanswered): ask before it is lost.
   if (hasUnsaved()) {
     event.preventDefault();
     event.returnValue = '';

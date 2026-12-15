@@ -186,7 +186,7 @@ export default function App() {
   const context = reading ? (
     <div className="tb-context">
       <nav className="tb-crumb" aria-label="位置">
-        <button type="button" onClick={() => { wb.closeReader(); wb.setHomeTab('recent'); }}>首页</button>
+        <button type="button" onClick={() => void wb.closeReader('recent')}>首页</button>
         <Icon name="chevronRight" size={11} />
         <button type="button" onClick={() => wb.closeReader()}>作品书架</button>
         <Icon name="chevronRight" size={11} />
@@ -246,10 +246,7 @@ export default function App() {
           <VerticalIndex
             items={HOME_INDEX}
             current="shelf"
-            onSelect={(key) => {
-              wb.closeReader();
-              wb.setHomeTab(key as 'recent' | 'shelf');
-            }}
+            onSelect={(key) => void wb.closeReader(key as 'recent' | 'shelf')}
             foot="CW"
           />
         ) : session ? (

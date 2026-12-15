@@ -125,7 +125,10 @@ export function ReaderEdit({
     describe: '阅读器里改过的对白还没有保存。',
   });
 
+  // While a save is on its way the fields are read-only and the sheet stays: what it answers (saved,
+  // or refused with the reason) lands on exactly the words that were sent.
   const close = () => {
+    if (saving) return;
     if (dirty && !asking) setAsking(true);
     else onClose();
   };
@@ -162,7 +165,7 @@ export function ReaderEdit({
             <span className={`sheet-foot-note ${error ? 're-error' : ''}`} role={error ? 'alert' : undefined}>
               {error || (dirty ? '已修改，尚未保存' : '　')}
             </span>
-            <button type="button" className="btn btn-sm btn-quiet" onClick={close}>取消</button>
+            <button type="button" className="btn btn-sm btn-quiet" disabled={saving} onClick={close}>取消</button>
             <button type="button" className="btn btn-sm btn-primary" disabled={!data || saving} onClick={() => void save()}>
               保存并继续阅读
               <span className="kbd">Ctrl Enter</span>
@@ -198,6 +201,7 @@ export function ReaderEdit({
               rows={3}
               value={fields?.source ?? ''}
               disabled={!fields}
+              readOnly={saving}
               onChange={(e) => set({ source: e.target.value })}
             />
           </label>
@@ -209,17 +213,18 @@ export function ReaderEdit({
               rows={4}
               value={fields?.translation ?? ''}
               disabled={!fields}
+              readOnly={saving}
               onChange={(e) => set({ translation: e.target.value })}
             />
           </label>
           <div className="re-pair">
             <label className="re-field">
               <span>说话人</span>
-              <input className="field" value={fields?.speaker ?? ''} disabled={!fields} placeholder="未指定" onChange={(e) => set({ speaker: e.target.value })} />
+              <input className="field" value={fields?.speaker ?? ''} disabled={!fields} readOnly={saving} placeholder="未指定" onChange={(e) => set({ speaker: e.target.value })} />
             </label>
             <label className="re-field">
               <span>听话人</span>
-              <input className="field" value={fields?.listener ?? ''} disabled={!fields} placeholder="未指定" onChange={(e) => set({ listener: e.target.value })} />
+              <input className="field" value={fields?.listener ?? ''} disabled={!fields} readOnly={saving} placeholder="未指定" onChange={(e) => set({ listener: e.target.value })} />
             </label>
           </div>
         </div>

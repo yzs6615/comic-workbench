@@ -71,13 +71,23 @@ class PageTools:
                 "right": image.width() - r.x() - r.width(), "bottom": image.height() - r.y() - r.height()}
 
     def begin(self, page_id: int, scale: int, run: str, open_id: str) -> dict:
-        """``run`` is the page's own name for this processing, so 取消 stops this one only."""
+        """``run`` is the page's own name for this processing, so 取消 stops this one only. Begun
+        before the page is even read, so a 取消 for this run finds it from the first moment."""
         with self._lock:
             if self._job is not None:
                 raise RuntimeError("另一页正在处理，完成后再试。")
             self._job = {"pageId": page_id, "scale": scale, "done": 0, "total": 0, "cancel": threading.Event(),
-                         "run": run, "openId": open_id}
+                         "run": run, "openId": open_id, "storing": False}
             return self._job
+
+    def go_on(self, job: dict, *, storing: bool = False):
+        """Between the steps (page read, model run, saving): stop here if this run was cancelled.
+        Once its result is being saved (``storing``) a 取消 is too late and leaves it alone, so the
+        answer to that 取消 (cancelling: false) says what really happens."""
+        with self._lock:
+            if job["cancel"].is_set():
+                raise RuntimeError("已取消超分。" if job["scale"] == 2 else "已取消处理。")
+            job["storing"] = storing
 
     def end(self, job: dict):
         with self._lock:
@@ -88,7 +98,8 @@ class PageTools:
         """Only the processing the request means: its opening and run (server/runs.py)."""
         with self._lock:
             job = self._job
-            if may_stop(self.host, job["openId"] if job else None, job["run"] if job else None, run):
+            if may_stop(self.host, job["openId"] if job else None, job["run"] if job else None, run) \
+                    and not job["storing"]:
                 job["cancel"].set()
             return self.progress_locked()
 

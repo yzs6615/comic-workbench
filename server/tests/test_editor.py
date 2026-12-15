@@ -334,12 +334,29 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(next(b for b in result["page"]["bubbles"] if b["id"] == first["id"])["state"], "confirmed")
         self.assertIn([page_id, first["id"], True], result["lines"]["lines"])
         self.assertEqual(result["undo"]["undoLabel"], "定稿")
-        page = self.edit(page_id, "confirmPage", id=second["id"])
+
+        def shown():
+            return {str(b["id"]): b["translation"] for b in self.bubbles(page_id)
+                    if b["state"] == "machine" and b["translation"].strip()}
+
+        url = f"/api/session/pages/{page_id}/edit"
+        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "id": second["id"]}).status_code, 400,
+                         "names no drafts")
+        # The page showed an older machine draft (a new one landed meanwhile): nothing is made final.
+        stale = {str(second["id"]): second["translation"] + "（旧稿）"}
+        refused = self.api("POST", url, json={"op": "confirmPage", "id": second["id"], "drafts": stale})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("机器草稿已经变了", refused.json()["detail"])
+        self.assertEqual(len(shown()), 1, "still a machine draft")
+        # A draft the page never showed is not made final with the ones it did.
+        self.assertEqual(self.api("POST", url, json={"op": "confirmPage", "drafts": {}}).status_code, 400)
+        page = self.edit(page_id, "confirmPage", id=second["id"], drafts=shown())
         self.assertEqual(page["message"], "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
         self.assertEqual(page["lines"]["review"], [])
         undone = self.ok("POST", "/api/session/undo")
         self.assertEqual(undone["message"], "已撤销：本页全部定稿")
-        self.assertEqual(self.edit(page_id, "confirmPage")["message"], "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
+        self.assertEqual(self.edit(page_id, "confirmPage", drafts=shown())["message"], "本页 1 句机器草稿已定稿。Ctrl+Z 可撤回。")
+        self.assertEqual(self.edit(page_id, "confirmPage", drafts={})["message"], "本页没有待定稿的机器草稿。")
 
     # -- pages
 

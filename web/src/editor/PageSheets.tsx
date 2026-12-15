@@ -173,29 +173,40 @@ function PrepareBody() {
     else setEdge('bottom', H - at.y);
   };
 
-  // While the model runs: its tiles counted, every 200ms.
+  const close = () => ed.setPreparing(null);
+  const run = useRef('');
+  /** The run 取消 was pressed for: kept until the service has it (see the progress below). */
+  const cancelled = useRef('');
+  // Names this processing: a late 取消 never stops another one (server/runs.py).
+  const sendCancel = () => void api('POST', '/api/prepare/cancel', { token: run.current }).catch(() => undefined);
+
+  // While the model runs: its tiles counted, every 200ms. A 取消 pressed before the service had
+  // this run (its request still on the way) is sent again as soon as the run shows up, so it is
+  // never answered "idle" and forgotten.
   useEffect(() => {
     if (!running) return;
     const timer = window.setInterval(() => {
       api<PrepareProgress>('GET', '/api/prepare')
-        .then((p) => alive.current && p.running && setRunning(p))
+        .then((p) => {
+          if (!alive.current || !p.running) return;
+          const mine = p.run === run.current;
+          if (mine && cancelled.current === run.current && !p.cancelling) sendCancel();
+          setRunning({ ...p, cancelling: p.cancelling || (mine && cancelled.current === run.current) });
+        })
         .catch(() => undefined);
     }, 200);
     return () => window.clearInterval(timer);
   }, [running !== null]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const close = () => ed.setPreparing(null);
-  const run = useRef('');
 
   const cancel = () => {
     if (!running) {
       close();
       return;
     }
+    cancelled.current = run.current;
     setRunning((r) => (r ? { ...r, cancelling: true } : r));
     setNote({ text: '正在取消…' });
-    // Names this processing: a late 取消 never stops another one (server/runs.py).
-    void api('POST', '/api/prepare/cancel', { token: run.current }).catch(() => undefined);
+    sendCancel();
   };
 
   const apply = async () => {

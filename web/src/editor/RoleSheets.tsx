@@ -186,7 +186,13 @@ export function NotesSheet() {
   }, [values, view]);
 
   const close = () => ed.setNotesOpen(false);
-  const tryClose = () => (dirty ? setAsking(true) : close());
+  // While the notes are being saved the sheet stays and its fields take no input: the answer
+  // (saved and closed, or refused with the reason) is about exactly the notes that were sent.
+  const tryClose = () => {
+    if (saving) return;
+    if (dirty) setAsking(true);
+    else close();
+  };
 
   const save = async (): Promise<boolean> => {
     if (!view || !values || saving) return false;
@@ -250,7 +256,7 @@ export function NotesSheet() {
       footer={
         <>
           <p className={`ro-sheet-note ${error ? 'warn' : ''}`} aria-live="polite">{error || (dirty ? '已修改，尚未保存' : '')}</p>
-          <button type="button" className="btn btn-quiet" onClick={tryClose}>取消</button>
+          <button type="button" className="btn btn-quiet" disabled={saving} onClick={tryClose}>取消</button>
           <button type="button" className="btn btn-primary" disabled={!form || saving} onClick={() => void save()}>
             {saving ? '正在保存…' : '保存资料'}
             <span className="kbd">Ctrl Enter</span>
@@ -259,7 +265,7 @@ export function NotesSheet() {
       }
     >
       {form && view ? (
-        <div className="nt">
+        <div className="nt" inert={saving}>
           <LeafTabs
             label="章节资料"
             value={tab}
