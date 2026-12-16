@@ -1,7 +1,7 @@
 // App state and actions. Every action goes through server/app.py; nothing is simulated here.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError, waitJob } from './lib/api';
-import { describeUnsaved, discardAll, focusUnsaved, settle } from './lib/pending';
+import { describeUnsaved, discardAll, focusUnsaved, hasUnsaved, settle } from './lib/pending';
 import { closeAsked, inShell, previewChrome, shell, shellReady, windowState } from './lib/shell';
 import { currentTheme, paintLarge, paintTheme } from './lib/theme';
 import type { Bootstrap, ImportPlan, Job, Prefs, RecentCard, ScanState, Session, SettingsSection, ShelfBook, Theme, TranslateState } from './lib/types';
@@ -111,6 +111,36 @@ function useWorkbenchState() {
   const [leaveAsk, setLeaveAsk] = useState<LeaveQuestion | null>(null);
   const leaveAnswer = useRef<((choice: LeaveChoice) => void) | null>(null);
   const leaving = useRef<Promise<boolean> | null>(null);
+  /** Leaving under way (the saves being waited for, the chapter being closed or another one opened):
+   *  the editor takes no new change meanwhile, so nothing is typed that the leaving would not wait
+   *  for (or that would be written into a chapter already closed). Counted: leavings can nest. */
+  const [leavingNow, setLeavingNow] = useState(false);
+  const holds = useRef(0);
+  const hold = useCallback(() => {
+    holds.current += 1;
+    setLeavingNow(true);
+    // The editor's field being typed in lets go (and saves at once), so no key reaches it meanwhile.
+    // A sheet keeps its cursor: it is above the hold, with its own draft (and the question about it).
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body
+        && !active.closest('.scrim, [role="dialog"], [role="alertdialog"]')) active.blur();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      holds.current -= 1;
+      if (!holds.current) setLeavingNow(false);
+    };
+  }, []);
+  /** ``work`` (a way of leaving) runs with the editor held still from its first step to its last. */
+  const held = useCallback(<A extends unknown[]>(work: (...args: A) => Promise<void>) => async (...args: A) => {
+    const release = hold();
+    try {
+      await work(...args);
+    } finally {
+      release();
+    }
+  }, [hold]);
   const answerLeave = useCallback((choice: LeaveChoice) => {
     const answer = leaveAnswer.current;
     leaveAnswer.current = null;
@@ -121,6 +151,8 @@ function useWorkbenchState() {
     if (leaving.current) return leaving.current;
     const run = (async () => {
       let settled = await settle();
+      // A change that came in while the others were saved (a sheet above the hold) is waited for too.
+      for (let round = 0; settled === 'ok' && hasUnsaved() && round < 2; round += 1) settled = await settle();
       while (settled !== 'ok') {
         const reason = settled;
         const choice = await new Promise<LeaveChoice>((resolve) => {
@@ -128,10 +160,11 @@ function useWorkbenchState() {
           setLeaveAsk({ reason, details: describeUnsaved() });
         });
         if (choice === 'stay') {
-          // Back to where the unsaved change is (its line, its sheet), the cursor in it.
-          requestAnimationFrame(() => {
+          // Back to where the unsaved change is (its line, its sheet), the cursor in it, once the
+          // editor takes changes again.
+          setTimeout(() => {
             if (!focusUnsaved()) window.dispatchEvent(new CustomEvent('cw:editor', { detail: 'focusTranslation' }));
-          });
+          }, 0);
           return false;
         }
         if (choice === 'discard') {
@@ -256,11 +289,11 @@ function useWorkbenchState() {
   );
 
   const openProject = useCallback(
-    async (path: string) => {
+    held(async (path: string) => {
       if (!(await settleEdits())) return;
       await guard('正在打开工程…', async () => enter(await api<Session>('POST', '/api/projects/open', { path })));
-    },
-    [enter, guard, settleEdits],
+    }),
+    [enter, guard, held, settleEdits],
   );
 
   const chooseProject = useCallback(async () => {
@@ -268,25 +301,25 @@ function useWorkbenchState() {
     if (path) await openProject(path);
   }, [openProject]);
 
-  const newProject = useCallback(async () => {
+  const newProject = useCallback(held(async () => {
     if (!(await settleEdits())) return;
     const path = await shell.pickNewProject(boot?.folders.projects ?? '');
     if (path === null) return;
     await guard('正在新建工程…', async () =>
       enter(await api<Session>('POST', '/api/projects/new', path ? { path } : { name: '未命名漫画' })),
     );
-  }, [boot, enter, guard, settleEdits]);
+  }), [boot, enter, guard, held, settleEdits]);
 
   const practice = useCallback(
-    async () => {
+    held(async () => {
       if (!(await settleEdits())) return;
       await guard('正在准备示例…', async () => {
         const summary = await api<Session>('POST', '/api/projects/practice');
         setIntent('practice');
         enter(summary);
       });
-    },
-    [enter, guard, settleEdits],
+    }),
+    [enter, guard, held, settleEdits],
   );
 
   const followJob = useCallback(
@@ -311,16 +344,21 @@ function useWorkbenchState() {
       // An import that opens another chapter (a project, a series, a choice, pages from outside the
       // editor) is a way of leaving: what is typed is settled first, as for any other way out.
       const stays = intoCurrent && kind === 'pages';
-      if (!stays && !(await settleEdits())) {
+      const release = stays ? () => undefined : hold();
+      try {
+        if (!stays && !(await settleEdits())) {
+          setPending(null);
+          return;
+        }
         setPending(null);
-        return;
+        return await guard('正在导入…', () =>
+          followJob(api<Job>('POST', '/api/import/run', { paths, choice, chapterChoices, intoCurrent, after }, { open: openId })),
+        );
+      } finally {
+        release();
       }
-      setPending(null);
-      return guard('正在导入…', () =>
-        followJob(api<Job>('POST', '/api/import/run', { paths, choice, chapterChoices, intoCurrent, after }, { open: openId })),
-      );
     },
-    [followJob, guard, intoCurrent, openId, pending, settleEdits],
+    [followJob, guard, hold, intoCurrent, openId, pending, settleEdits],
   );
 
   const importPaths = useCallback(
@@ -375,30 +413,35 @@ function useWorkbenchState() {
         }),
       );
       // Pasted from outside the editor, the images make a new chapter: a way of leaving, settled first.
-      if (!intoCurrent && !(await settleEdits())) return;
-      await guard('正在导入粘贴的图片…', () =>
-        followJob(api<Job>('POST', '/api/import/pasted', { items, intoCurrent }, { open: openId })));
+      const release = intoCurrent ? () => undefined : hold();
+      try {
+        if (!intoCurrent && !(await settleEdits())) return;
+        await guard('正在导入粘贴的图片…', () =>
+          followJob(api<Job>('POST', '/api/import/pasted', { items, intoCurrent }, { open: openId })));
+      } finally {
+        release();
+      }
     },
-    [followJob, guard, intoCurrent, openId, settleEdits, toast],
+    [followJob, guard, hold, intoCurrent, openId, settleEdits, toast],
   );
 
-  const goHome = useCallback(async () => {
+  const goHome = useCallback(held(async () => {
     if (!(await settleEdits())) return;
     setView('home');
     void refreshHome();
-  }, [refreshHome, settleEdits]);
+  }), [held, refreshHome, settleEdits]);
 
   /** ShelfDialog → ReaderDialog: read a book from where it was left, or the chapter chosen. */
-  const openReader = useCallback(async (bookId: number, chapterId: number | null = null) => {
+  const openReader = useCallback(held(async (bookId: number, chapterId: number | null = null) => {
     if (!(await settleEdits())) return;
     setReading({ bookId, chapterId, stamp: Date.now() });
     setView('reader');
-  }, [settleEdits]);
+  }), [held, settleEdits]);
 
   /** 返回书架 (or 首页 / 最近打开 with ``tab``): home again, with the progress and read marks just
    *  made. A change being typed in the reader is settled first, as for any other way out; the tab
    *  is chosen only once that is done, so the reader never ends on another tab than the one asked. */
-  const closeReader = useCallback(async (tab: HomeTab = 'shelf') => {
+  const closeReader = useCallback(held(async (tab: HomeTab = 'shelf') => {
     if (!(await settleEdits())) return;
     // The reader lets go of its chapter itself as it closes, naming its own opening: a second,
     // anonymous close sent from here could arrive late and close the chapter opened after it.
@@ -406,7 +449,7 @@ function useWorkbenchState() {
     setHomeTab(tab);
     setView('home');
     void refreshHome();
-  }, [refreshHome, settleEdits]);
+  }), [held, refreshHome, settleEdits]);
 
   /** The open chapter's summary again, after it was changed from somewhere else (the reader). */
   const refreshSession = useCallback(async () => {
@@ -419,12 +462,14 @@ function useWorkbenchState() {
   }, []);
 
   /** 返回「…」 from the shelf or the reader: back to the open chapter, settling the reader first. */
-  const returnToProject = useCallback(async () => {
+  const returnToProject = useCallback(held(async () => {
     if (!(await settleEdits())) return;
     setView('project');
-  }, [settleEdits]);
+  }), [held, settleEdits]);
 
-  const closeProject = useCallback(async () => {
+  /** 关闭当前工程: held still from the first save waited for until home is shown, so nothing is
+   *  typed while the chapter is being closed (it could no longer be saved there). */
+  const closeProject = useCallback(held(async () => {
     if (!(await settleEdits())) return;
     try {
       // Names the opening it closes: a late close never closes a chapter opened after it.
@@ -433,13 +478,13 @@ function useWorkbenchState() {
     } catch (error) {
       fail(error);
     }
-    void goHome();
-  }, [fail, goHome, session?.openId, settleEdits]);
+    await goHome();
+  }), [fail, goHome, held, session?.openId, settleEdits]);
 
   /** The window's × and the system's close (Alt+F4): the last change is saved before it goes. */
-  const closeWindow = useCallback(async () => {
+  const closeWindow = useCallback(held(async () => {
     if (await settleEdits()) await shell.close();
-  }, [settleEdits]);
+  }), [held, settleEdits]);
   useEffect(() => closeAsked.on(() => void closeWindow()), [closeWindow]);
 
   const reveal = useCallback(
@@ -462,7 +507,7 @@ function useWorkbenchState() {
     setHomeTab, setPaletteOpen, setDragging, setPending, dismissToast, toast, fail,
     savePrefs, setTheme, toggleTheme, toggleLarge, refreshHome,
     openProject, chooseProject, newProject, practice, importImages, importFolder, importPaths, runImport,
-    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
+    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, leaving: leavingNow, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
     setBusy, setReviewing, reading, openReader, closeReader, refreshSession,
   };
 }

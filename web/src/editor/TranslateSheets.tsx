@@ -76,6 +76,8 @@ export function TranslateFlow() {
   const [step, setStep] = useState<Step>({ kind: 'settings' });
   const [folded, setFolded] = useState(false);
   const [visible, setVisible] = useState(false);
+  const visibleNow = useRef(false);
+  visibleNow.current = visible;
   const [sending, setSending] = useState(false);
   const sendingNow = useRef(false);
   sendingNow.current = sending;
@@ -145,7 +147,7 @@ export function TranslateFlow() {
     api<TranslateSettings>('GET', '/api/translate/settings')
       .then((s) => {
         if (!alive) return;
-        const scope = request.scope === 'selected' && ed.selectedId === null ? 'page' : request.scope;
+        const scope = request.scope === 'selected' && request.selectedId === null ? 'page' : request.scope;
         const roles = scope === 'roles';
         // TranslationDialog(affected=…): fine tier, the language the queued lines were translated into.
         const language = (roles && request.language) || s.language;
@@ -178,7 +180,7 @@ export function TranslateFlow() {
     const key = JSON.stringify(form);
     const timer = setTimeout(() => {
       api<TranslatePlan>('POST', '/api/translate/plan', {
-        ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request.ids,
+        ...form, pageId: request.pageId, selectedId: request.selectedId, ids: request.ids,
       })
         .then((next) => {
           if (seq === planSeq.current) {
@@ -217,10 +219,20 @@ export function TranslateFlow() {
         }
         wb.fail(error);
         // What was confirmed changed before it could leave: the sheet shows what a send would be now.
-        if (error instanceof ApiError && error.status === 412) replan();
+        if (error instanceof ApiError && error.status === 412) {
+          replan();
+          // 重译这句 went out without the sheet: it is shown now, to look over before sending again.
+          if (!visibleNow.current) {
+            setFolded(false);
+            setVisible(true);
+          }
+        } else if (!visibleNow.current) {
+          // Nothing to look at: the editor is the user's again (keys, menus, the next 翻译).
+          close();
+        }
       }
     },
-    [form, keepAndReplan, replan, reset, wb],
+    [close, form, keepAndReplan, replan, reset, wb],
   );
 
   // The run the replies went to has ended: all written, their batches are let go of; otherwise
@@ -278,7 +290,7 @@ export function TranslateFlow() {
     checking.current = opened;
     try {
       current = await api<TranslatePlan>('POST', '/api/translate/plan', {
-        ...form, pageId: ed.pageId, selectedId: ed.selectedId, ids: request?.ids,
+        ...form, pageId: request?.pageId ?? null, selectedId: request?.selectedId ?? null, ids: request?.ids,
       });
     } catch (error) {
       wb.fail(error);
@@ -323,7 +335,7 @@ export function TranslateFlow() {
       return;
     }
     void send(current);
-  }, [ed.pageId, ed.selectedId, form, plan?.contents, plan?.ok, request?.ids, send, sending, wb]);
+  }, [form, plan?.contents, plan?.ok, request, send, sending, wb]);
 
   // The first answer decides how the sheet opens: folded when settings are known and complete,
   // and 重译这句 sends at once then (open_translation(quick=True)).
@@ -385,7 +397,7 @@ export function TranslateFlow() {
     },
     'aria-invalid': invalid === name ? true : undefined,
   });
-  const scopes = settings.scopes.filter((s) => s.key !== 'selected' || ed.selectedId !== null);
+  const scopes = settings.scopes.filter((s) => s.key !== 'selected' || request.selectedId !== null);
 
   return (
     <Sheet

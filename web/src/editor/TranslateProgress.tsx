@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { PaperFold } from '../components/PaperFold';
 
-import type { TranslateState } from '../lib/types';
+import { afterStop, type TranslateState } from '../lib/types';
 import { useWorkbench } from '../store';
 import { useEditor } from './EditorContext';
 
@@ -54,7 +54,9 @@ export function TranslateProgress() {
   const done = state.linesDone ?? 0;
   const size = state.batchSize ?? 0;
   const received = Math.min(state.received ?? 0, size);
-  const lettering = lines > 0 && done >= lines && (state.total ?? 0) > (state.batches ?? 0);
+  // The generated lettering: after the text batches, or the whole run when every line already had
+  // its translation (no text batch at all).
+  const lettering = done >= lines && (state.total ?? 0) > (state.batches ?? 0);
   const share = lettering
     ? (state.done ?? 0) / Math.max(1, state.total ?? 1)
     : lines
@@ -72,7 +74,8 @@ export function TranslateProgress() {
   const left = remaining(state, now);
   const stop = async () => {
     try {
-      wb.setTranslate(await api('POST', '/api/translate/stop', { token: state.token }));
+      const reply = await api<TranslateState>('POST', '/api/translate/stop', { token: state.token });
+      wb.setTranslate((prev) => afterStop(prev, reply));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }

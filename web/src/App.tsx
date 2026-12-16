@@ -17,7 +17,7 @@ import { BusySheet, ImportSheet } from './views/ImportSheets';
 import { EditorView } from './editor/EditorView';
 import { ReaderView } from './reader/ReaderView';
 import { PaperFold } from './components/PaperFold';
-import type { TranslateState } from './lib/types';
+import { afterStop, type TranslateState } from './lib/types';
 
 const HOME_INDEX: IndexItem[] = [
   { key: 'recent', label: '目録', title: '最近打开' },
@@ -65,14 +65,15 @@ export default function App() {
   };
   const stopTranslation = async () => {
     try {
-      wb.setTranslate(await api('POST', '/api/translate/stop', { token: wb.translate.token }, { open: wb.session?.openId }));
+      const reply = await api<TranslateState>('POST', '/api/translate/stop', { token: wb.translate.token }, { open: wb.session?.openId });
+      wb.setTranslate((prev) => afterStop(prev, reply));
     } catch (error) {
       wb.toast(error instanceof Error ? error.message : String(error), 'error');
     }
   };
   // An open sheet holds the page: no shortcut, paste or drop leads away from what it is asking.
   const sheetOpen = useSheetOpen();
-  const modal = Boolean(wb.busy || wb.pending || wb.paletteOpen || wb.reviewing || sheetOpen);
+  const modal = Boolean(wb.busy || wb.leaving || wb.pending || wb.paletteOpen || wb.reviewing || sheetOpen);
   // Files dropped on the desktop window arrive with full paths from the shell. Like a drop in the
   // page, they wait while a sheet is open (its draft stays); an import that opens another chapter
   // settles what is typed first (store.runImport).
@@ -377,6 +378,8 @@ export default function App() {
       {wb.paletteOpen && <CommandPalette />}
       {wb.settings && <SettingsRoom />}
       <ImportSheet />
+      {/* Leaving under way: no click reaches the work being left (the question about it stays above). */}
+      {wb.leaving && <div className="leave-hold" aria-hidden="true" onMouseDown={(event) => event.preventDefault()} />}
       <BusySheet />
       {wb.leaveAsk && <LeaveAsk reason={wb.leaveAsk.reason} details={wb.leaveAsk.details} onAnswer={wb.answerLeave} />}
       <Toasts items={wb.toasts} dismiss={wb.dismissToast} />

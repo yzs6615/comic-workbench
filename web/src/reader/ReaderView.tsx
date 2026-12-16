@@ -134,6 +134,9 @@ export function ReaderView() {
   const readShown = useRef(0);
   /** A chapter change on its way: another asked meanwhile (Ctrl+→ pressed twice) is let go of. */
   const switching = useRef(false);
+  /** A chapter on its way (from the first step of its loading to the last): the chapter still shown
+   *  is not turned or corrected meanwhile — it is being left, and a correction could no longer be saved. */
+  const changing = useRef(false);
   const [loading, setLoading] = useState(true);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -280,7 +283,13 @@ export function ReaderView() {
   const load = useCallback(
     async (call: () => Promise<ReaderData>, edge?: 'first' | 'last') => {
       const from = readingRef.current;
-      await saveNow();
+      changing.current = true;
+      try {
+        await saveNow();
+      } catch (error) {
+        changing.current = false;
+        throw error;
+      }
       setLoading(true);
       generation.current += 1; // what was asked of the chapter being left is dropped on arrival
       inflight.current.clear();
@@ -318,6 +327,7 @@ export function ReaderView() {
         // the chapter shown now stays.
         if (error instanceof ApiError && error.status === 404 && readingRef.current === from) wbRef.current.closeReader();
       } finally {
+        changing.current = false;
         setLoading(false);
       }
     },
@@ -378,6 +388,7 @@ export function ReaderView() {
   };
 
   const step = (delta: number) => {
+    if (changing.current) return;
     const page = live.current.view.page + delta;
     if (page >= 0 && page < pages.length) goTo(page);
     else changeChapter(delta);
@@ -538,9 +549,13 @@ export function ReaderView() {
   };
 
   const edit = async (target: { pageId: number; id: number }) => {
+    if (changing.current) return;
+    const reading = readingRef.current;
     await saveNow();
     const page = pages.findIndex((p) => p.id === target.pageId);
     const detail = details[target.pageId] ?? (await fetchDetail(pages[page]));
+    // Another chapter on its way, or here, since it was asked: the line belongs to one being left.
+    if (changing.current || readingRef.current !== reading || gone.current) return;
     const line = detail?.lines.find((l) => l.id === target.id);
     setHover(null);
     setEditing({ pageId: target.pageId, bubbleId: target.id, page: page + 1, line: line?.number ?? 0, reading: readingRef.current });
@@ -671,11 +686,13 @@ export function ReaderView() {
   };
 
   const openLines = () => {
+    if (changing.current) return;
     const page = pages[live.current.view.page];
     if (!page) return;
+    const reading = readingRef.current;
     const show = async () => {
       const detail = details[page.id]?.stamp === page.stamp ? details[page.id] : await fetchDetail(page);
-      if (!detail) return;
+      if (!detail || changing.current || readingRef.current !== reading) return;
       if (!detail.lines.length) {
         wb.say('本页没有对白，请先在编辑器中找对白。');
         return;
@@ -685,12 +702,21 @@ export function ReaderView() {
     void show();
   };
 
+  // Marks and bookmarks go out one at a time, in the order they were made: a request held up on
+  // its way never lands after a later one (the last one made is the one the chapter keeps).
+  const marking = useRef<Promise<unknown>>(Promise.resolve());
+  const inTurn = <T,>(work: () => Promise<T>): Promise<T> => {
+    const run = marking.current.then(work, work);
+    marking.current = run.catch(() => undefined);
+    return run;
+  };
+
   const setRead = async (isRead: boolean) => {
     if (!data?.chapter) return;
     const id = data.chapter.id;
     const mine = ++readSent.current;
     try {
-      await api('PUT', `/api/shelf/chapters/${id}/read`, { isRead });
+      await inTurn(() => api('PUT', `/api/shelf/chapters/${id}/read`, { isRead }));
       // Overtaken by a later mark already shown (read, then unread again): that one stands.
       if (mine < readShown.current) return;
       readShown.current = mine;
@@ -709,13 +735,17 @@ export function ReaderView() {
     const el = scroller.current;
     if (!el || !pages.length) return;
     const [i, offset] = positionOf(layout, el.scrollTop);
+    // Where the cursor was: given back to the page afterwards only if it is still there (a sheet
+    // opened meanwhile keeps it).
+    const trigger = document.activeElement;
+    const pageId = pages[i].id;
     try {
       const reading = readingRef.current;
       const mine = ++markSent.current;
-      const result = await api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
-        pageId: pages[i].id,
+      const result = await inTurn(() => api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
+        pageId,
         offset,
-      }, { reading });
+      }, { reading }));
       // The chapter's own list: a reply that arrives after another chapter was opened is that one's no more.
       if (readingRef.current !== reading) {
         wb.say('书签已加在刚才那一章。');
@@ -730,14 +760,15 @@ export function ReaderView() {
     } catch (error) {
       fail(error);
     }
-    focusArea();
+    const now = document.activeElement;
+    if (!editingNow.current && (now === trigger || now === document.body || now === null)) focusArea();
   };
 
   const removeBookmark = async (mark: ReaderBookmark) => {
     try {
       const reading = readingRef.current;
       const mine = ++markSent.current;
-      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading });
+      const result = await inTurn(() => api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading }));
       if (readingRef.current !== reading) return;
       if (mine > markShown.current) {
         markShown.current = mine;

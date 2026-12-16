@@ -601,6 +601,13 @@
 
 /* ------------------------------------------------------------------ sheets, toasts, overlays */
 
+/* Leaving under way: the work being left takes no click (below every sheet, the leave question included). */
+.leave-hold {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  cursor: progress;
+}
 .scrim {
   position: fixed;
   inset: var(--titlebar-h) 0 0 0;

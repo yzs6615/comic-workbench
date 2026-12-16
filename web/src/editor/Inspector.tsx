@@ -43,11 +43,13 @@ function useDrafts(bubble: BubbleData | null) {
   }, [drafts, page, id]);
 
   // While a translation runs the desktop window greyed itself out; here the fields only read.
-  const locked = useWorkbench().translate.running;
+  // Leaving the chapter (its saves waited for, the chapter being closed): nothing new is typed.
+  const wb = useWorkbench();
+  const locked = wb.translate.running || wb.leaving;
   const bind = (field: Field) => ({
     value: view?.words[field] ?? '',
     readOnly: locked,
-    title: locked ? '正在翻译，完成或停止后再修改。' : undefined,
+    title: wb.leaving ? '正在离开这一章，保存完成前不能再修改。' : locked ? '正在翻译，完成或停止后再修改。' : undefined,
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       if (bubble && page !== null) drafts.type(page, bubble, field, event.target.value);
     },

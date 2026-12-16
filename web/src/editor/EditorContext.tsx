@@ -9,7 +9,7 @@ import type {
   ReviewData, RoleConfirmed, StatusKey, TranslateScope, UndoState,
   PageOcrFound, ReviewMode,
 } from '../lib/types';
-import { STATUS_HINTS, STATUS_LABELS } from '../lib/types';
+import { afterStop, STATUS_HINTS, STATUS_LABELS, type TranslateState } from '../lib/types';
 import { useWorkbench } from '../store';
 import { Drafts, type DraftIo } from './drafts';
 import { neighbourLine, nextPlace } from './geometry';
@@ -100,8 +100,10 @@ function useEditorState() {
   // id null: the whole page (Windows 文字识别 · 本页（逐条确认）).
   const [ocrLanguage, setOcrLanguage] = useState<{ pageId: number; id: number | null } | null>(null);
   // The translation sheet (TranslationDialog), and the 翻译记录 table.
+  // pageId / selectedId: the page and line it was asked for, kept whatever is chosen meanwhile.
   const [translating, setTranslating] = useState<{
     scope: TranslateScope; quick: boolean; stamp: number; ids?: number[]; language?: string;
+    pageId: number | null; selectedId: number | null;
   } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   // 整章校对: the scanned chapter, and the line to open on (else the first of 优先处理).
@@ -294,10 +296,12 @@ function useEditorState() {
   const post = useCallback(
     (path: string, body?: unknown, method: 'POST' | 'PUT' = 'POST') => {
       const sent = pageRequest.current;
+      // As for edit(): a line the user chooses while this is on its way (an undo, a redo…) stays chosen.
+      const chosen = userChose.current;
       const run = queue.current.then(async () => {
         try {
           const response = await api<EditResponse>(method, path, body);
-          applyResponse(response, { sent });
+          applyResponse(response, { sent, chosen });
           return response;
         } catch (error) {
           failEdit(error);
@@ -338,10 +342,20 @@ function useEditorState() {
   const keepLost = useCallback((words: string, page: number, id: number) => {
     const at = live.current.session.pages.find((p) => p.id === page);   // index counts from 1
     const number = at ? at.index : null;
-    setLostWords((all) => (all.some((w) => w.page === number && w.line === id && w.words === words) ? all
-      : [...all, { key: Date.now() + Math.random(), words, page: number, line: id }]));
+    const entry = { key: Date.now() + Math.random(), words, page: number, line: id };
+    const add = (all: LostWords[]) => (all.some((w) => w.page === number && w.line === id && w.words === words) ? all
+      : [...all, entry]);
+    // Written down at once: the answer may come once the editor is gone (the chapter left), and the
+    // words must still be there when it is opened again.
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(lostKey) ?? '[]');
+      sessionStorage.setItem(lostKey, JSON.stringify(add(Array.isArray(stored) ? stored : [])));
+    } catch {
+      // Kept for this page only.
+    }
+    setLostWords(add);
     toast('这句对白已经不存在（可能在别的窗口删掉了），没有保存的文字留在了画布下方的「没能写入的文字」里，可以复制到新的对白里。', 'error');
-  }, [toast]);
+  }, [lostKey, toast]);
   const dropLost = useCallback((key: number) => setLostWords((all) => all.filter((w) => w.key !== key)), []);
   useEffect(() => registerPending({
     flush: () => Promise.resolve(lostNow.current.length === 0),
@@ -1244,7 +1258,10 @@ function useEditorState() {
         return;
       }
       setMenu(null);
-      setTranslating({ scope, quick, stamp: Date.now(), ...(roles ?? {}) });
+      // The page and line chosen now are what it is for: 重译这句 never goes to a line chosen while
+      // its settings are fetched.
+      setTranslating({ scope, quick, stamp: Date.now(), pageId: live.current.pageId,
+        selectedId: live.current.selectedId, ...(roles ?? {}) });
     },
     [say, wb.scan.running, wb.translate.running],
   );
@@ -1399,7 +1416,8 @@ function useEditorState() {
 
   const stopTranslation = useCallback(async () => {
     try {
-      setTranslate(await api('POST', '/api/translate/stop', { token: wb.translate.token }));
+      const reply = await api<TranslateState>('POST', '/api/translate/stop', { token: wb.translate.token });
+      setTranslate((prev) => afterStop(prev, reply));
     } catch (error) {
       fail(error);
     }

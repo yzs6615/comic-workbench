@@ -1033,6 +1033,93 @@ test('本页机器草稿全部定稿 answering after another line was chosen lea
   await page.unroute('**/api/session/pages/*/edit');
 });
 
+/** Holds the answer to the first ``method`` request to ``url`` (done by the service) until released. */
+async function holdReply(page: Page, url: string, method = 'POST') {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const state = { asked: 0 };
+  await page.route(url, async (route) => {
+    if (route.request().method() !== method || ++state.asked > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  return { release: () => release(), state };
+}
+
+test('关闭当前工程 holds the editor still while the close is on its way: nothing can be typed into it', async ({ page }) => {
+  await practice(page);
+  const [one] = (await detail()).bubbles;
+  const field = page.locator('#f-translation');
+  const before = await field.inputValue();
+  const hold = await holdReply(page, '**/api/session/close');
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('关闭当前工程');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => hold.state.asked).toBe(1);             // closed, its answer on its way
+  await expect(page.locator('.leave-hold')).toHaveCount(1);
+  await expect(field).toHaveAttribute('readonly', '');
+  await field.focus();
+  await page.keyboard.type('关闭途中打的字');
+  await expect(field).toHaveValue(before);
+  hold.release();
+  await expect(page.locator('.home')).toBeVisible();
+  await expect(page.locator('.leave-hold')).toHaveCount(0);
+  await page.unroute('**/api/session/close');
+  expect(one.translation).toBe(before);
+});
+
+test('首页 while a save is on its way: the editor takes no other line or words until it has landed', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const state = { asked: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    if (!translationSave(route) || ++state.asked > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.locator('#f-translation').fill('第一句的新稿');
+  await expect.poll(() => state.asked).toBe(1);                  // saved; the answer held
+  await page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.leave-hold')).toHaveCount(1);
+  // Line 2 cannot be chosen, nor anything typed, while the leaving waits.
+  const box = (await page.locator(`.insp-list .ln[data-id="${two.id}"]`).boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(one.id));
+  await expect(page.locator('#f-translation')).toHaveAttribute('readonly', '');
+  release();
+  await expect(page.locator('.home')).toBeVisible();
+  await page.unroute('**/api/session/pages/*/edit');
+  const after = await api<{ bubbles: { id: number; translation: string }[] }>('GET', `/api/session/pages/${d.page.id}`);
+  expect(after.bubbles[0].translation).toBe('第一句的新稿');
+  expect(after.bubbles[1].translation).toBe(two.translation);
+});
+
+test('an undo answering after another line was chosen leaves that line chosen, the cursor in it', async ({ page }) => {
+  await practice(page);
+  const [one, two] = (await detail()).bubbles;
+  await page.keyboard.press('Control+Enter');                     // line 1 made final; on to line 2
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Escape');                            // back to the canvas
+  const hold = await holdReply(page, '**/api/session/undo');
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await expect.poll(async () => (await detail()).bubbles[0].state).not.toBe('confirmed');   // undone, answer held
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  hold.release();
+  await page.waitForTimeout(700);
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(two.id));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await page.unroute('**/api/session/undo');
+});
+
 for (const [width, height] of [[1280, 720], [1152, 720], [1024, 700]] as const) {
   test(`the capsule and the title bar fit at ${width}×${height}, the main button whole`, async ({ page }) => {
     await page.setViewportSize({ width, height });

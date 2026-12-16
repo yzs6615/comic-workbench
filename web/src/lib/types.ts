@@ -707,3 +707,13 @@ export interface PrepareProgress {
 /** ocr_review: one line Windows OCR read on the page; blocked when it lies over an existing region. */
 export interface OcrCandidate { id: number; points: [number, number][]; text: string; blocked: boolean; checked: boolean }
 export interface PageOcrFound { pageId: number; version: number; candidates: OcrCandidate[]; ltr: number[]; rtl: number[] }
+
+/** The answer to 停止 (a picture of the run as it was then) never brings back a run that has ended
+ *  since, nor replaces a newer run's state: what was taken in after it stands. */
+export function afterStop(prev: TranslateState, reply: TranslateState): TranslateState {
+  if (prev.token !== undefined && reply.token !== undefined) {
+    if (reply.token < prev.token) return prev;
+    if (reply.token === prev.token && !prev.running && reply.running) return prev;
+  }
+  return reply;
+}

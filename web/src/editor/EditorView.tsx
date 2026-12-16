@@ -40,7 +40,7 @@ function Editor() {
   const { api } = ed;
   // Any open sheet holds the keys too, including ones this list does not name.
   const sheetOpen = useSheetOpen();
-  const modal = Boolean(sheetOpen || wb.busy || wb.pending || wb.paletteOpen || ed.renaming !== null || ed.ocrResult
+  const modal = Boolean(sheetOpen || wb.busy || wb.leaving || wb.pending || wb.paletteOpen || ed.renaming !== null || ed.ocrResult
     || ed.refindAsk || ed.ocrLanguage || ed.helpOpen || ed.translating || ed.historyOpen || ed.review || ed.exporting
     || ed.roleRoom || ed.advising || ed.notesOpen || ed.variantFor || ed.sizesOpen || ed.effectEdit
     || ed.preparing || ed.pageOcr || ed.confirmAsFor);

@@ -183,7 +183,9 @@ export function Sheet({
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        // Esc held down repeats itself: only the press counts, so holding it never answers a
+        // question it raised (放弃修改？) on the user's behalf.
+        if (!event.repeat) onClose();
       }
     };
     window.addEventListener('keydown', onKey);

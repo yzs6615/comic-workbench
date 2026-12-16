@@ -701,3 +701,96 @@ test('while a send is on its way its settings stay as sent: the channel cannot b
   await expect.poll(async () => (await detail()).bubbles[1].translation).toBe(`新译文 ${two.id}`);
   await page.unroute('**/api/translate/start');
 });
+
+test('重译这句 goes to the line it was asked for, whatever is chosen while its settings come', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const [one, two] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/settings', async (route) => {
+    asked.n += 1;
+    const response = await route.fetch();
+    if (asked.n === 1) await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  release();
+  await expect.poll(() => model.seen.length).toBe(sent + 1);
+  expect(model.seen.at(-1)).toEqual([one.id]);
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`新译文 ${one.id}`);
+  expect((await detail()).bubbles[1].translation).toBe(two.translation);
+  await page.unroute('**/api/translate/settings');
+});
+
+test('重译这句 refused because its line changed meanwhile shows the sheet to look over; the keys work again', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/start', async (route) => {
+    asked.n += 1;
+    if (asked.n === 1) await held;
+    await route.continue().catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await updateLine(d.page.id, one.id, { source: '另一个窗口改过的原文' });
+  release();
+  const sheet = page.getByRole('dialog', { name: '翻译这句' });
+  await expect(sheet).toBeVisible();
+  await page.waitForTimeout(400);
+  expect(model.seen.length).toBe(sent);                          // nothing sent unseen
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  const chapter = page.getByRole('dialog', { name: '翻译整章' });
+  await page.keyboard.press('Control+t');
+  await expect(chapter).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.unroute('**/api/translate/start');
+});
+
+test('an answer to 停止 arriving after the run has ended does not bring it back', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/stop', async (route) => {
+    asked.n += 1;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  model.setDelay(1500);
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  const progress = page.getByRole('status', { name: '翻译进度' });
+  await expect(progress).toBeVisible();
+  await progress.getByRole('button', { name: '停止' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await expect.poll(async () => (await api<{ running: boolean }>('GET', '/api/translate')).running, { timeout: 10_000 }).toBe(false);
+  await expect(progress).toHaveCount(0);
+  release();
+  await page.waitForTimeout(800);
+  await expect(progress).toHaveCount(0);
+  await expect(page.locator('.statusbar .sb-stop')).toHaveCount(0);
+  model.setDelay(0);
+  await page.unroute('**/api/translate/stop');
+});
+
+/** 重译这句 goes straight out: the model API, its service and model, kept as the settings. */
+async function quickReady() {
+  await api('PUT', '/api/translate/settings', { language: 'zh-Hans', channel: 'api', endpoint, model: 'stand-in' });
+}
