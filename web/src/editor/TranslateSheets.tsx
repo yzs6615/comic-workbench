@@ -334,7 +334,12 @@ export function TranslateFlow() {
     return <PreviewSheet planId={step.plan.planId!} pictures={step.plan.pictures ?? 0} onBack={() => setStep(step.back)} />;
   }
 
-  const set = (patch: Partial<Form>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  // While a send is under way the settings it was made with stay as they are: what the sheet shows
+  // is what is being sent, not a next choice that looks like it.
+  const set = (patch: Partial<Form>) => {
+    if (sendingNow.current) return;
+    setForm((f) => (f ? { ...f, ...patch } : f));
+  };
   const roles = form.scope === 'roles';
   const tiers = roles ? settings.tiers.filter((t) => t.key !== 'generative') : settings.tiers;
   // The plan shown was made for other settings (a change not answered yet): the button waits.
@@ -372,7 +377,7 @@ export function TranslateFlow() {
         </>
       }
     >
-      <div className="tr-sheet">
+      <div className="tr-sheet" aria-disabled={sending || undefined}>
         <div className="tr-row">
           <span className="field-label">翻译范围</span>
           {roles ? (

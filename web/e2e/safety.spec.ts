@@ -738,6 +738,92 @@ test('定稿并指定语言 for a line deleted in another window goes away and g
   expect((await detail()).bubbles.every((b) => b.state !== 'confirmed')).toBe(true);
 });
 
+/** Holds this page's reads (GET) once armed: each is answered by the service, then kept until let go. */
+async function holdReads(page: Page, pageId: number) {
+  const held: (() => void)[] = [];
+  const state = { on: false };
+  await page.route(`**/api/session/pages/${pageId}`, async (route) => {
+    if (!state.on || route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    await new Promise<void>((resolve) => held.push(resolve));
+    await route.fulfill({ response });
+  });
+  return { held, state };
+}
+
+test('a page read again after a refusal never takes the choice back: Ctrl+Enter acts on the line chosen since', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await updateLine(d.page.id, one.id, { source: '外部已保存的新原文' });
+  const reads = await holdReads(page, d.page.id);
+  reads.state.on = true;
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.getByRole('alert')).toContainText('原文已经在别处改过');
+  await expect.poll(() => reads.held.length).toBe(1);
+  // Line 2 chosen meanwhile, the cursor in its translation.
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  reads.state.on = false;
+  reads.held[0]();
+  await page.waitForTimeout(500);
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');
+  expect((await detail()).bubbles[0].state).toBe('machine');
+  await page.unroute(`**/api/session/pages/${d.page.id}`);
+});
+
+test('a page read overtaken by a save every time it is read again is dropped, never shown', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  const saves = watchSaves(page);
+  await updateLine(d.page.id, one.id, { source: '外部已保存的新原文' });
+  const reads = await holdReads(page, d.page.id);
+  reads.state.on = true;
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.getByRole('alert')).toContainText('原文已经在别处改过');
+  // Five times over: while the page is being read, a new translation is saved.
+  for (let n = 1; n <= 5; n += 1) {
+    await expect.poll(() => reads.held.length).toBe(n);
+    await page.locator('#f-translation').fill(`第${n}稿`);
+    await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`第${n}稿`);
+    if (n === 5) reads.state.on = false;
+    reads.held[n - 1]();
+  }
+  await page.waitForTimeout(600);
+  await expect(page.locator('#f-translation')).toHaveValue('第5稿');
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('第5稿！');
+  expect(saves.every((status) => status === 200)).toBe(true);
+  await page.unroute(`**/api/session/pages/${d.page.id}`);
+});
+
+test('定稿并指定语言 on a page deleted in another window: the sheet goes, the chapter is read again', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^翻译/ }).click();
+  await page.getByRole('menu', { name: '翻译' }).locator('[role^="menuitem"]').filter({ hasText: /^定稿并指定语言/ }).click();
+  const sheet = page.getByRole('dialog', { name: '定稿并指定语言' });
+  await expect(sheet).toBeVisible();
+  await api('POST', `/api/session/pages/${d.page.id}/delete`);
+  expect((await session()).pages).toEqual([]);
+  await sheet.getByRole('button', { name: '定稿' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(page.locator('.rail-page')).toHaveCount(0);
+  await page.keyboard.press('F1');
+  await expect(page.getByRole('dialog', { name: '操作指南与快捷键' })).toBeVisible();
+  await page.keyboard.press('Escape');
+});
+
 /** Holds this page's saves of one field until released; returns the release. */
 async function holdSaves(page: Page, field: 'source' | 'translation') {
   let release = () => {};

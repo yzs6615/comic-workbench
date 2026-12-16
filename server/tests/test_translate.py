@@ -239,6 +239,31 @@ class TranslateTest(unittest.TestCase):
         self.assertEqual((later["targets"], later["ok"]), (2, "发送并翻译"))  # the button says the same
         self.assertNotEqual(later["contents"], first["contents"])
 
+    def test_a_plans_contents_change_when_a_pictured_lines_outline_moves(self):
+        """I-02: the same line, the same words, its outline moved: another picture would be sent."""
+        ids = self.chapter((("Good morning.",),))
+
+        def found():                                                   # as the finder draws it: a box
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, source_origin="ocr"))
+        self.ctx.core.run(found)
+        form = dict(scope="chapter", tier="quick", channel="api", endpoint=self.endpoint, model="test-model")
+        first = self.plan(**form)
+        self.assertGreater(first["pictures"], 0)                       # a box round lettering is pictured
+
+        def move():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, points=[(x, y + 40) for x, y in bubble.points]))
+        self.ctx.core.run(move)
+        later = self.plan(**form)
+        self.assertEqual((later["targets"], later["pictures"]), (first["targets"], first["pictures"]))
+        self.assertNotEqual(later["contents"], first["contents"])
+        only_text = self.plan(**form, textOnly=True)                  # no pictures: the outline is not sent
+        self.ctx.core.run(move)
+        self.assertEqual(self.plan(**form, textOnly=True)["contents"], only_text["contents"])
+
     def test_workbuddy_batches_check_each_reply_and_save_everything_at_once(self):
         ids = self.chapter()
         plan = self.plan(scope="chapter", tier="quick", channel="workbuddy")

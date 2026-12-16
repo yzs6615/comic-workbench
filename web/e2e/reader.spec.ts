@@ -526,6 +526,36 @@ test('the window reloaded right after a page is turned still writes the page tur
   await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
 });
 
+test('turned on, then back to the page already written, and reloaded at once: reading resumes where it was left', async ({ page }) => {
+  const { long, pages } = await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(500);                              // the place it opened at is written
+  // The next place is written by the service, its answer held up on its way.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let hold = true;
+  await page.route('**/api/reader/progress', async (route) => {
+    if (!hold) return route.continue();
+    hold = false;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(500);
+  await page.keyboard.press('ArrowLeft');                      // back to the page already written
+  await page.reload();
+  release();
+  await page.locator('.app').waitFor();
+  await page.waitForTimeout(800);
+  await page.unroute('**/api/reader/progress');
+  const again = await api<{ reading: string; position: { pageId: number } | null }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  expect(again.position?.pageId).toBe(pages[0].id);
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

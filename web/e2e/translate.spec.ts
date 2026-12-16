@@ -514,3 +514,41 @@ test('a line given its source elsewhere after the preview is not sent unseen: th
   expect([...model.seen.at(-1)!].sort((x, y) => x - y)).toEqual([one.id, two.id].sort((x, y) => x - y));
   await expect.poll(async () => (await detail()).bubbles[1].translation).toBe(`新译文 ${two.id}`);
 });
+
+test('while a send is on its way its settings stay as sent: the channel cannot be switched under it', async ({ page }) => {
+  await practice(page);
+  const [, two] = (await detail()).bubbles;
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  const unfold = sheet.getByRole('button', { name: /更改设置/ });
+  if (await unfold.isVisible()) await unfold.click();
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  await sheet.getByRole('button', { name: /服务商/ }).click();
+  await page.getByRole('menu', { name: '选择模型服务' }).getByRole('menuitemcheckbox', { name: /自定义 API/ }).click();
+  await sheet.getByLabel('服务地址').fill(endpoint);
+  await sheet.getByLabel('模型', { exact: true }).fill('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  const asked = model.seen.length;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/translate/start', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await sheet.locator('.tr-ok').click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('正在发送…');
+  const api = sheet.getByRole('tab', { name: '模型 API' });
+  await sheet.getByRole('tab', { name: 'WorkBuddy 对话' }).click({ force: true });
+  await api.focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowRight');
+  await expect(api).toHaveAttribute('aria-selected', 'true');
+  await expect(sheet.locator('.tr-note')).not.toContainText('WorkBuddy');
+  release();
+  await expect(page.locator('.sheet')).toHaveCount(0);
+  await expect.poll(() => model.seen.length).toBe(asked + 1);
+  await expect.poll(async () => (await detail()).bubbles[1].translation).toBe(`新译文 ${two.id}`);
+  await page.unroute('**/api/translate/start');
+});

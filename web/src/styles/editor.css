@@ -878,6 +878,8 @@ textarea.field { min-height: 52px; }
 
 /* the translation sheet */
 .tr-sheet { display: grid; gap: 14px; }
+/* Being sent: the settings it was sent with stay put and do not answer. */
+.tr-sheet[aria-disabled="true"] { pointer-events: none; opacity: 0.72; transition: opacity 120ms var(--ease-out); }
 .tr-row { display: flex; align-items: center; gap: 14px; }
 .tr-count { margin: -4px 0 0; color: var(--text-secondary); font-size: var(--fs-small); line-height: 1.6; white-space: pre-line; min-height: 1.6em; }
 .tr-summary {

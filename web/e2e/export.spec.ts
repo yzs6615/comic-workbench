@@ -253,6 +253,71 @@ test('while an export is under way its format stays chosen, and what is said aft
   await page.keyboard.press('Escape');
 });
 
+test('取消 while the replace check is on its way: nothing is exported, even once the file went away', async ({ page }) => {
+  const { stem, folder } = await practice(page, 'light');
+  const cbz = path.join(folder, `${stem}.cbz`);
+  rmSync(folder, { force: true, recursive: true });
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(cbz, 'old');
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(3).click();
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', cbz);
+  // The check 导出 makes for the file already there is held up; the sheet is closed meanwhile.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/export/plan**', async (route) => {
+    await held;
+    await route.continue();
+  });
+  const starts: string[] = [];
+  page.on('request', (request) => { if (request.url().includes('/api/export/start')) starts.push(request.url()); });
+  await sheet.locator('.dl').click();
+  await sheet.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(sheet).toBeHidden();
+  rmSync(cbz);                                                 // another program takes the file away
+  release();
+  await page.waitForTimeout(800);
+  expect(starts).toEqual([]);
+  expect(existsSync(cbz)).toBe(false);
+  await page.unroute('**/api/export/plan**');
+});
+
+test('改回工程旁的… lets go of what was said about the folder left: done, and the question about a file there', async ({ page }) => {
+  const { stem } = await practice(page, 'light');
+  const away = path.join(DATA, '导出 e2e C');
+  rmSync(away, { force: true, recursive: true });
+  mkdirSync(away, { recursive: true });
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(3).click();
+  page.once('dialog', (dialog) => void dialog.accept(away));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', path.join(away, `${stem}.cbz`));
+  await sheet.locator('.dl').click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  await sheet.getByRole('button', { name: /改回工程旁的/ }).click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'idle');
+  await expect(sheet.locator('.dl')).toHaveAccessibleName('导出 CBZ');
+  await expect(sheet.getByRole('button', { name: '打开文件夹' })).toHaveCount(0);
+  // Back to the other folder, where the file now is: the question about it goes with the folder.
+  page.once('dialog', (dialog) => void dialog.accept(away));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', path.join(away, `${stem}.cbz`));
+  await sheet.locator('.dl').click();
+  const ask = sheet.getByRole('alertdialog', { name: '替换导出文件' });
+  await expect(ask).toBeVisible();
+  await sheet.getByRole('button', { name: /改回工程旁的/ }).click();
+  await expect(ask).toHaveCount(0);
+  await expect(sheet.locator('.dl')).toHaveAccessibleName('导出 CBZ');
+  await page.keyboard.press('Escape');
+  rmSync(away, { force: true, recursive: true });
+});
+
 test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere; one page; from 整章校对 (night)', async ({ page }) => {
   const { stem, folder } = await practice(page, 'dark');
   const opened = await catchReveal(page);

@@ -163,6 +163,8 @@ export function ReaderView() {
   const writing = useRef<Promise<void>>(Promise.resolve());
   /** The place the service has taken (answered): the tab going away sends any other one. */
   const landed = useRef('');
+  /** Places sent (or waiting to be) and not answered yet. */
+  const unanswered = useRef(0);
   const saveNow = useCallback(() => {
     window.clearTimeout(saveTimer.current);
     // Read from the page while it is there; when it is being left (no page any more), the place it
@@ -172,6 +174,7 @@ export function ReaderView() {
     if (!body || key === saved.current) return writing.current;   // the one on its way is waited for
     saved.current = key;
     const reading = readingRef.current;
+    unanswered.current += 1;
     const run = writing.current.then(async () => {
       try {
         await api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading });
@@ -179,6 +182,8 @@ export function ReaderView() {
       } catch (error) {
         if (saved.current === key) saved.current = '';
         wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
+      } finally {
+        unanswered.current -= 1;
       }
     });
     writing.current = run;
@@ -194,7 +199,10 @@ export function ReaderView() {
       const body = placeNow() ?? shownAt.current;
       const key = body ? JSON.stringify(body) : '';
       const reading = readingRef.current;
-      if (!body || !reading || key === landed.current) return;
+      // Nothing to send only when this place is the one taken and nothing is on its way: a place
+      // still on its way (turned to, then back) would otherwise be what reading resumes at, or be
+      // dropped with the page.
+      if (!body || !reading || (key === landed.current && !unanswered.current)) return;
       window.clearTimeout(saveTimer.current);
       saved.current = key;
       void api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading, keepalive: true })

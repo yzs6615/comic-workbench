@@ -131,9 +131,9 @@ function useEditorState() {
   const copiedText = useRef<string | null>(null);   // what Ctrl+C put on the system clipboard
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pageRequest = useRef(0);
-  /** Counts the pages taken in from this window's own changes: a read begun before one of them
-   *  landed never replaces it. */
-  const pageWrote = useRef(0);
+  /** Counts, page by page, the pages taken in from this window's own changes: a read of a page
+   *  begun before one of them landed never replaces it. */
+  const pageWrites = useRef(new Map<number, number>());
   const live = useRef({ pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode });
   live.current = { pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode };
 
@@ -167,6 +167,10 @@ function useEditorState() {
   const loadPage = useCallback(
     async (id: number | null, select: number | null | undefined = null) => {
       const request = ++pageRequest.current;
+      // The page shown, read again (a refresh): the line chosen at the start, to tell whether the
+      // user chose another one while it was being read.
+      const again = id !== null && id === live.current.pageId && live.current.detail?.page.id === id;
+      const chosen = live.current.selectedId;
       setPageId(id);
       if (id === null) {
         setDetail(null);
@@ -176,22 +180,49 @@ function useEditorState() {
       try {
         let page: PageDetail;
         for (let tries = 0; ; tries += 1) {
-          const wrote = pageWrote.current;
+          const wrote = pageWrites.current.get(id) ?? 0;
           page = await api<PageDetail>('GET', `/api/session/pages/${id}`);
           if (request !== pageRequest.current) return;
+          if (wrote === (pageWrites.current.get(id) ?? 0)) break;
           // A change made here landed while this was being read: what was read may be older than
           // it (the field would go back to words already replaced, and the next save be refused),
-          // so it is read again rather than shown.
-          if (wrote === pageWrote.current || tries >= 4) break;
+          // so it is read again. Still overtaken after a few tries, it is dropped: the page stays
+          // as the latest change brought it, never older.
+          if (tries >= 4) return;
         }
         setDetail(page);
-        if (select !== undefined) setSelectedId(select !== null && page.bubbles.some((b) => b.id === select) ? select : null);
+        if (select !== undefined) {
+          // A line chosen while the page was read again stays chosen (the read only brings the page
+          // up to date): what the next key does is about that line, not the one asked for earlier.
+          const now = live.current.selectedId;
+          const wanted = again && now !== chosen ? now : select;
+          setSelectedId(wanted !== null && page.bubbles.some((b) => b.id === wanted) ? wanted : null);
+        }
       } catch (error) {
-        if (request === pageRequest.current) fail(error);
+        if (request !== pageRequest.current) return;
+        if (error instanceof ApiError && error.status === 404) {
+          // The page is gone (deleted in another window): the chapter is read again, and what is
+          // shown moves to its first page (or to none), so nothing is left pointing at it.
+          try {
+            const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
+            if (request !== pageRequest.current) return;
+            if (state.session && !state.session.pages.some((p) => p.id === id)) {
+              adoptState(state);
+              say('这一页已经不在了（可能在别的窗口删掉了），已转到现有的页面。', 'warn', 8000);
+              void reloadRef.current(state.session.pages[0]?.id ?? null, null);
+              return;
+            }
+          } catch {
+            // Said below, as any other failure to read the page.
+          }
+        }
+        fail(error);
       }
     },
-    [fail],
+    [adoptState, fail, say],
   );
+  const reloadRef = useRef(loadPage);
+  reloadRef.current = loadPage;
 
   /** Take in an edit's reply: the page, the chapter, the selection and the status message.
    *  ``sent`` is the page-navigation count when the edit was made: if the user has moved to another
@@ -203,7 +234,7 @@ function useEditorState() {
       if (response.page) {
         if (!moved || response.page.page.id === live.current.pageId) {
           if (response.page.page.id !== live.current.pageId) pageRequest.current += 1;
-          pageWrote.current += 1;
+          pageWrites.current.set(response.page.page.id, (pageWrites.current.get(response.page.page.id) ?? 0) + 1);
           setPageId(response.page.page.id);
           setDetail(response.page);
         }

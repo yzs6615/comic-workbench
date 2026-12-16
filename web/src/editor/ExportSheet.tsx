@@ -110,6 +110,15 @@ export function ExportSheet() {
   live.current = { wb, ed };
   const autoStarted = useRef(false);
   const focused = useRef(false);
+  /** The sheet was closed (取消, Esc): nothing still on its way may export after that. */
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      asking.current += 1;
+    };
+  }, []);
 
   /** The plan for this folder. An answer overtaken by a later request (another folder chosen, the
    *  same one asked again) is dropped: never shown, never acted on (null). */
@@ -185,12 +194,14 @@ export function ExportSheet() {
     const keyed = keyedLast();
     if (!format.perPage && format.exists && !replace) {
       if (await askReplace(`「${baseName(format.target)}」已经存在，要替换它吗？`, folder, extension)) return;
+      // Closed while it was being checked: the export asked for is given up, not started unseen.
+      if (gone.current) return;
     }
     dropAsk();
     setError('');
     setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在保存修改…', result: null, instant: keyed, name: format.name });
     // What is typed is saved first; a change that cannot be saved stops the export (it is shown).
-    if (!(await live.current.ed.settleForExport())) {
+    if (!(await live.current.ed.settleForExport()) || gone.current) {
       setRun(IDLE);
       return;
     }
@@ -228,12 +239,20 @@ export function ExportSheet() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plan]);
 
+  /** Another folder (chosen, or the one beside the project again): what was said about the last one
+   *  (exported, a question about replacing a file there, a refusal) goes with it. */
+  const moveTo = (where: string) => {
+    if (loading) return;
+    setRun(IDLE);
+    dropAsk();
+    setError('');
+    setFolder(where);
+  };
+
   const changeFolder = async () => {
     const chosen = await shell.pickFolder('请输入导出位置的完整路径：');
     if (!chosen) return;
-    setRun(IDLE);
-    dropAsk();
-    setFolder(chosen);
+    moveTo(chosen);
   };
 
   /** export_current / export_sound_effects / export_book: their own save dialogs. */
@@ -349,7 +368,7 @@ export function ExportSheet() {
               </button>
             </div>
             {folder && folder !== plan.default && (
-              <button type="button" className="link ex-reset" disabled={loading} onClick={() => setFolder('')}>
+              <button type="button" className="link ex-reset" disabled={loading} onClick={() => moveTo('')}>
                 改回工程旁的「{baseName(plan.default)}」
               </button>
             )}

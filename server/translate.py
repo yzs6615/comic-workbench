@@ -74,15 +74,33 @@ class _Stop(Exception):
 
 
 
-def _contents(plan, ink, shots: int) -> str:
+def _contents(project, plan, ink, shots: int) -> str:
     """What sending this plan would send, in a few characters: the lines, every batch's words (the
-    context read around them included), the pictures and the balloons lettered. Two plans with the
-    same contents send the same; a line given its source elsewhere since changes them."""
+    context read around them included), the pictures (each line's outline and the page image it is
+    cut from) and the balloons lettered. Two plans with the same contents send the same; a line given
+    its source, or its outline moved, elsewhere since changes them."""
     if plan is None:
         return ""
+    images: dict[int, str] = {}
+
+    def image(page_id) -> str:
+        if page_id not in images:
+            try:
+                images[page_id] = hashlib.sha1(project.image_bytes(page_id) or b"").hexdigest()
+            except KeyError:
+                images[page_id] = ""
+        return images[page_id]
+
+    def drawn(bubble) -> list:
+        return [bubble.id, bubble.page_id, [list(p) for p in (getattr(bubble, "points", None) or [])],
+                image(bubble.page_id)]
+
+    pictured = sorted({i for r in plan.requests for i in r.pictures if i in plan.targets}) if shots else []
     body = [sorted(plan.targets), [[r.ids, r.messages, r.pictures] for r in plan.requests],
-            [[b.id, b.translation] for b in ink], shots]
+            [drawn(plan.targets[i]) for i in pictured],
+            [[b.id, b.translation, *drawn(b)] for b in ink], shots]
     return hashlib.sha1(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
 
 @dataclass
 class Planned:
@@ -374,7 +392,7 @@ class Translation:
                 self._plans = {v.id: v for v in kept}
                 self._plans[planned.id] = planned
         return {
-            "planId": planned.id if planned else None, "contents": _contents(plan, ink, shots), "scope": scope,
+            "planId": planned.id if planned else None, "contents": _contents(project, plan, ink, shots), "scope": scope,
             "count": count,
             "description": DESCRIPTIONS[tier], "summary": " · ".join(summary), "ok": ok,
             "okEnabled": preview, "destination": "".join(parts), "issue": issue, "invalid": invalid,
