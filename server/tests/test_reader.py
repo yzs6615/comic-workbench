@@ -205,6 +205,14 @@ class ReaderTest(unittest.TestCase):
         left = self.ok("DELETE", f"/api/reader/bookmarks/{added['bookmarks'][0]['id']}")
         self.assertEqual(left["bookmarks"], [])
 
+        # J-03: a bookmark of chapter 二 shown by mistake in chapter 一 is not removed from there.
+        mark = self.ok("POST", "/api/reader/bookmarks", json={"pageId": two["pages"][1]["id"], "offset": 0})["bookmarks"][0]
+        self.ok("POST", "/api/reader/go", json={"chapterId": opened["chapters"][0]["id"]})
+        self.refused("DELETE", f"/api/reader/bookmarks/{mark['id']}", 404, "不属于正在阅读的这一章")
+        back = self.ok("POST", "/api/reader/go", json={"chapterId": two["chapter"]["id"]})
+        self.assertEqual([m["id"] for m in back["bookmarks"]], [mark["id"]])
+        self.assertEqual(self.ok("DELETE", f"/api/reader/bookmarks/{mark['id']}")["bookmarks"], [])
+
         # A chapter whose file went away says so instead of failing.
         paths[0].rename(paths[0].with_suffix(".bak"))
         gone = self.ok("POST", "/api/reader/go", json={"chapterId": opened["chapters"][0]["id"]})

@@ -307,6 +307,43 @@ function useEditorState() {
   // Leaving the chapter or closing the window waits for the edits already on their way.
   useEffect(() => registerPending({ flush: () => queue.current.then(() => true, () => true), dirty: () => false }), []);
 
+  // Words typed into a line that is gone (deleted, split or merged in another window) before they
+  // could be saved: kept, where they can be read and copied, until the user copies them into a line
+  // or gives them up; a refresh keeps them (sessionStorage) and leaving the work asks about them.
+  const lostKey = `cw-lost-words:${session.path}`;
+  const [lostWords, setLostWords] = useState<LostWords[]>(() => {
+    try {
+      const kept = JSON.parse(sessionStorage.getItem(lostKey) ?? '[]');
+      return Array.isArray(kept) ? kept : [];
+    } catch {
+      return [];
+    }
+  });
+  const lostNow = useRef(lostWords);
+  lostNow.current = lostWords;
+  useEffect(() => {
+    try {
+      if (lostWords.length) sessionStorage.setItem(lostKey, JSON.stringify(lostWords));
+      else sessionStorage.removeItem(lostKey);
+    } catch {
+      // Kept for this page only.
+    }
+  }, [lostKey, lostWords]);
+  const keepLost = useCallback((words: string, page: number, id: number) => {
+    const at = live.current.session.pages.find((p) => p.id === page);
+    setLostWords((all) => [...all, { key: Date.now() + Math.random(), words, page: at ? at.index + 1 : null, line: id }]);
+    toast('这句对白已经不存在（可能在别的窗口删掉了），没有保存的文字留在了画布下方的「没能写入的文字」里，可以复制到新的对白里。', 'error');
+  }, [toast]);
+  const dropLost = useCallback((key: number) => setLostWords((all) => all.filter((w) => w.key !== key)), []);
+  useEffect(() => registerPending({
+    flush: () => Promise.resolve(lostNow.current.length === 0),
+    retry: () => Promise.resolve(lostNow.current.length === 0),
+    dirty: () => lostNow.current.length > 0,
+    discard: () => setLostWords([]),
+    describe: () => `${lostNow.current.length} 段没能写入的文字（对白已在别处删掉）`,
+    focus: () => document.querySelector<HTMLElement>('.lost-words .lw-text')?.focus(),
+  }), []);
+
   // The words typed into the right panel, line by line, for this opening (editor/drafts.ts): they
   // outlive the fields that show them, so choosing another line or page never loses them.
   const draftIo = useRef<DraftIo>({ edit: () => Promise.resolve(null), beacon: () => undefined, lost: () => undefined });
@@ -314,7 +351,7 @@ function useEditorState() {
     edit: (op, body, options) => edit(op, body, options),
     beacon: (page, body) =>
       void api('POST', `/api/session/pages/${page}/edit`, body, { keepalive: true }).catch(() => undefined),
-    lost: (words) => toast(`这句对白已经不存在，没有保存的文字没能写入：「${words}」。可以复制到新的对白里。`, 'error'),
+    lost: (words, page, id) => keepLost(words, page, id),
   };
   const draftsRef = useRef<Drafts | null>(null);
   if (!draftsRef.current) draftsRef.current = new Drafts(draftIo);
@@ -930,6 +967,7 @@ function useEditorState() {
         return;
       }
       const { selectedId: id, detail: page } = live.current;
+      const stillHere = () => live.current.pageId === target.page && live.current.selectedId === target.id;
       let confirmedNow = false;
       let fresh: Lines | undefined;
       if (id !== null) {
@@ -941,15 +979,18 @@ function useEditorState() {
         }
         if (bubble && bubble.state !== 'confirmed') {
           // Names the wording made final, and the source it was read against, as seen at the press.
+          // The reply never chooses a line itself (select: false): what is chosen when it arrives is
+          // the user's, who may have gone on to another line or page while it was on its way.
           const result = await edit('confirm', {
             id, text: text ?? seen?.translation ?? bubble.translation, source: seen?.source ?? bubble.source,
-          }, target.page === null ? {} : { pageId: target.page });
+          }, target.page === null ? { select: false } : { pageId: target.page, select: false });
           if (!result || !result.confirmed) {
             if (!result) {
               // Refused (the line changed elsewhere, say): the page is read again, so what it asks to
-              // look over is the line as it is now; anything typed here stays in its field.
-              if (target.page !== null && live.current.pageId === target.page) void loadPage(target.page, id);
-              setFocusRequest({ field: 'translation', stamp: Date.now() });
+              // look over is the line as it is now; anything typed here stays in its field. A line
+              // chosen since stays chosen, and keeps the cursor.
+              if (target.page !== null && live.current.pageId === target.page) void loadPage(target.page, live.current.selectedId);
+              if (stillHere()) setFocusRequest({ field: 'translation', stamp: Date.now() });
             }
             return;
           }
@@ -972,6 +1013,12 @@ function useEditorState() {
       }
       const l = fresh ?? live.current.lines;
       const left = l.lines.filter(([, , final]) => !final).length;
+      // Gone on to another line or page while this was on its way: the line is final as asked, and
+      // the view stays where the user is now (no jump to the next line, no cursor taken back).
+      if (!stillHere()) {
+        if (confirmedNow) say(`刚才那句已定稿。期间换了句子，留在现在的位置（全章还有 ${left} 句没定稿）。`);
+        return;
+      }
       // The line pressed on, shown final here, is not final there (undone in another window): it is
       // what is left to look over, so the view stays on it, read again, and nothing is made final.
       const pressedNow = id === null ? undefined : l.lines.find(([, bubble]) => bubble === id);
@@ -1654,7 +1701,7 @@ function useEditorState() {
   return {
     confirmAsFor, setConfirmAsFor, openConfirmAs, confirmAs, localInk, markChecked,
     preparing, setPreparing, openPrepare, pageOcr, setPageOcr, openPageOcr, ocrPage, addOcrLines, switchVersion,
-    ocrTag, applyEdit: applyResponse, api, openId, drafts,
+    ocrTag, applyEdit: applyResponse, api, openId, drafts, lostWords, dropLost,
     session, pageIds, pageId, detail, selectedId, selected, lines, undo, clipboard, mode, draw, peek, original,
     zoom, menu, working, focusRequest, helpOpen, renaming, ocrResult, refindAsk, ocrLanguage, canvas, copiedText,
     translating, historyOpen, setTranslating, setHistoryOpen, openTranslation, retranslateSelected, stopTranslation,
@@ -1672,6 +1719,9 @@ function useEditorState() {
     pasteBubble, renamePage, orderPages, movePage, deletePage, startScan, refind, stopScan, recognize,
   };
 }
+
+/** Words typed into a line that was gone before they could be saved (see keepLost). */
+export type LostWords = { key: number; words: string; page: number | null; line: number };
 
 export type Editor = ReturnType<typeof useEditorState>;
 const Context = createContext<Editor | null>(null);

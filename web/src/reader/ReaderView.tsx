@@ -666,9 +666,10 @@ export function ReaderView() {
     const id = data.chapter.id;
     try {
       await api('PUT', `/api/shelf/chapters/${id}/read`, { isRead });
+      // Written to the chapter it was marked in: one opened since keeps its own state.
       setData((d) => d && {
         ...d,
-        chapter: d.chapter && { ...d.chapter, isRead },
+        chapter: d.chapter && (d.chapter.id === id ? { ...d.chapter, isRead } : d.chapter),
         chapters: d.chapters.map((c) => (c.id === id ? { ...c, isRead } : c)),
       });
     } catch (error) {
@@ -681,10 +682,16 @@ export function ReaderView() {
     if (!el || !pages.length) return;
     const [i, offset] = positionOf(layout, el.scrollTop);
     try {
+      const reading = readingRef.current;
       const result = await api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
         pageId: pages[i].id,
         offset,
-      }, { reading: readingRef.current });
+      }, { reading });
+      // The chapter's own list: a reply that arrives after another chapter was opened is that one's no more.
+      if (readingRef.current !== reading) {
+        wb.say('书签已加在刚才那一章。');
+        return;
+      }
       setData((d) => d && { ...d, bookmarks: result.bookmarks });
       wb.say(result.message);
     } catch (error) {
@@ -695,7 +702,9 @@ export function ReaderView() {
 
   const removeBookmark = async (mark: ReaderBookmark) => {
     try {
-      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading: readingRef.current });
+      const reading = readingRef.current;
+      const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading });
+      if (readingRef.current !== reading) return;
       setData((d) => d && { ...d, bookmarks: result.bookmarks });
       wb.say(`已移出书签：${mark.label}`);
     } catch (error) {

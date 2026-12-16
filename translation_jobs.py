@@ -102,6 +102,10 @@ def run_translation(project, plan, config, progress, *, desktop_replies=None, st
                                  confirmed_roles=plan.scope == "roles")
         if current != [request]:
             raise ValueError("工程中的上下文已变化，请重新发起翻译。")
+        # The pictures are cut from the page as it is now: only the lines, pages and outlines they
+        # were planned (and previewed) with may go out.
+        if pictures and desktop_replies is None and current[0].outlines != request.outlines:
+            raise ValueError("要附的截图对应的框或页面已经变了，请重新预览后再发送。")
 
     try:
         for index, request in enumerate(plan.requests, 1):

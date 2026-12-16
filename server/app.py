@@ -31,7 +31,7 @@ from .prepare import PageTools
 from .jobs import Jobs
 from .scan import DialogueScan
 from .review import Review
-from .translate import Translation
+from .translate import PlanChanged, Translation
 from translation_provider import ModelError
 from .prefs import Folders, Preferences
 from .security import GuardMiddleware, new_token
@@ -540,6 +540,11 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
     @app.exception_handler(StaleOpen)
     async def stale_open(_request: Request, exc: StaleOpen):
         return JSONResponse({"detail": str(exc), "stale": True}, status_code=409)
+
+    @app.exception_handler(PlanChanged)
+    async def plan_changed(_request: Request, exc: PlanChanged):
+        # What was confirmed (previewed) is no longer what would be sent: planned again, then asked.
+        return JSONResponse({"detail": str(exc)}, status_code=412)
 
     @app.exception_handler(RuntimeError)
     async def conflict(_request: Request, exc: RuntimeError):

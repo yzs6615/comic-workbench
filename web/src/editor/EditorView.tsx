@@ -23,6 +23,7 @@ import { AdviceSheet, NotesSheet } from './RoleSheets';
 import { EffectSheet, SizeSheet, VariantSheet } from './TypesetSheets';
 import { OcrRoom, PrepareSheet } from './PageSheets';
 import { HistorySheet, TranslateFlow } from './TranslateSheets';
+import { LostWords } from './LostWords';
 import { TranslateProgress } from './TranslateProgress';
 
 export function EditorView() {
@@ -312,6 +313,7 @@ function Editor() {
         <Canvas />
         <ModeBar />
         <TranslateProgress />
+        <LostWords />
         {ed.session.pages.length > 0 && <Capsule task={task} onTask={runTask} />}
         {ed.working && (
           <div className="stage-working" role="status">

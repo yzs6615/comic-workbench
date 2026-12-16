@@ -38,7 +38,8 @@ export type DraftIo = {
   edit: (op: string, body: Record<string, unknown>, options: EditOptions) => Promise<EditResponse | null>;
   beacon: (page: number, body: Record<string, unknown>) => void;
   /** The line is gone: its unsaved words are shown once more, so they can still be copied. */
-  lost: (words: string) => void;
+  /** A line's typed words that have nowhere to go (the line is gone): kept for the user to copy. */
+  lost: (words: string, page: number, id: number) => void;
 };
 
 const wordsOf = (b: BubbleData): Words => ({ source: b.source, translation: b.translation, speaker: b.speaker, listener: b.listener });
@@ -165,7 +166,7 @@ export class Drafts {
         clearTimeout(line.timer);
         this.lines.delete(keyOf(line.page, line.id));
         const words = Object.values(line.typed).filter((w) => w && w.trim()).join(' / ');
-        if (words) this.io.current.lost(words);
+        if (words) this.io.current.lost(words, line.page, line.id);
       } else {
         line.refusal = refusal;
       }

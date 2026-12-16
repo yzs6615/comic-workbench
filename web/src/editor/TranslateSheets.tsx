@@ -10,6 +10,7 @@ import { InkSwitch } from '../components/InkSwitch';
 import { LeafTabs } from '../components/LeafTabs';
 import { PlanPicker } from '../components/PlanPicker';
 
+import { ApiError } from '../lib/api';
 import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type { Channel, TierKey, TranslatePlan, TranslateRun, TranslateScope, TranslateSettings } from '../lib/types';
@@ -95,6 +96,9 @@ export function TranslateFlow() {
   const restored = useRef(false);
   const formNow = useRef(form);
   formNow.current = form;
+
+  /** Plan the settings shown once more (what was planned changed elsewhere): the same form, asked anew. */
+  const replan = useCallback(() => setForm((f) => (f ? { ...f } : f)), []);
 
   const reset = useCallback(() => {
     opening.current += 1;
@@ -187,12 +191,31 @@ export function TranslateFlow() {
         sendingNow.current = false;
         reset();
       } catch (error) {
-        wb.fail(error);
         sendingNow.current = false;
         setSending(false);
+        const expired = error instanceof ApiError && (error.status === 404 || error.status === 412);
+        if (expired && replies && prompts) {
+          // The plan the replies were checked against is gone or out of date: nothing is shown as
+          // ready any more. The replies are kept under their prompts and filled back in, to be
+          // checked again, into the batches of the plan made now whose prompts are unchanged.
+          setKept((before) => {
+            const next = new Map(before);
+            prompts.forEach((prompt, i) => { if (replies[i]?.trim()) next.set(prompt, replies[i]); });
+            return next;
+          });
+          setStep({ kind: 'settings' });
+          replan();
+          wb.say(`${(error as ApiError).status === 412 ? '要发送的内容在别处改过' : '翻译设置在别处变过'}，这次没有发送。`
+            + '已按现在的内容重新整理；粘贴的回复都保留着，再点「下一步」打开 WorkBuddy 翻译，'
+            + '提示没变的批次会自动填回并重新核对。', 'warn', 15000);
+          return;
+        }
+        wb.fail(error);
+        // What was confirmed changed before it could leave: the sheet shows what a send would be now.
+        if (error instanceof ApiError && error.status === 412) replan();
       }
     },
-    [form, reset, wb],
+    [form, replan, reset, wb],
   );
 
   // The run the replies went to has ended: all written, their batches are let go of; otherwise
@@ -331,7 +354,10 @@ export function TranslateFlow() {
   }
   if (step.kind === 'preview') {
     // One plan throughout: its id names what is shown, its count of pictures says what is said about them.
-    return <PreviewSheet planId={step.plan.planId!} pictures={step.plan.pictures ?? 0} onBack={() => setStep(step.back)} />;
+    return <PreviewSheet planId={step.plan.planId!} pictures={step.plan.pictures ?? 0} onBack={(stale) => {
+      setStep(step.back);
+      if (stale) replan();
+    }} />;
   }
 
   // While a send is under way the settings it was made with stay as they are: what the sheet shows
@@ -777,7 +803,7 @@ interface PreviewItem {
   withheld?: number;
 }
 
-function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: number; onBack: () => void }) {
+function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: number; onBack: (stale?: boolean) => void }) {
   const { api } = useEditor();
   const wb = useWorkbench();
   const [items, setItems] = useState<PreviewItem[] | null>(null);
@@ -788,8 +814,9 @@ function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: 
     api<{ items: PreviewItem[] }>('GET', `/api/translate/plans/${planId}/preview`)
       .then((r) => setItems(r.items))
       .catch((error) => {
+        // Changed since it was planned (another window): back to the settings, planned anew.
         wb.fail(error);
-        onBack();
+        onBack(error instanceof ApiError && error.status === 412);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planId]);
@@ -801,8 +828,8 @@ function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: 
           ? '核对将要发出的文字和截图。'
           : `核对将要发出的文字。另附 ${shown} 张局部截图（下方逐张可见，就是实际发送的图片）`
             + (withheld ? `；${withheld} 处文字区域太大，截图会接近整页，已改为只发文字。` : '。')}
-      onClose={onBack} wide
-      footer={<button type="button" className="btn btn-primary" onClick={onBack}>返回</button>}>
+      onClose={() => onBack()} wide
+      footer={<button type="button" className="btn btn-primary" onClick={() => onBack()}>返回</button>}>
       {items === null ? (
         <p className="field-label">正在整理发送内容…</p>
       ) : (

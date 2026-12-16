@@ -35,6 +35,7 @@ from translation_dialog import DESCRIPTIONS, _check_service
 from role_changes import pending_roles, plan_role_translation
 from translation_jobs import SCOPES, TIERS, plan_translation, run_translation
 from translation_notes_dialog import _LANGUAGES, language_name
+from translation_context import build_requests
 from translation_pictures import region_pictures
 from translation_provider import ModelConfig, ModelError, decode_model_reply, validate_config
 from workbuddy_exchange import render_prompt
@@ -53,6 +54,7 @@ DEFAULT_ENDPOINT = "http://127.0.0.1:11434/v1"
 MISSING_HINT = "\n若有漏字，先返回画布。按 N 框出漏掉的对白，再填原文。"
 STOPPED = "已停止翻译。已完成的批次已保存，其余对白保持原样。"
 KEEP_PLANS = 8
+KEEP_EXCHANGES = 4
 
 
 def _settings():
@@ -72,6 +74,12 @@ def language_value(text: str) -> str:
 class _Stop(Exception):
     pass
 
+
+CHANGED_PLAN = "要发送的内容在确认之后又变了（别处改了对白、框或页面）。已按现在的内容重新整理，请看过后再发送。"
+
+
+class PlanChanged(RuntimeError):
+    """What a plan would send is no longer what it was planned (and previewed) with (HTTP 412)."""
 
 
 def _contents(project, plan, ink, shots: int) -> str:
@@ -119,6 +127,8 @@ class Planned:
     plan: object
     ink: list
     created: float = field(default_factory=time.time)
+    used: float = field(default_factory=time.time)
+    exchange: bool = False      # a WorkBuddy exchange has its prompts (batches): kept while in use
     open_id: str = ""            # the chapter it was planned in (SessionHost.open_id)
     text_only: bool = False      # 只发文字: no pictures of the page go with the text
 
@@ -388,8 +398,12 @@ class Translation:
             with self._lock:
                 # Each keystroke in an address field plans anew; keep the latest few, not an hour's worth.
                 now = time.time()
-                kept = [v for v in self._plans.values() if now - v.created < 3600][-(KEEP_PLANS - 1):]
-                self._plans = {v.id: v for v in kept}
+                alive = [v for v in self._plans.values() if now - v.used < 3600]
+                # The plans of WorkBuddy exchanges under way stay apart from the settings planned
+                # as they are typed (one per pause), which would otherwise push them out.
+                kept = {v.id for v in [v for v in alive if v.exchange][-KEEP_EXCHANGES:]}
+                kept |= {v.id for v in [v for v in alive if not v.exchange][-(KEEP_PLANS - 1):]}
+                self._plans = {k: v for k, v in self._plans.items() if k in kept}
                 self._plans[planned.id] = planned
         return {
             "planId": planned.id if planned else None, "contents": _contents(project, plan, ink, shots), "scope": scope,
@@ -406,9 +420,15 @@ class Translation:
             "textOnly": text_only,
         }
 
-    def _planned(self, plan_id: str) -> Planned:
+    def _planned(self, plan_id: str, *, exchange: bool = False) -> Planned:
         with self._lock:
             planned = self._plans.get(plan_id)
+            if planned is not None:
+                # Used: kept as the most recent, and a WorkBuddy exchange holds on to its plan while
+                # other windows plan their settings (KEEP_EXCHANGES).
+                planned.used = time.time()
+                planned.exchange = planned.exchange or exchange
+                self._plans[plan_id] = self._plans.pop(plan_id)
         # A plan belongs to the chapter it was made in: another chapter, even one with the same line
         # ids and text, never receives its translations.
         if planned is None or planned.open_id != self._host.open_id:
@@ -420,10 +440,33 @@ class Translation:
         with self._lock:
             self._plans.clear()
 
+    def _changed_since(self, planned: Planned) -> bool:
+        """Whether what this plan would send is no longer what it was planned with: a batch's words
+        (the context round its lines included), or, when pictures go with them, where a pictured
+        line is drawn or which picture of its page is current."""
+        plan = planned.plan
+        project = self._host.session.project
+        pictured = planned.channel == "api" and not planned.text_only
+        try:
+            with project.transaction():
+                metadata = project.translation_metadata()
+                for request in plan.requests:
+                    current = build_requests(project, metadata, request.ids, plan.tier, plan.language,
+                                             confirmed_roles=plan.scope == "roles")
+                    if current != [request] or (pictured and current[0].outlines != request.outlines):
+                        return True
+        except ValueError:
+            return True
+        return False
+
     def preview(self, plan_id: str) -> list[dict]:
         """TranslationDialog.preview: every batch's text as it would be sent."""
         self._host._check_thread()
         planned = self._planned(plan_id)
+        # Shown only as planned: a plan another window has changed under it is planned again first,
+        # so what is looked over is what the send is checked against.
+        if self._changed_since(planned):
+            raise PlanChanged(CHANGED_PLAN)
         plan = planned.plan
         items = []
         send_pictures = planned.channel == "api" and not planned.text_only
@@ -451,7 +494,7 @@ class Translation:
 
     def batches(self, plan_id: str) -> dict:
         """WorkBuddyExchange: the prompt of each batch."""
-        planned = self._planned(plan_id)
+        planned = self._planned(plan_id, exchange=True)
         plan = planned.plan
         return {"tier": TIERS[plan.tier], "language": language_name(plan.language) or plan.language,
                 "batches": [{"label": f"第 {i} / {len(plan.requests)} 批 · {len(req.ids)} 处对白",
@@ -460,7 +503,7 @@ class Translation:
 
     def check_reply(self, plan_id: str, index: int, text: str) -> dict:
         """WorkBuddyExchange.check_reply for one batch."""
-        planned = self._planned(plan_id)
+        planned = self._planned(plan_id, exchange=True)
         requests = planned.plan.requests
         if not 0 <= index < len(requests):
             raise ValueError("没有这一批。")
@@ -493,6 +536,10 @@ class Translation:
             raise RuntimeError("翻译仍在进行，请等待它完成或先停止。")
         planned = self._planned(str(body.get("planId") or ""))
         plan = planned.plan
+        # What was confirmed is what leaves: changed since (another window moved a pictured line's
+        # outline, changed its words or its page), nothing is started.
+        if self._changed_since(planned):
+            raise PlanChanged(CHANGED_PLAN)
         s = _settings()
         config = None
         image_config = None

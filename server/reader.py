@@ -344,7 +344,13 @@ class Reader:
         return {"message": f"已收藏第 {ids.index(page_id) + 1} 页的当前位置", "bookmarks": self.bookmarks()}
 
     def remove_bookmark(self, bookmark_id: int) -> dict:
+        # Only a bookmark of the chapter open here: one shown by mistake from another chapter is
+        # refused rather than deleted from that chapter.
+        if self.chapter is None:
+            raise LookupError("还没有打开章节。")
         with self._library() as library:
+            if not any(mark.id == bookmark_id for mark in library.bookmarks(self.chapter.id)):
+                raise LookupError("这个书签不属于正在阅读的这一章，没有移出。请重新打开书签列表。")
             library.remove_bookmark(bookmark_id)
         return {"bookmarks": self.bookmarks()}
 

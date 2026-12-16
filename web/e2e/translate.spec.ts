@@ -238,9 +238,14 @@ test('WorkBuddy replies a run could not write come back only into batches whose 
   // Another window changes line 1's source before the replies are used: the run writes nothing.
   const pageId = (await detail()).page.id;
   await updateLine(pageId, lines[0].id, { source: '原文已被他人替换' });
+  // Refused before it starts (the batch would no longer be what was checked): nothing written, the
+  // replies kept, the settings shown again.
   await ex.getByRole('button', { name: '使用全部译文' }).click();
-  await expect(page.locator('.sb-message')).toContainText('回复没能全部用上，已保留');
+  await expect(page.locator('.sb-message')).toContainText('要发送的内容在别处改过');
+  await expect(page.locator('.sb-message')).toContainText('粘贴的回复都保留着');
   expect((await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => b.translation));
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: '翻译整章' })).toBeHidden();
   // Opened again: the batch's prompt now carries the new source, so the old reply is not put back.
   ex = await exchange();
   await expect(ex.locator('.wb-status')).toContainText('原文或提示已经改过，或已经写入），没有填回');
@@ -269,6 +274,54 @@ test('WorkBuddy replies a run could not write come back only into batches whose 
   ex = await exchange();
   await expect(ex.locator('.wb-reply')).toHaveValue('');
   await expect(ex.locator('.wb-status')).not.toContainText('已填回');
+});
+
+test('WorkBuddy replies stay usable while another window plans; a plan gone keeps them to be checked again', async ({ page }) => {
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  const pageId = (await detail()).page.id;
+  const exchange = async () => {
+    await page.keyboard.press('Control+t');
+    const sheet = page.getByRole('dialog', { name: '翻译整章' });
+    await expect(sheet).toBeVisible();
+    const unfold = sheet.getByRole('button', { name: /更改设置/ });
+    if (await unfold.isVisible()) await unfold.click();
+    const redo = sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' });
+    if ((await redo.getAttribute('aria-checked')) !== 'true') await redo.click();
+    await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+    await sheet.locator('.tr-ok').click();
+    return page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  };
+  const ex = await exchange();
+  const reply = answer(lines.map((b) => b.id));
+  await ex.locator('.wb-reply').fill(reply);
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  // Another window types a model name: a new plan at every pause.
+  for (let n = 1; n <= 13; n += 1) {
+    await api('POST', '/api/translate/plan', { pageId, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'api',
+      endpoint, model: 'm'.repeat(n) });
+  }
+  // The plan this exchange was checked against is gone all the same (answered as such once).
+  let gone = true;
+  await page.route('**/api/translate/start', async (route) => {
+    if (!gone) return route.continue();
+    gone = false;
+    await route.fulfill({ status: 404, json: { detail: '翻译设置已过期，请重新打开翻译。' } });
+  });
+  await ex.getByRole('button', { name: '使用全部译文' }).click();
+  await expect(ex).toBeHidden();
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  await expect(page.locator('.sb-message')).toContainText('粘贴的回复都保留着');
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  await sheet.locator('.tr-ok').click();
+  const again = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  await expect(again.locator('.wb-reply')).toHaveValue(reply);
+  await expect(again.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  await again.getByRole('button', { name: '使用全部译文' }).click();
+  await expect(page.locator('.sb-message')).toContainText('已保存 2/2 处译文');
+  await expect.poll(async () => (await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => `新译文 ${b.id}`));
+  await page.unroute('**/api/translate/start');
 });
 
 test('a channel changed while 发送 is being checked sends nothing: the old plan is not started', async ({ page }) => {

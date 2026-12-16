@@ -264,6 +264,77 @@ class TranslateTest(unittest.TestCase):
         self.ctx.core.run(move)
         self.assertEqual(self.plan(**form, textOnly=True)["contents"], only_text["contents"])
 
+    def test_a_plan_whose_pictured_outline_moved_is_neither_previewed_nor_sent(self):
+        """J-02: previewed (or confirmed) with one outline, moved elsewhere before the send: the
+        preview and the send both refuse (412) and nothing reaches the model; planned again, it goes."""
+        ids = self.chapter((("Good morning.",),))
+
+        def found():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, source_origin="ocr"))
+        self.ctx.core.run(found)
+        form = dict(scope="chapter", tier="quick", channel="api", endpoint=self.endpoint, model="test-model")
+        plan = self.plan(**form)
+        self.assertGreater(plan["pictures"], 0)
+        self.ok("GET", f"/api/translate/plans/{plan['planId']}/preview")
+
+        def move(dy):
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, points=[(x, y + dy) for x, y in bubble.points]))
+        self.ctx.core.run(lambda: move(60))
+        self.assertEqual(self.api("GET", f"/api/translate/plans/{plan['planId']}/preview").status_code, 412)
+        self.ctx.core.run(lambda: move(-60))                         # back where it was previewed
+        moved = self.plan(**form)
+        self.ctx.core.run(lambda: move(60))                          # moved after this plan's preview
+        refused = self.api("POST", "/api/translate/start", json={"planId": moved["planId"], "key": "k"})
+        self.assertEqual(refused.status_code, 412, refused.text)
+        self.assertIn("重新整理", refused.json()["detail"])
+        self.assertFalse(self.ctx.translation.running())
+        self.assertEqual([s for s in self.server.seen if s[0] != "models"], [])
+        again = self.plan(**form)                                    # planned anew: it goes
+        self.ok("POST", "/api/translate/start", json={"planId": again["planId"], "key": "k"})
+        self.assertEqual(self.wait().get("error") or "", "")
+        self.assertEqual([s[0] for s in self.server.seen if s[0] != "models"], [ids[0]])
+
+    def test_a_run_never_sends_a_picture_of_an_outline_moved_after_it_was_planned(self):
+        """J-02, at the batch: the outline moved between the plan and the batch going out."""
+        from translation_jobs import run_translation
+        from translation_context import build_requests
+        ids = self.chapter((("Good morning.",),))
+
+        def check():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, source_origin="ocr"))
+            request = build_requests(project, project.translation_metadata(), ids[0], "quick", "zh-Hans")[0]
+            self.assertEqual([o[0] for o in request.outlines], ids[0])
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, points=[(x + 30, y) for x, y in bubble.points]))
+            plan = mock.Mock(targets={ids[0][0]: bubble}, requests=[request], scope="chapter", tier="quick",
+                             language="zh-Hans", skipped=0)
+            config = mock.Mock(model="m")
+            record = run_translation(project, plan, config, lambda *_: None, pictures=True)
+            self.assertEqual((record["status"], record["requests"]), ("failed", 0))
+            self.assertIn("截图", record["error"])
+        self.ctx.core.run(check)
+        self.assertEqual([s for s in self.server.seen if s[0] != "models"], [])
+
+    def test_a_workbuddy_exchange_keeps_its_plan_while_another_window_plans(self):
+        """J-08: replies checked against an exchange's plan still go after another window planned
+        its settings many times over (one plan per typing pause)."""
+        ids = self.chapter((("Good morning.",),))
+        plan = self.plan(scope="chapter", tier="quick", channel="workbuddy", redo=True)
+        self.ok("GET", f"/api/translate/plans/{plan['planId']}/batches")
+        reply = json.dumps(answer(ids[0]), ensure_ascii=False)
+        self.assertTrue(self.ok("POST", f"/api/translate/plans/{plan['planId']}/check",
+                                json={"index": 0, "text": reply})["ok"])
+        for n in range(13):                                          # another window types a model name
+            self.plan(scope="chapter", tier="quick", channel="api", endpoint=self.endpoint, model="m" * (n + 1))
+        self.ok("POST", "/api/translate/start", json={"planId": plan["planId"], "replies": [reply]})
+        self.assertEqual(self.wait().get("error") or "", "")
+
     def test_workbuddy_batches_check_each_reply_and_save_everything_at_once(self):
         ids = self.chapter()
         plan = self.plan(scope="chapter", tier="quick", channel="workbuddy")

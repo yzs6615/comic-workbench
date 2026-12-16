@@ -127,12 +127,13 @@ export function ExportSheet() {
     try {
       const query = where ? `?folder=${encodeURIComponent(where)}` : '';
       const next = await api<ExportPlan>('GET', `/api/export/plan${query}`);
-      if (mine !== planAsked.current) return null;
+      // Closed since (取消, Esc): this sheet's answer touches nothing, a sheet opened after it least of all.
+      if (mine !== planAsked.current || gone.current) return null;
       setPlan(next);
       setPlanWhere(where);
       return next;
     } catch (failure) {
-      if (mine !== planAsked.current) return null;
+      if (mine !== planAsked.current || gone.current) return null;
       live.current.wb.fail(failure);
       if (!plan) live.current.ed.setExporting(null);
       return null;
@@ -165,6 +166,16 @@ export function ExportSheet() {
     dropAsk();
     setError('');
     if (!loading) setRun({ ...IDLE, instant: keyedLast() });
+  };
+
+  /** 翻页方向 is part of what an export asks for, like the format: changed while a replace check or
+   *  question is on its way, that export is given up and the next 导出 asks with the new direction. */
+  const chooseDirection = (next: string) => {
+    if (loading) return;
+    setDirection(next);
+    dropAsk();
+    setError('');
+    setRun({ ...IDLE, instant: keyedLast() });
   };
 
   /** Ask about replacing the chapter file, as it is now: 替换 replaces only that file. Answers
@@ -355,7 +366,7 @@ export function ExportSheet() {
             <p className="ex-desc" aria-live="polite">{format?.description}</p>
             {extension === '.epub' && (
               <select className="field ex-direction" aria-label="翻页方向" value={direction} disabled={loading}
-                onChange={(e) => setDirection(e.target.value)}>
+                onChange={(e) => chooseDirection(e.target.value)}>
                 {plan.directions.map((d) => <option key={d.value} value={d.value}>{d.label}</option>)}
               </select>
             )}

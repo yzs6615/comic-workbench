@@ -318,6 +318,77 @@ test('改回工程旁的… lets go of what was said about the folder left: done
   rmSync(away, { force: true, recursive: true });
 });
 
+test('a plan asked for by an export sheet closed since never closes the one opened after it', async ({ page }) => {
+  await practice(page, 'light');
+  // The first sheet's plan is held up, then fails; that sheet is closed before it does.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  await page.route('**/api/export/plan**', async (route) => {
+    if (!first) return route.continue();
+    first = false;
+    await held;
+    await route.abort('connectionreset').catch(() => undefined);
+  });
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  await expect(sheet).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(3).click();
+  await expect(cards.nth(3)).toHaveAttribute('aria-checked', 'true');
+  release();
+  await page.waitForTimeout(800);
+  await expect(sheet).toHaveCount(1);
+  await expect(cards.nth(3)).toHaveAttribute('aria-checked', 'true');
+  await page.unroute('**/api/export/plan**');
+  await page.keyboard.press('Escape');
+});
+
+test('翻页方向 changed while the replace check is on its way: that export is given up, the next goes as shown', async ({ page }) => {
+  const { stem, folder } = await practice(page, 'light');
+  const epub = path.join(folder, `${stem}.epub`);
+  rmSync(folder, { force: true, recursive: true });
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(epub, 'old');
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(5).click();
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', epub);
+  // The check 导出 makes for the file already there is held up.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let checks = 0;
+  await page.route('**/api/export/plan**', async (route) => {
+    checks += 1;
+    if (checks === 1) await held;
+    await route.continue();
+  });
+  const starts: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/api/export/start')) starts.push((request.postDataJSON() as { direction: string }).direction);
+  });
+  await sheet.locator('.dl').click();
+  await expect.poll(() => checks).toBe(1);
+  rmSync(epub);                                                // another program takes the file away
+  await sheet.getByLabel('翻页方向').selectOption('ltr');
+  release();
+  await page.waitForTimeout(800);
+  expect(starts).toEqual([]);                                  // the export asked for with 自动 is given up
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'idle');
+  await sheet.locator('.dl').click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  expect(starts).toEqual(['ltr']);
+  await page.unroute('**/api/export/plan**');
+  await page.keyboard.press('Escape');
+});
+
 test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere; one page; from 整章校对 (night)', async ({ page }) => {
   const { stem, folder } = await practice(page, 'dark');
   const opened = await catchReveal(page);

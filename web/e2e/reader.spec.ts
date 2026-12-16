@@ -556,6 +556,78 @@ test('turned on, then back to the page already written, and reloaded at once: re
   await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
 });
 
+/** Holds the first answer to a request matching ``url`` and ``method`` until released. */
+async function holdAnswer(page: Page, url: string, method: string) {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const state = { asked: 0 };
+  await page.route(url, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    state.asked += 1;
+    if (state.asked > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  return { release: () => release(), state };
+}
+
+async function toChapterTen(page: Page) {
+  await page.locator('.rd-chapter').click();
+  await page.getByRole('menuitemcheckbox', { name: /第10话 两句对白/ }).click();
+  await expect(page.locator('.rd-chapter')).toContainText('第10话 两句对白');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+}
+
+test('a bookmark answered after the next chapter opened stays with its own chapter, and is not removed from the next', async ({ page }) => {
+  const { long } = await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  const hold = await holdAnswer(page, '**/api/reader/bookmarks', 'POST');
+  await page.getByRole('button', { name: '加书签' }).click();
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await toChapterTen(page);
+  hold.release();
+  await page.waitForTimeout(500);
+  await expect(page.locator('.rd-marks .num')).toHaveText('00');
+  await page.getByRole('button', { name: '本章书签' }).click();
+  await expect(page.getByRole('menuitem', { name: '本章还没有书签' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.unroute('**/api/reader/bookmarks');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+  // The bookmark is still in the chapter it was added in.
+  const again = await api<{ reading: string; bookmarks: { id: number }[] }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  expect(again.bookmarks).toHaveLength(1);
+  await api('DELETE', `/api/reader/bookmarks/${again.bookmarks[0].id}`, undefined, undefined, { 'X-Reading-Id': again.reading });
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
+  await onFirstPage();
+});
+
+test('本章已读 answered after the next chapter opened marks only its own chapter', async ({ page }) => {
+  const { long } = await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  const read = page.getByRole('switch', { name: '本章已读' });
+  await expect(read).toHaveAttribute('aria-checked', 'false');
+  const hold = await holdAnswer(page, '**/api/shelf/chapters/*/read', 'PUT');
+  await read.click();
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await toChapterTen(page);
+  await expect(read).toHaveAttribute('aria-checked', 'false');
+  hold.release();
+  await page.waitForTimeout(500);
+  await expect(read).toHaveAttribute('aria-checked', 'false');
+  await page.unroute('**/api/shelf/chapters/*/read');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await api('PUT', `/api/shelf/chapters/${long.id}/read`, { isRead: false });
+  await onFirstPage();
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

@@ -17,6 +17,10 @@ class TranslationRequest:
     # Lines found outside any balloon (a shirt's print, a sign, a monologue): a model that can see
     # may be shown the page round them, to tell which they are and what a pun on the artwork means.
     pictures: list[int] = field(default_factory=list)
+    # Where each pictured line is drawn when the batch was made: (id, page, page version, outline).
+    # A picture is cut from the page as it is when sent, so a run that sends pictures checks these
+    # are unchanged; the text alone does not depend on them (not compared with the request).
+    outlines: tuple = field(default=(), compare=False)
 
 
 MAX_PICTURES = 12           # per batch: at most about 12 000 tokens of pictures
@@ -183,6 +187,7 @@ def build_requests(project, metadata: dict, target_ids: list[int], tier: str,
     for i in selected:
         groups[0 if tier == "fine" else lines[i]["page"]].append(i)
     requests = []
+    shapes = None
     font_catalog = model_font_catalog(target_language)
     for page, indices in groups.items():
         for start in range(0, len(indices), _BATCH[tier]):
@@ -216,5 +221,20 @@ def build_requests(project, metadata: dict, target_ids: list[int], tier: str,
                 {"role": "system", "content": brief},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
             ]
-            requests.append(TranslationRequest(ids=ids, messages=messages, pictures=pictures))
+            if pictures and shapes is None:
+                shapes = _shapes(project)
+            outlines = tuple(shapes[i] for i in pictures if i in shapes) if pictures else ()
+            requests.append(TranslationRequest(ids=ids, messages=messages, pictures=pictures, outlines=outlines))
     return requests
+
+
+def _shapes(project) -> dict:
+    """Each line's place on its page: (id, page, the page's image version, outline)."""
+    version = getattr(project, "active_version", None)
+    found = {}
+    for page in project.pages():
+        current = version(page.id) if callable(version) else None
+        for bubble in project.bubbles(page.id):
+            points = tuple(tuple(float(v) for v in point) for point in (getattr(bubble, "points", None) or ()))
+            found[bubble.id] = (bubble.id, page.id, current, points)
+    return found

@@ -877,6 +877,101 @@ test('定稿并指定语言 cannot be cancelled once pressed: it waits for the s
   expect((await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
 });
 
+/** Holds the answer to the first 定稿 (op confirm) this page sends until released. */
+async function holdConfirm(page: Page) {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const state = { asked: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string };
+    if (body.op !== 'confirm' || ++state.asked > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  return { release: () => release(), state };
+}
+
+test('a refused 定稿 answering after another line was chosen leaves that line chosen: Ctrl+Enter acts on it', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await updateLine(d.page.id, one.id, { source: '外部已保存的新原文' });
+  const hold = await holdConfirm(page);
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  hold.release();
+  await expect(page.getByRole('alert')).toContainText('原文已经在别处改过');
+  await page.waitForTimeout(600);
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');
+  expect((await detail()).bubbles[0].state).not.toBe('confirmed');
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('a 定稿 answering after another page was chosen makes its line final and leaves the view where it is', async ({ page }) => {
+  await api('PUT', '/api/prefs', {
+    theme: 'light', largeText: false, autoFind: false, tint: true, foldRoles: false,
+    foldLettering: false, railOpen: true, inspectorOpen: true, reviewMode: 'anomalies',
+  });
+  await api('POST', '/api/projects/practice');
+  const started = await api<{ id: string }>('POST', '/api/import/run', { paths: [path.join(RAW, '001.png')], intoCurrent: true });
+  await job(started.id);
+  const second = (await session()).pages[1].id;
+  const made = await api<{ selected: number }>('POST', `/api/session/pages/${second}/edit`,
+    { op: 'create', points: [[40, 40], [260, 40], [260, 150], [40, 150]] });
+  await updateLine(second, made.selected, { source: '第二页的原文', translation: '第二页的译文' });
+  await openWorkbench(page);
+  await page.locator('.cv-page').waitFor();
+  const [one] = (await detail()).bubbles;
+  expect(one.state).toBe('machine');
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  const hold = await holdConfirm(page);
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  // Page 2 and its line chosen meanwhile, the cursor in its translation.
+  await page.locator('.rail-page').nth(1).click();
+  await page.locator(`.insp-list .ln[data-id="${made.selected}"]`).click();
+  await page.locator('#f-translation').focus();
+  hold.release();
+  await expect.poll(async () => (await detail()).bubbles.find((b) => b.id === one.id)?.state).toBe('confirmed');
+  await page.waitForTimeout(600);
+  await expect(chosen).toHaveAttribute('data-id', String(made.selected));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail(1)).bubbles[0].state).toBe('confirmed');
+  expect((await detail()).bubbles.filter((b) => b.state === 'confirmed').map((b) => b.id)).toEqual([one.id]);
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('words typed into a line deleted in another window stay where they can be copied until given up', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'delete', ids: [one.id] });
+  await page.locator('#f-translation').fill('只在这里打的新译文');
+  const kept = page.getByRole('complementary', { name: '没能写入的文字' });
+  await expect(kept.locator('.lw-text')).toHaveText('只在这里打的新译文');
+  await page.waitForTimeout(8000);                             // long after any notice has gone
+  await expect(kept.locator('.lw-text')).toHaveText('只在这里打的新译文');
+  expect(await kept.locator('.lw-text').evaluate((el) => getComputedStyle(el).userSelect)).toBe('text');
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('cw-lost-words:')).length)).toBe(1);
+  // 放弃 asks once more on the same button; then they go.
+  await kept.getByRole('button', { name: '放弃' }).click();
+  await expect(kept).toBeVisible();
+  await kept.getByRole('button', { name: '确定放弃' }).click();
+  await expect(kept).toHaveCount(0);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('cw-lost-words:')).length)).toBe(0);
+});
+
 for (const [width, height] of [[1280, 720], [1152, 720], [1024, 700]] as const) {
   test(`the capsule and the title bar fit at ${width}×${height}, the main button whole`, async ({ page }) => {
     await page.setViewportSize({ width, height });
