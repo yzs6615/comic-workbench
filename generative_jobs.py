@@ -59,7 +59,10 @@ def verify_ink(ink, expected, language):
         raise ValueError("生成字稿的识别结果与译文不一致。")
 
 
-def run_ink(project, targets, text_plan, image_config, progress, *, generate=None, verify=None):
+def run_ink(project, targets, text_plan, image_config, progress, *, generate=None, verify=None, prompts=None):
+    """prompts: the image prompt confirmed (previewed) for each balloon whose translation this run
+    does not make; one asked differently now (the chapter's notes or the line's advice changed since)
+    is skipped, never sent unseen."""
     generate = generate or generate_ink
     verify = verify or verify_ink
     counts = dict(generated=0, local=0, skipped=0, errors=[])
@@ -87,6 +90,15 @@ def run_ink(project, targets, text_plan, image_config, progress, *, generate=Non
                 counts["skipped"] += 1
                 counts["errors"].append(f"对白 {original.id} 译文已更改，已跳过。")
                 continue
+            asked = None
+            if prompts is not None and original.id not in text_plan.targets:
+                with project.transaction():
+                    asked = build_ink_prompt(bubble, project.translation_metadata(),
+                                             project.get_translation_advice(bubble), target_language=text_plan.language)
+                if prompts.get(original.id) != asked:
+                    counts["skipped"] += 1
+                    counts["errors"].append(f"对白 {original.id} 的图像提示在确认后变了（章节资料或这句的建议改过），已跳过。")
+                    continue
             ink = None
             keep_existing_ink = False
             try:
@@ -96,8 +108,8 @@ def run_ink(project, targets, text_plan, image_config, progress, *, generate=Non
                 if not language:
                     raise ValueError("本机未安装目标语言的文字识别包。")
                 reference = lettering_reference(bubble, source.rect())
-                prompt = build_ink_prompt(bubble, metadata, project.get_translation_advice(bubble),
-                                          target_language=text_plan.language)
+                prompt = asked if asked is not None else build_ink_prompt(
+                    bubble, metadata, project.get_translation_advice(bubble), target_language=text_plan.language)
                 result = generate(image_config, prompt, png_bytes(reference))
                 candidate = normalize_generated_ink(result, bubble, source.rect())
                 verify(candidate, bubble.translation, language)

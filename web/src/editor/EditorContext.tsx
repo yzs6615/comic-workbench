@@ -131,6 +131,9 @@ function useEditorState() {
   const copiedText = useRef<string | null>(null);   // what Ctrl+C put on the system clipboard
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pageRequest = useRef(0);
+  /** Counts the lines the user chose (a click, a key): an edit's reply selects its line only if none
+   *  was chosen while it was on its way (applyResponse). */
+  const userChose = useRef(0);
   /** Counts, page by page, the pages taken in from this window's own changes: a read of a page
    *  begun before one of them landed never replaces it. */
   const pageWrites = useRef(new Map<number, number>());
@@ -228,9 +231,11 @@ function useEditorState() {
    *  ``sent`` is the page-navigation count when the edit was made: if the user has moved to another
    *  page since, the reply still updates the chapter but never pulls the view back to its page. */
   const applyResponse = useCallback(
-    (response: EditResponse, { select = true, sent }: { select?: boolean; sent?: number } = {}) => {
+    (response: EditResponse, { select = true, sent, chosen }: { select?: boolean; sent?: number; chosen?: number } = {}) => {
       adoptState(response);
       const moved = sent !== undefined && sent !== pageRequest.current;
+      // A line chosen by the user while the edit was on its way stays chosen.
+      if (chosen !== undefined && chosen !== userChose.current) select = false;
       if (response.page) {
         if (!moved || response.page.page.id === live.current.pageId) {
           if (response.page.page.id !== live.current.pageId) pageRequest.current += 1;
@@ -268,10 +273,11 @@ function useEditorState() {
       const page = target ?? live.current.pageId;
       if (page === null) return Promise.resolve(null);
       const sent = pageRequest.current;
+      const chosen = userChose.current;
       const run = queue.current.then(async () => {
         try {
           const response = await api<EditResponse>('POST', `/api/session/pages/${page}/edit`, { op, ...body });
-          applyResponse(response, { select, sent });
+          applyResponse(response, { select, sent, chosen });
           return response;
         } catch (error) {
           if (error instanceof ApiError && error.status === 404) void loadPage(live.current.pageId, live.current.selectedId);
@@ -330,8 +336,10 @@ function useEditorState() {
     }
   }, [lostKey, lostWords]);
   const keepLost = useCallback((words: string, page: number, id: number) => {
-    const at = live.current.session.pages.find((p) => p.id === page);
-    setLostWords((all) => [...all, { key: Date.now() + Math.random(), words, page: at ? at.index + 1 : null, line: id }]);
+    const at = live.current.session.pages.find((p) => p.id === page);   // index counts from 1
+    const number = at ? at.index : null;
+    setLostWords((all) => (all.some((w) => w.page === number && w.line === id && w.words === words) ? all
+      : [...all, { key: Date.now() + Math.random(), words, page: number, line: id }]));
     toast('这句对白已经不存在（可能在别的窗口删掉了），没有保存的文字留在了画布下方的「没能写入的文字」里，可以复制到新的对白里。', 'error');
   }, [toast]);
   const dropLost = useCallback((key: number) => setLostWords((all) => all.filter((w) => w.key !== key)), []);
@@ -474,6 +482,7 @@ function useEditorState() {
   // -- selection and navigation
 
   const select = useCallback((id: number | null) => {
+    userChose.current += 1;
     setSelectedId(id);
   }, []);
 
@@ -481,6 +490,7 @@ function useEditorState() {
     (id: number, selectId: number | null = null) => {
       setMenu(null);
       if (id === live.current.pageId) {
+        userChose.current += 1;
         setSelectedId(selectId);
         return Promise.resolve();
       }
@@ -677,6 +687,7 @@ function useEditorState() {
   }, []);
 
   const activate = useCallback((id: number) => {
+    userChose.current += 1;
     setSelectedId(id);
     setFocusRequest({ field: 'translation', stamp: Date.now() });
   }, []);
@@ -924,6 +935,7 @@ function useEditorState() {
         if (id !== null) void deleteSelected(id);
         return;
       }
+      userChose.current += 1;
       setSelectedId(id);
     },
     [deleteSelected, pickMerge],
@@ -1073,7 +1085,8 @@ function useEditorState() {
     }
     const shown = Object.fromEntries([...now].map(([id, w]) => [String(id), w.translation]));
     const sources = Object.fromEntries([...now].map(([id, w]) => [String(id), w.source]));
-    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown, sources }, { pageId: page });
+    // Its answer never chooses a line: the one chosen by the time it arrives stays chosen.
+    const response = await edit('confirmPage', { id: live.current.selectedId, drafts: shown, sources }, { pageId: page, select: false });
     if (!response && live.current.pageId === page) void loadPage(page, live.current.selectedId);
   }, [drafts, edit, loadPage, say]);
 

@@ -299,7 +299,7 @@ test('WorkBuddy replies stay usable while another window plans; a plan gone keep
   // Another window types a model name: a new plan at every pause.
   for (let n = 1; n <= 13; n += 1) {
     await api('POST', '/api/translate/plan', { pageId, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'api',
-      endpoint, model: 'm'.repeat(n) });
+      redo: true, endpoint, model: 'm'.repeat(n) });
   }
   // The plan this exchange was checked against is gone all the same (answered as such once).
   let gone = true;
@@ -322,6 +322,102 @@ test('WorkBuddy replies stay usable while another window plans; a plan gone keep
   await expect(page.locator('.sb-message')).toContainText('已保存 2/2 处译文');
   await expect.poll(async () => (await detail()).bubbles.map((b) => b.translation)).toEqual(lines.map((b) => `新译文 ${b.id}`));
   await page.unroute('**/api/translate/start');
+});
+
+/** 翻译整章 opened on the WorkBuddy channel with 重新翻译 on: the sheet, ready to go on. */
+async function workbuddySheet(page: Page) {
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  const unfold = sheet.getByRole('button', { name: /更改设置/ });
+  if (await unfold.isVisible()) await unfold.click();
+  const redo = sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' });
+  if ((await redo.getAttribute('aria-checked')) !== 'true') await redo.click();
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  return sheet;
+}
+
+test('a preview left before it answered never closes the WorkBuddy exchange opened since, nor its replies', async ({ page }) => {
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  const sheet = await workbuddySheet(page);
+  // Another window changes line 1: the plan shown is out of date, and its preview is held up.
+  await updateLine((await detail()).page.id, lines[0].id, { source: '原文已被他人替换' });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/plans/*/preview', async (route) => {
+    asked.n += 1;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await sheet.getByRole('button', { name: '预览发送内容' }).click();
+  const preview = page.getByRole('dialog', { name: '预览发送内容' });
+  await expect.poll(() => asked.n).toBe(1);
+  await preview.getByRole('button', { name: '返回', exact: true }).click();
+  // Planned anew (a setting turned off and on again), then into WorkBuddy with a reply ready.
+  const redo = sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' });
+  await redo.click();
+  await page.waitForTimeout(500);
+  const planned = page.waitForResponse('**/api/translate/plan');
+  await redo.click();
+  await planned;
+  await expect(sheet.locator('.tr-ok')).toHaveText('下一步 · 复制提示');
+  await sheet.locator('.tr-ok').click();
+  const ex = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  const reply = answer(lines.map((b) => b.id));
+  await ex.locator('.wb-reply').fill(reply);
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  release();                                                   // the old preview's 412 arrives
+  await page.waitForTimeout(800);
+  await expect(ex).toBeVisible();
+  await expect(ex.locator('.wb-reply')).toHaveValue(reply);
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  await page.unroute('**/api/translate/plans/*/preview');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '放弃' }).click();
+  await expect(ex).toBeHidden();
+});
+
+test('a plan let go of while the sheet waits is planned again: the preview, and a WorkBuddy check, go on', async ({ page }) => {
+  await practice(page);
+  const lines = (await detail()).bubbles;
+  const pageId = (await detail()).page.id;
+  const others = async (n: number, exchange: boolean) => {
+    for (let i = 1; i <= n; i += 1) {
+      const plan = await api<{ planId: string }>('POST', '/api/translate/plan', exchange
+        ? { pageId, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'workbuddy', redo: true }
+        : { pageId, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'api', redo: true, endpoint, model: 'm'.repeat(i) });
+      if (exchange) await api('GET', `/api/translate/plans/${plan.planId}/batches`);
+    }
+  };
+  const sheet = await workbuddySheet(page);
+  await others(13, false);                                     // another window types a model name
+  const replanned = page.waitForResponse('**/api/translate/plan');
+  await sheet.getByRole('button', { name: '预览发送内容' }).click();
+  await expect(page.locator('.sb-message')).toContainText('翻译设置在别处变过，已按现在的设置重新整理');
+  await expect(sheet).toBeVisible();
+  await replanned;
+  await sheet.getByRole('button', { name: '预览发送内容' }).click();
+  const preview = page.getByRole('dialog', { name: '预览发送内容' });
+  await expect(preview.locator('.pv-head').first()).toContainText('2 处对白');
+  await preview.getByRole('button', { name: '返回', exact: true }).click();
+  // In WorkBuddy, five exchanges opened elsewhere let this one's plan go before the reply is checked.
+  await sheet.locator('.tr-ok').click();
+  const ex = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  await expect(ex.locator('.wb-batch')).toHaveText('第 1 / 1 批 · 2 处对白');
+  await others(5, true);
+  const reply = answer(lines.map((b) => b.id));
+  await ex.locator('.wb-reply').fill(reply);
+  await expect(ex).toBeHidden();
+  await expect(page.locator('.sb-message')).toContainText('粘贴的回复都保留着');
+  await sheet.locator('.tr-ok').click();
+  const again = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  await expect(again.locator('.wb-reply')).toHaveValue(reply);
+  await expect(again.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  await again.getByRole('button', { name: '使用全部译文' }).click();
+  await expect(page.locator('.sb-message')).toContainText('已保存 2/2 处译文');
 });
 
 test('a channel changed while 发送 is being checked sends nothing: the old plan is not started', async ({ page }) => {

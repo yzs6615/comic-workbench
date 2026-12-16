@@ -30,6 +30,7 @@ type Line = {
   seen: Words;               // the line as the page data last showed it (to notice a real change)
   refusal: Refusal | null;
   sending: boolean;          // a save of this line has gone out and is not answered yet
+  gone?: boolean;            // the line is gone (404): its words went to 没能写入的文字, once
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -130,6 +131,7 @@ export class Drafts {
 
   private send(line: Line): Promise<boolean> {
     const run = this.chain.then(async () => {
+      if (line.gone) return false;                     // its line is gone: its words were kept once
       if (line.refusal?.theirs) return false;          // the user chooses first
       const fields = { ...line.typed };
       line.due = false;
@@ -164,6 +166,7 @@ export class Drafts {
         // The line itself is gone (deleted, split or merged here or elsewhere): there is nothing to
         // save it into. Its words are said once more, to be copied into the line that took its place.
         clearTimeout(line.timer);
+        line.gone = true;
         this.lines.delete(keyOf(line.page, line.id));
         const words = Object.values(line.typed).filter((w) => w && w.trim()).join(' / ');
         if (words) this.io.current.lost(words, line.page, line.id);

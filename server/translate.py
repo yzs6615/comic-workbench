@@ -82,7 +82,46 @@ class PlanChanged(RuntimeError):
     """What a plan would send is no longer what it was planned (and previewed) with (HTTP 412)."""
 
 
-def _contents(project, plan, ink, shots: int) -> str:
+INK_PENDING = "补齐译文后，将按该句译文、实际字体与角色上下文构造图像提示。"
+
+
+def _ink_prompt(project, bubble, metadata, language: str) -> str:
+    """The image prompt for lettering this balloon, as run_ink would ask it now."""
+    return (build_ink_prompt(bubble, metadata, project.get_translation_advice(bubble), target_language=language)
+            if bubble.translation.strip() else INK_PENDING)
+
+
+def _ink_seen(project, ink, language: str) -> list:
+    """Each balloon to be lettered as the image service would be asked for it now: its prompt (the
+    chapter's notes and the line's advice in it) and its reference (outline, page and page image)."""
+    if not ink:
+        return []
+    metadata = project.translation_metadata()
+    wanted = {b.id for b in ink}
+    current = {}
+    for page in project.pages():
+        for bubble in project.bubbles(page.id):
+            if bubble.id in wanted:
+                current[bubble.id] = bubble
+    images: dict[int, str] = {}
+    seen = []
+    for original in ink:
+        bubble = current.get(original.id)
+        if bubble is None:
+            seen.append([original.id, None])
+            continue
+        if bubble.page_id not in images:
+            try:
+                images[bubble.page_id] = hashlib.sha1(project.image_bytes(bubble.page_id) or b"").hexdigest()
+            except KeyError:
+                images[bubble.page_id] = ""
+        seen.append([bubble.id, bubble.page_id, bubble.translation,
+                     [[float(v) for v in p] for p in (getattr(bubble, "points", None) or [])],
+                     images[bubble.page_id], _ink_prompt(project, bubble, metadata, language)])
+    return seen
+
+
+def _contents(project, plan, ink_seen: list, shots: int) -> str:
     """What sending this plan would send, in a few characters: the lines, every batch's words (the
     context read around them included), the pictures (each line's outline and the page image it is
     cut from) and the balloons lettered. Two plans with the same contents send the same; a line given
@@ -106,7 +145,7 @@ def _contents(project, plan, ink, shots: int) -> str:
     pictured = sorted({i for r in plan.requests for i in r.pictures if i in plan.targets}) if shots else []
     body = [sorted(plan.targets), [[r.ids, r.messages, r.pictures] for r in plan.requests],
             [drawn(plan.targets[i]) for i in pictured],
-            [[b.id, b.translation, *drawn(b)] for b in ink], shots]
+            ink_seen, shots]
     return hashlib.sha1(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -129,6 +168,7 @@ class Planned:
     created: float = field(default_factory=time.time)
     used: float = field(default_factory=time.time)
     exchange: bool = False      # a WorkBuddy exchange has its prompts (batches): kept while in use
+    ink_seen: list = field(default_factory=list)   # _ink_seen when planned (previewed)
     open_id: str = ""            # the chapter it was planned in (SessionHost.open_id)
     text_only: bool = False      # 只发文字: no pictures of the page go with the text
 
@@ -390,11 +430,12 @@ class Translation:
         if (not gen or need_text) and api and not (endpoint and model):
             ready = False
 
+        ink_seen = _ink_seen(project, ink, plan.language) if plan is not None else []
         planned = None
         if plan is not None and preview:
             planned = Planned(uuid.uuid4().hex[:12], scope, tier, plan.language, channel, page_id, selected_id, redo,
                               endpoint, model, image_endpoint, image_model, plan, ink,
-                              open_id=self._host.open_id, text_only=text_only)
+                              open_id=self._host.open_id, text_only=text_only, ink_seen=ink_seen)
             with self._lock:
                 # Each keystroke in an address field plans anew; keep the latest few, not an hour's worth.
                 now = time.time()
@@ -406,7 +447,7 @@ class Translation:
                 self._plans = {k: v for k, v in self._plans.items() if k in kept}
                 self._plans[planned.id] = planned
         return {
-            "planId": planned.id if planned else None, "contents": _contents(project, plan, ink, shots), "scope": scope,
+            "planId": planned.id if planned else None, "contents": _contents(project, plan, ink_seen, shots), "scope": scope,
             "count": count,
             "description": DESCRIPTIONS[tier], "summary": " · ".join(summary), "ok": ok,
             "okEnabled": preview, "destination": "".join(parts), "issue": issue, "invalid": invalid,
@@ -455,6 +496,9 @@ class Translation:
                                              confirmed_roles=plan.scope == "roles")
                     if current != [request] or (pictured and current[0].outlines != request.outlines):
                         return True
+                # 生成式嵌字: each image prompt (the chapter's notes in it) and reference as previewed.
+                if planned.ink and _ink_seen(project, planned.ink, plan.language) != planned.ink_seen:
+                    return True
         except ValueError:
             return True
         return False
@@ -486,9 +530,7 @@ class Translation:
             project = self._host.session.project
             metadata = project.translation_metadata()
             for bubble in planned.ink:
-                content = (build_ink_prompt(bubble, metadata, project.get_translation_advice(bubble),
-                                            target_language=plan.language)
-                           if bubble.translation.strip() else "补齐译文后，将按该句译文、实际字体与角色上下文构造图像提示。")
+                content = _ink_prompt(project, bubble, metadata, plan.language)
                 items.append({"label": f"图像生成 · 对白 {bubble.id}", "content": content})
         return items
 
@@ -670,7 +712,10 @@ class Translation:
                         record["source_check_adopted"] = adopt_source_checks(project)
                         record["source_check_left"] = len(project.source_check_places())
                 if planned.ink and (record is None or record["status"] == "success") and not run.cancelled:
-                    ink_result = run_ink(project, planned.ink, plan, image_config, progress)
+                    # Each image goes out only with the prompt previewed (lines translated in this
+                    # run excepted: their prompt is made from the translation it brings).
+                    ink_result = run_ink(project, planned.ink, plan, image_config, progress,
+                                         prompts={row[0]: row[5] for row in planned.ink_seen if row[1] is not None})
             finally:
                 project.close()
         except _Stop as exc:

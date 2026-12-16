@@ -99,6 +99,23 @@ export function TranslateFlow() {
 
   /** Plan the settings shown once more (what was planned changed elsewhere): the same form, asked anew. */
   const replan = useCallback(() => setForm((f) => (f ? { ...f } : f)), []);
+  const stepNow = useRef<Step>(step);
+  stepNow.current = step;
+  /** The plan WorkBuddy replies were checked against is gone (404) or out of date (412): nothing is
+   *  shown as ready any more. The replies are kept under their prompts and filled back in, to be
+   *  checked again, into the batches of the plan made now whose prompts are unchanged. */
+  const keepAndReplan = useCallback((replies: string[], prompts: string[], status: number) => {
+    setKept((before) => {
+      const next = new Map(before);
+      prompts.forEach((prompt, i) => { if (replies[i]?.trim()) next.set(prompt, replies[i]); });
+      return next;
+    });
+    setStep({ kind: 'settings' });
+    replan();
+    wb.say(`${status === 412 ? '要发送的内容在别处改过' : '翻译设置在别处变过'}，这次没有发送。`
+      + `已按现在的内容重新整理；${replies.some((r) => r.trim()) ? '粘贴的回复都保留着，' : ''}再点「下一步」打开 WorkBuddy 翻译，`
+      + '提示没变的批次会自动填回并重新核对。', 'warn', 15000);
+  }, [replan, wb]);
 
   const reset = useCallback(() => {
     opening.current += 1;
@@ -195,19 +212,7 @@ export function TranslateFlow() {
         setSending(false);
         const expired = error instanceof ApiError && (error.status === 404 || error.status === 412);
         if (expired && replies && prompts) {
-          // The plan the replies were checked against is gone or out of date: nothing is shown as
-          // ready any more. The replies are kept under their prompts and filled back in, to be
-          // checked again, into the batches of the plan made now whose prompts are unchanged.
-          setKept((before) => {
-            const next = new Map(before);
-            prompts.forEach((prompt, i) => { if (replies[i]?.trim()) next.set(prompt, replies[i]); });
-            return next;
-          });
-          setStep({ kind: 'settings' });
-          replan();
-          wb.say(`${(error as ApiError).status === 412 ? '要发送的内容在别处改过' : '翻译设置在别处变过'}，这次没有发送。`
-            + '已按现在的内容重新整理；粘贴的回复都保留着，再点「下一步」打开 WorkBuddy 翻译，'
-            + '提示没变的批次会自动填回并重新核对。', 'warn', 15000);
+          keepAndReplan(replies, prompts, (error as ApiError).status);
           return;
         }
         wb.fail(error);
@@ -215,7 +220,7 @@ export function TranslateFlow() {
         if (error instanceof ApiError && error.status === 412) replan();
       }
     },
-    [form, replan, reset, wb],
+    [form, keepAndReplan, replan, reset, wb],
   );
 
   // The run the replies went to has ended: all written, their batches are let go of; otherwise
@@ -350,11 +355,13 @@ export function TranslateFlow() {
   if (step.kind === 'exchange') {
     return <ExchangeSheet planId={step.plan.planId!} onBack={() => setStep({ kind: 'settings' })} onClose={close}
       onDone={(replies, prompts) => void send(step.plan, replies, prompts)} sending={sending}
-      kept={kept} onForget={forget} />;
+      kept={kept} onForget={forget}
+      onExpired={(replies, prompts) => { if (stepNow.current === step) keepAndReplan(replies, prompts, 404); }} />;
   }
   if (step.kind === 'preview') {
     // One plan throughout: its id names what is shown, its count of pictures says what is said about them.
     return <PreviewSheet planId={step.plan.planId!} pictures={step.plan.pictures ?? 0} onBack={(stale) => {
+      if (stepNow.current !== step) return;               // not the preview shown now
       setStep(step.back);
       if (stale) replan();
     }} />;
@@ -549,7 +556,7 @@ interface Held {
   prompts: string[];
 }
 
-function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForget }: {
+function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForget, onExpired }: {
   planId: string;
   onBack: () => void;
   onClose: () => void;
@@ -561,6 +568,8 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForge
   kept: ReadonlyMap<string, string>;
   /** The batches shown here are given up (放弃): their kept replies are let go of. */
   onForget: (prompts: string[]) => void;
+  /** The plan is gone (planned over elsewhere): the replies, by prompt, to be kept and checked again. */
+  onExpired: (replies: string[], prompts: string[]) => void;
 }) {
   const { api } = useEditor();
   const wb = useWorkbench();
@@ -575,6 +584,9 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForge
   const [leaving, setLeaving] = useState<null | { then: () => void }>(null);
   const reply = useRef<HTMLTextAreaElement>(null);
   const seq = useRef<number[]>([]);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  const now = useRef({ drafts: [] as string[], prompts: [] as string[] });
   /** The reply each batch was last sent to be checked with. */
   const asked = useRef<string[]>([]);
 
@@ -602,8 +614,12 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForge
         }
       })
       .catch((error) => {
-        wb.fail(error);
-        onBack();
+        if (!alive) return;
+        if (error instanceof ApiError && error.status === 404) onExpired([], []);
+        else {
+          wb.fail(error);
+          onBack();
+        }
       });
     return () => {
       alive = false;
@@ -623,7 +639,13 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForge
         .then((result) => {
           if (seq.current[i] === n) setChecks((c) => c.map((v, j) => (j === i ? { ...result, text } : v)));
         })
-        .catch((error) => wb.fail(error));
+        .catch((error) => {
+          if (!mounted.current) return;
+          // The plan was let go of (planned over elsewhere): the replies are kept and checked again
+          // against the plan made now, as when 使用全部译文 finds it gone.
+          if (error instanceof ApiError && error.status === 404) onExpired(now.current.drafts, now.current.prompts);
+          else wb.fail(error);
+        });
     },
     [planId, wb],
   );
@@ -637,6 +659,7 @@ function ExchangeSheet({ planId, onBack, onClose, onDone, sending, kept, onForge
     return () => clearTimeout(timer);
   }, [check, drafts]);
 
+  now.current = { drafts, prompts: info?.batches.map((b) => b.prompt) ?? [] };
   const pasted = drafts.filter((d) => d.trim()).length;
   // Pasted replies exist nowhere else: leaving the work asks about them like any other unsaved change.
   // They are used only through 使用全部译文 once every batch checks out, so there is no 重试保存.
@@ -811,13 +834,25 @@ function PreviewSheet({ planId, pictures, onBack }: { planId: string; pictures: 
   const shown = items?.reduce((n, item) => n + (item.pictures?.length ?? 0), 0) ?? 0;
   const withheld = items?.reduce((n, item) => n + (item.withheld ?? 0), 0) ?? 0;
   useEffect(() => {
+    // Left (返回) before it answered: the answer touches nothing, least of all what was opened since.
+    let alive = true;
     api<{ items: PreviewItem[] }>('GET', `/api/translate/plans/${planId}/preview`)
-      .then((r) => setItems(r.items))
+      .then((r) => alive && setItems(r.items))
       .catch((error) => {
-        // Changed since it was planned (another window): back to the settings, planned anew.
-        wb.fail(error);
-        onBack(error instanceof ApiError && error.status === 412);
+        if (!alive) return;
+        // Changed since it was planned (412), or the plan is gone (404, settings planned over and
+        // over in another window): back to the settings, planned anew.
+        const stale = error instanceof ApiError && (error.status === 412 || error.status === 404);
+        if (stale && (error as ApiError).status === 404) {
+          wb.say('翻译设置在别处变过，已按现在的设置重新整理，请再点「预览发送内容」。', 'warn', 10000);
+        } else {
+          wb.fail(error);
+        }
+        onBack(stale);
       });
+    return () => {
+      alive = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planId]);
   return (

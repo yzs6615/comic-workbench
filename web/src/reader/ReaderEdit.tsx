@@ -100,6 +100,8 @@ export function ReaderEdit({
       onClose();
       return true;
     }
+    // Saving and giving up exclude each other: once the words are on their way, 放弃 is gone.
+    setAsking(false);
     setSaving(true);
     try {
       const result = await api<{ saved: boolean; stamp: string; current: boolean; message: string }>('POST', '/api/reader/save', {
@@ -138,7 +140,8 @@ export function ReaderEdit({
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      void save();
+      // While 放弃修改？ is asked, the answer is one of its two buttons: the words are not sent.
+      if (!asking) void save();
     }
   };
 
@@ -160,7 +163,7 @@ export function ReaderEdit({
             <button type="button" className="btn btn-sm btn-quiet" onClick={() => { setAsking(false); translationRef.current?.focus(); }}>
               继续修改
             </button>
-            <button type="button" className="btn btn-sm" onClick={onClose}>放弃</button>
+            <button type="button" className="btn btn-sm" disabled={saving} onClick={() => { if (!saving) onClose(); }}>放弃</button>
           </span>
         ) : (
           <>

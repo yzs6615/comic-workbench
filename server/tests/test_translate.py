@@ -321,6 +321,49 @@ class TranslateTest(unittest.TestCase):
         self.ctx.core.run(check)
         self.assertEqual([s for s in self.server.seen if s[0] != "models"], [])
 
+    def test_a_lettering_only_plan_is_not_sent_once_the_chapter_notes_changed(self):
+        """K-04: 生成式嵌字 with every line translated (no text batch): the chapter summary changed
+        after the preview stops the send (412) and nothing reaches the image service; a run whose
+        prompt changed between the plan and the image is skipped, not sent."""
+        from generative_jobs import run_ink
+        ids = self.chapter((("Good morning.",),))
+
+        def translated():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            project.update_bubble(replace(bubble, translation="早上好。", translation_state="edited",
+                                          translation_language="zh-Hans"))
+            project.save_translation_metadata({**project.translation_metadata(), "chapter_summary": "Original A"})
+        self.ctx.core.run(translated)
+        form = dict(scope="chapter", tier="generative", channel="api", endpoint=self.endpoint, model="test-model",
+                    imageEndpoint=self.endpoint, imageModel="test-image")
+        plan = self.plan(**form)
+        self.assertEqual(plan["batches"], 0)
+        shown = self.ok("GET", f"/api/translate/plans/{plan['planId']}/preview")["items"]
+        self.assertTrue(any("Original A" in item["content"] for item in shown))
+
+        def summary(text):
+            project = self.ctx.host.session.project
+            project.save_translation_metadata({**project.translation_metadata(), "chapter_summary": text})
+        self.ctx.core.run(lambda: summary("Updated B"))
+        refused = self.api("POST", "/api/translate/start", json={"planId": plan["planId"], "key": SECRET,
+                                                                 "imageKey": SECRET, "remember": False})
+        self.assertEqual(refused.status_code, 412, refused.text)
+        self.assertFalse(self.ctx.translation.running())
+        self.assertEqual(self.server.seen, [])
+        self.assertNotEqual(self.plan(**form)["contents"], plan["contents"])
+
+        def changed_before_the_image():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][0])
+            text_plan = mock.Mock(targets={}, language="zh-Hans")
+            sent = []
+            result = run_ink(project, [bubble], text_plan, mock.Mock(model="m"), lambda *_: None,
+                             generate=lambda *a: sent.append(a), prompts={bubble.id: "the prompt previewed"})
+            self.assertEqual((result["skipped"], sent), (1, []))
+            self.assertIn("图像提示在确认后变了", result["errors"][0])
+        self.ctx.core.run(changed_before_the_image)
+
     def test_a_workbuddy_exchange_keeps_its_plan_while_another_window_plans(self):
         """J-08: replies checked against an exchange's plan still go after another window planned
         its settings many times over (one plan per typing pause)."""

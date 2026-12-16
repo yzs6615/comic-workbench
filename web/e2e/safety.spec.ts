@@ -877,20 +877,21 @@ test('定稿并指定语言 cannot be cancelled once pressed: it waits for the s
   expect((await detail()).bubbles[0].translation).toBe(`${one.translation}！`);
 });
 
-/** Holds the answer to the first 定稿 (op confirm) this page sends until released. */
-async function holdConfirm(page: Page) {
+/** Holds the answer to the first edit of this kind (``op``) this page sends until released. */
+async function holdOp(page: Page, op: string) {
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
   const state = { asked: 0 };
   await page.route('**/api/session/pages/*/edit', async (route) => {
     const body = route.request().postDataJSON() as { op: string };
-    if (body.op !== 'confirm' || ++state.asked > 1) return route.continue();
+    if (body.op !== op || ++state.asked > 1) return route.continue();
     const response = await route.fetch();
     await held;
     await route.fulfill({ response }).catch(() => undefined);
   });
   return { release: () => release(), state };
 }
+const holdConfirm = (page: Page) => holdOp(page, 'confirm');
 
 test('a refused 定稿 answering after another line was chosen leaves that line chosen: Ctrl+Enter acts on it', async ({ page }) => {
   await practice(page);
@@ -960,6 +961,7 @@ test('words typed into a line deleted in another window stay where they can be c
   await page.locator('#f-translation').fill('只在这里打的新译文');
   const kept = page.getByRole('complementary', { name: '没能写入的文字' });
   await expect(kept.locator('.lw-text')).toHaveText('只在这里打的新译文');
+  await expect(kept.locator('.lw-from')).toHaveText(`原第 1 页 · 对白 ${one.id}`);
   await page.waitForTimeout(8000);                             // long after any notice has gone
   await expect(kept.locator('.lw-text')).toHaveText('只在这里打的新译文');
   expect(await kept.locator('.lw-text').evaluate((el) => getComputedStyle(el).userSelect)).toBe('text');
@@ -970,6 +972,65 @@ test('words typed into a line deleted in another window stay where they can be c
   await kept.getByRole('button', { name: '确定放弃' }).click();
   await expect(kept).toHaveCount(0);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('cw-lost-words:')).length)).toBe(0);
+});
+
+test('two saves of a line deleted elsewhere keep its last words once, not twice', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  // The first save of line 1 is held up before it reaches the service.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    if (translationSave(route) && first) {
+      first = false;
+      await held;
+    }
+    await route.continue();
+  });
+  const field = page.locator('#f-translation');
+  await field.fill('版本一');
+  await page.waitForTimeout(700);                              // its save is out, and held
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'delete', ids: [one.id] });
+  await field.fill('版本二');
+  await page.waitForTimeout(700);
+  release();
+  const kept = page.getByRole('complementary', { name: '没能写入的文字' });
+  await expect(kept.locator('.lw-item')).toHaveCount(1);
+  await page.waitForTimeout(800);
+  await expect(kept.locator('.lw-item')).toHaveCount(1);
+  await expect(kept.locator('.lw-text')).toHaveText('版本二');
+  await page.unroute('**/api/session/pages/*/edit');
+  await kept.getByRole('button', { name: '放弃' }).click();
+  await kept.getByRole('button', { name: '确定放弃' }).click();
+});
+
+test('本页机器草稿全部定稿 answering after another line was chosen leaves it chosen: the hand-made line stays unconfirmed', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  // Line 1 rewritten by hand here (no longer a machine draft); line 2 stays one.
+  await page.locator('#f-translation').fill('手改过的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('手改过的译文');
+  expect((await detail()).bubbles[0].state).not.toBe('machine');
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  const hold = await holdOp(page, 'confirmPage');
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^校对/ }).click();
+  await page.getByRole('menu', { name: '校对' }).locator('[role^="menuitem"]').filter({ hasText: /^本页机器草稿全部定稿/ }).click();
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');   // written, answer held
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await page.locator('#f-translation').focus();
+  hold.release();
+  await page.waitForTimeout(600);
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  await expect(page.locator('#f-translation')).toBeFocused();
+  await page.keyboard.press('Control+Enter');
+  await page.waitForTimeout(600);
+  expect((await detail()).bubbles[0].state).not.toBe('confirmed');
+  await page.unroute('**/api/session/pages/*/edit');
 });
 
 for (const [width, height] of [[1280, 720], [1152, 720], [1024, 700]] as const) {

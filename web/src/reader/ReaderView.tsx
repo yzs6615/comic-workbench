@@ -119,7 +119,21 @@ export function ReaderView() {
   const [details, setDetails] = useState<Record<number, ReaderPageDetail & { stamp: string }>>({});
   const [hover, setHover] = useState<{ pageId: number; id: number } | null>(null);
   const [menu, setMenu] = useState<{ kind: MenuKind; rect: DOMRect; owner: HTMLElement | null } | null>(null);
-  const [editing, setEditing] = useState<EditTarget | null>(null);
+  const [editing, setEditingState] = useState<EditTarget | null>(null);
+  /** The edit sheet open now (closeEdit): set at once, so a late answer can tell it is not its own. */
+  const editingNow = useRef<EditTarget | null>(null);
+  const setEditing = (target: EditTarget | null) => {
+    editingNow.current = target;
+    setEditingState(target);
+  };
+  /** Counts the bookmark and read-mark requests of this window: an answer overtaken by a later
+   *  one (sent after it, answered before it) never puts back what that one replaced. */
+  const markSent = useRef(0);
+  const markShown = useRef(0);
+  const readSent = useRef(0);
+  const readShown = useRef(0);
+  /** A chapter change on its way: another asked meanwhile (Ctrl+→ pressed twice) is let go of. */
+  const switching = useRef(false);
   const [loading, setLoading] = useState(true);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -265,6 +279,7 @@ export function ReaderView() {
 
   const load = useCallback(
     async (call: () => Promise<ReaderData>, edge?: 'first' | 'last') => {
+      const from = readingRef.current;
       await saveNow();
       setLoading(true);
       generation.current += 1; // what was asked of the chapter being left is dropped on arrival
@@ -299,7 +314,9 @@ export function ReaderView() {
         // Left meanwhile: nothing here to tell (an open overtaken by one in another window, say).
         if (gone.current) return;
         fail(error);
-        if (error instanceof ApiError && error.status === 404) wbRef.current.closeReader();
+        // Refused for an opening no longer this window's own (another chapter was opened here since):
+        // the chapter shown now stays.
+        if (error instanceof ApiError && error.status === 404 && readingRef.current === from) wbRef.current.closeReader();
       } finally {
         setLoading(false);
       }
@@ -340,8 +357,15 @@ export function ReaderView() {
     [],
   );
 
-  const openChapter = (chapterId: number, edge?: 'first' | 'last') =>
-    load(() => api<ReaderData>('POST', '/api/reader/go', { chapterId }, { reading: readingRef.current }), edge);
+  const openChapter = async (chapterId: number, edge?: 'first' | 'last') => {
+    if (switching.current) return;
+    switching.current = true;
+    try {
+      await load(() => api<ReaderData>('POST', '/api/reader/go', { chapterId }, { reading: readingRef.current }), edge);
+    } finally {
+      switching.current = false;
+    }
+  };
 
   const chapterAt = data?.chapter ? data.chapters.findIndex((c) => c.id === data.chapter!.id) : -1;
   const changeChapter = (delta: number) => {
@@ -664,8 +688,12 @@ export function ReaderView() {
   const setRead = async (isRead: boolean) => {
     if (!data?.chapter) return;
     const id = data.chapter.id;
+    const mine = ++readSent.current;
     try {
       await api('PUT', `/api/shelf/chapters/${id}/read`, { isRead });
+      // Overtaken by a later mark already shown (read, then unread again): that one stands.
+      if (mine < readShown.current) return;
+      readShown.current = mine;
       // Written to the chapter it was marked in: one opened since keeps its own state.
       setData((d) => d && {
         ...d,
@@ -683,6 +711,7 @@ export function ReaderView() {
     const [i, offset] = positionOf(layout, el.scrollTop);
     try {
       const reading = readingRef.current;
+      const mine = ++markSent.current;
       const result = await api<{ message: string; bookmarks: ReaderBookmark[] }>('POST', '/api/reader/bookmarks', {
         pageId: pages[i].id,
         offset,
@@ -692,7 +721,11 @@ export function ReaderView() {
         wb.say('书签已加在刚才那一章。');
         return;
       }
-      setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      // The list as a later request left it is newer than this one's: kept.
+      if (mine > markShown.current) {
+        markShown.current = mine;
+        setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      }
       wb.say(result.message);
     } catch (error) {
       fail(error);
@@ -703,9 +736,13 @@ export function ReaderView() {
   const removeBookmark = async (mark: ReaderBookmark) => {
     try {
       const reading = readingRef.current;
+      const mine = ++markSent.current;
       const result = await api<{ bookmarks: ReaderBookmark[] }>('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, { reading });
       if (readingRef.current !== reading) return;
-      setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      if (mine > markShown.current) {
+        markShown.current = mine;
+        setData((d) => d && { ...d, bookmarks: result.bookmarks });
+      }
       wb.say(`已移出书签：${mark.label}`);
     } catch (error) {
       fail(error);
@@ -740,8 +777,19 @@ export function ReaderView() {
     await wb.openProject(chapter.path);
   };
 
-  const onSaved = (result: { stamp: string; current: boolean; message: string }, pageId: number) => {
+  /** A line's edit sheet closes only itself: a late answer from one closed before (放弃, say) never
+   *  closes the sheet opened since for another line, with its unsaved words. */
+  const closeEdit = (target: EditTarget) => {
+    if (editingNow.current !== target) return false;
+    editingNow.current = null;
     setEditing(null);
+    requestAnimationFrame(focusArea);
+    return true;
+  };
+
+  const onSaved = (result: { stamp: string; current: boolean; message: string }, target: EditTarget) => {
+    const pageId = target.pageId;
+    const own = closeEdit(target);
     setData((d) => d && { ...d, pages: d.pages.map((p) => (p.id === pageId ? { ...p, stamp: result.stamp } : p)) });
     setDetails((all) => {
       const next = { ...all };
@@ -749,8 +797,7 @@ export function ReaderView() {
       return next;
     });
     if (result.current) void wb.refreshSession();
-    wb.say(result.message);
-    requestAnimationFrame(focusArea);
+    if (own) wb.say(result.message);
   };
 
   // -- what the bars say (ReaderDialog._position_changed)
@@ -1076,12 +1123,10 @@ export function ReaderView() {
 
       {editing && (
         <ReaderEdit
+          key={`${editing.reading}:${editing.pageId}:${editing.bubbleId}`}
           target={editing}
-          onClose={() => {
-            setEditing(null);
-            requestAnimationFrame(focusArea);
-          }}
-          onSaved={(result) => onSaved(result, editing.pageId)}
+          onClose={() => void closeEdit(editing)}
+          onSaved={(result) => onSaved(result, editing)}
         />
       )}
     </div>
