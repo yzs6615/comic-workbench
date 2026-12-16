@@ -289,7 +289,12 @@ export function ExportSheet() {
   };
 
   const groups = plan ? [...new Set(plan.formats.map((f) => f.group))] : [];
-  const destination = format?.target ?? plan?.folder ?? '';
+  // Once exported, where it really went (PNG pages go to a folder of their own when the chosen one
+  // already holds files of the same names): that is what 复制路径 copies and 打开文件夹 opens.
+  const result = run.state === 'done' ? run.result ?? null : null;
+  const destination = result
+    ? (format?.perPage || result.files.length !== 1 ? result.folder : result.files[0])
+    : format?.target ?? plan?.folder ?? '';
 
   return (
     <Sheet
@@ -371,7 +376,7 @@ export function ExportSheet() {
               </select>
             )}
             <div className="ex-dest">
-              <span className="field-label">保存到</span>
+              <span className="field-label">{result ? '已保存到' : '保存到'}</span>
               <MiddlePath path={destination} />
               <CopyMorph text={destination} label="复制路径" className="btn-sm btn-quiet" />
               <button type="button" className="btn btn-sm btn-quiet" disabled={loading} onClick={() => void changeFolder()}>

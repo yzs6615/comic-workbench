@@ -602,6 +602,7 @@
 /* ------------------------------------------------------------------ sheets, toasts, overlays */
 
 /* Leaving under way: the work being left takes no click (below every sheet, the leave question included). */
+.inert-wrap { display: contents; }
 .leave-hold {
   position: fixed;
   inset: 0;

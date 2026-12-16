@@ -89,7 +89,7 @@ export default function App() {
   const openSettings = () => {
     if (wb.settings) return;
     if (sheetOpen) nudgeSheet();
-    else if (!wb.busy && !wb.pending) {
+    else if (!wb.busy && !wb.pending && !wb.leaving) {
       wb.setPaletteOpen(false);
       leaveReview(() => wb.setSettings('look'));
     }
@@ -107,7 +107,7 @@ export default function App() {
     'Ctrl+,': openSettings,
     'Ctrl+K': () => {
       if (sheetOpen) nudgeSheet();
-      else if (!wb.busy && !wb.pending && !wb.reviewing) wb.setPaletteOpen(!wb.paletteOpen);
+      else if (!wb.busy && !wb.pending && !wb.reviewing && !wb.leaving) wb.setPaletteOpen(!wb.paletteOpen);
     },
   });
   useHotkeys(
@@ -230,6 +230,9 @@ export default function App() {
 
   return (
     <div className="app">
+      {/* Leaving under way (store.hold): the work being left takes no click, key or focus — the
+          window, its title bar, the rail, the page, the status bar. The question about it stays. */}
+      <div className="inert-wrap" inert={wb.leaving}>
       <TitleBar
         context={context}
         theme={wb.prefs.theme}
@@ -280,7 +283,9 @@ export default function App() {
           ) : reading ? (
             <ReaderView />
           ) : session ? (
-            <EditorView key={session.path} />
+            // One editor per opening: the same chapter opened again (another window closed it, say)
+            // starts afresh with its new opening, which every save names.
+            <EditorView key={`${session.path}#${session.openId}`} />
           ) : (
             <HomeView />
           )}
@@ -373,6 +378,7 @@ export default function App() {
         <span className="sb-rule" />
         <span className="sb-item num">v{wb.boot?.version ?? ''}</span>
       </StatusBar>
+      </div>
 
       {wb.dragging && !modal && <DropOverlay />}
       {wb.paletteOpen && <CommandPalette />}

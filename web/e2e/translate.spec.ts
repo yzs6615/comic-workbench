@@ -794,3 +794,116 @@ test('an answer to 停止 arriving after the run has ended does not bring it bac
 async function quickReady() {
   await api('PUT', '/api/translate/settings', { language: 'zh-Hans', channel: 'api', endpoint, model: 'stand-in' });
 }
+
+test('重译这句 with its words still being saved goes to its own line; a line chosen meanwhile stays chosen', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const [one, two] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('source' in body.fields) || ++asked.n > 1) return route.continue();
+    await held;
+    await route.continue().catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('#f-source').fill(`${one.source}。`);
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  release();
+  await expect.poll(() => model.seen.length).toBe(sent + 1);
+  expect(model.seen.at(-1)).toEqual([one.id]);
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(two.id));
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe(`新译文 ${one.id}`);
+  expect((await detail()).bubbles[1].translation).toBe(two.translation);
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('an answer to 开始 arriving after a later run has ended does not bring the earlier one back', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const pageId = (await detail()).page.id;
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/start', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  const idle = async () => !(await api<{ running: boolean }>('GET', '/api/translate')).running;
+  await expect.poll(idle, { timeout: 10_000 }).toBe(true);
+  // Another window translates the chapter, start to end.
+  const plan = await api<{ planId: string }>('POST', '/api/translate/plan', {
+    pageId, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'api', redo: true, endpoint, model: 'stand-in',
+  });
+  await api('POST', '/api/translate/start', { planId: plan.planId });
+  await expect.poll(idle, { timeout: 10_000 }).toBe(true);
+  await page.waitForTimeout(400);
+  release();
+  await page.waitForTimeout(800);
+  await expect(page.getByRole('status', { name: '翻译进度' })).toHaveCount(0);
+  await expect(page.locator('.statusbar .sb-stop')).toHaveCount(0);
+  await page.unroute('**/api/translate/start');
+});
+
+test('a second 重译这句 while the first is on its way is refused, never sent with the first one\'s plan', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const [one, two] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/plan', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  const again = page.locator('.line-actions').getByRole('button', { name: /^(重译|翻译)这句$/ });
+  await again.click();
+  await expect.poll(() => asked.n).toBe(1);
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  await again.click();
+  await expect(page.locator('.sb-message')).toContainText('上一次翻译还在发送');
+  release();
+  await expect.poll(() => model.seen.length).toBe(sent + 1);
+  expect(model.seen.at(-1)).toEqual([one.id]);
+  await page.waitForTimeout(800);
+  expect(model.seen.length).toBe(sent + 1);
+  expect((await detail()).bubbles[1].translation).toBe(two.translation);
+  await page.unroute('**/api/translate/plan');
+});
+
+test('重译这句 whose plan could not be asked for gives the editor back: 翻译整章 opens again', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  const asked = { n: 0 };
+  await page.route('**/api/translate/plan', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    await route.abort('failed');
+  });
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await page.waitForTimeout(400);
+  await expect(page.getByRole('dialog', { name: '翻译这句' })).toHaveCount(0);
+  await page.keyboard.press('Control+t');
+  const chapter = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(chapter).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(chapter).toHaveCount(0);
+  await page.unroute('**/api/translate/plan');
+});

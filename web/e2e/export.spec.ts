@@ -500,3 +500,27 @@ test('an export waits for the typed change to be saved, and stops at one changed
   await page.locator('.conflict-note').getByRole('button', { name: '改用这一版' }).click();
   await expect(field).toHaveValue('OTHER NEW');
 });
+
+test('pages exported beside a page changed by hand go to a folder of their own: that is the one shown and opened', async ({ page }) => {
+  const { folder } = await practice(page, 'light');
+  const opened = await catchReveal(page);
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Shift+E');
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  // The exported page is touched up by hand: the next export leaves it alone.
+  const [png] = readdirSync(folder).filter((n) => n.endsWith('.png'));
+  writeFileSync(path.join(folder, png), Buffer.concat([readFileSync(path.join(folder, png)), Buffer.from('touched up')]));
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Shift+E');
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  const fresh = path.join(folder, '最新 PNG');
+  expect(readdirSync(fresh).filter((n) => n.endsWith('.png'))).toHaveLength(1);
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', fresh);
+  await sheet.getByRole('button', { name: '打开文件夹' }).click();
+  expect(opened.at(-1)).toBe(fresh);
+  await page.unroute('**/api/reveal');
+  await page.keyboard.press('Escape');
+});

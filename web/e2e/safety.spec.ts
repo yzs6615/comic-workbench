@@ -1173,3 +1173,107 @@ test('F1 guide keeps Tab inside itself and gives focus back when closed', async 
   await expect(guide).toBeHidden();
   await expect(page.locator('.cv')).toBeFocused();
 });
+
+/** 关闭当前工程 from the palette, its answer held: the close is under way. */
+async function closingHeld(page: Page) {
+  const hold = await holdReply(page, '**/api/session/close');
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('关闭当前工程');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await expect(page.locator('.leave-hold')).toHaveCount(1);
+  return hold;
+}
+
+test('while the chapter is being closed Ctrl+K opens nothing, and no command opens a sheet', async ({ page }) => {
+  await practice(page);
+  const hold = await closingHeld(page);
+  await page.keyboard.press('Control+k');
+  await page.waitForTimeout(250);
+  await expect(page.getByRole('dialog', { name: '命令面板' })).toHaveCount(0);
+  await page.keyboard.press('Control+,');
+  // A command on its way to the editor (as the palette sends one) opens no sheet either.
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('cw:editor', { detail: 'notes' })));
+  await page.waitForTimeout(300);
+  await expect(page.locator('.sheet:not(.busy)')).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: '章节资料与人物关系' })).toHaveCount(0);
+  await expect(page.locator('.st-head')).toHaveCount(0);
+  hold.release();
+  await expect(page.locator('.home')).toBeVisible();
+  await expect(page.locator('.leave-hold')).toHaveCount(0);
+  await page.unroute('**/api/session/close');
+});
+
+test('while the chapter is being closed the keyboard cannot reach it: no line chosen, nothing made final', async ({ page }) => {
+  await practice(page);
+  const [one] = (await detail()).bubbles;
+  const edits: string[] = [];
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && /\/api\/session\/pages\/\d+\/edit$/.test(request.url())) edits.push(request.url());
+  });
+  const hold = await closingHeld(page);
+  const inWork = () => page.evaluate(() => !!document.activeElement?.closest('.titlebar, .app-body, .statusbar'));
+  for (let n = 0; n < 6; n += 1) {
+    await page.keyboard.press('Tab');
+    expect(await inWork()).toBe(false);
+  }
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Control+Enter');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(300);
+  await expect(page.locator('.insp-list .ln[aria-selected="true"]')).toHaveAttribute('data-id', String(one.id));
+  expect(edits).toEqual([]);
+  hold.release();
+  await expect(page.locator('.home')).toBeVisible();
+  await page.unroute('**/api/session/close');
+});
+
+test('the same chapter opened again from the palette is edited in its new opening', async ({ page }) => {
+  await api('POST', '/api/projects/practice');
+  const file = (await session()).path;
+  const stem = path.basename(file, '.comicproj');
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  const openFromPalette = async () => {
+    await page.keyboard.press('Control+k');
+    const palette = page.getByRole('dialog', { name: '命令面板' });
+    await palette.getByRole('combobox').fill(stem);
+    await palette.getByRole('option').filter({ has: page.locator('.truncate', { hasText: new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) }).first().click();
+    await expect(palette).toHaveCount(0);
+    await page.locator('.cv-page').waitFor();
+  };
+  await openFromPalette();
+  const first = (await api<{ session: { openId: string } }>('GET', '/api/session/state')).session.openId;
+  await api('POST', '/api/session/close');                       // another window closes it
+  await openFromPalette();                                       // and it is opened again from here
+  await expect.poll(async () => (await api<{ session: { openId: string } }>('GET', '/api/session/state')).session.openId)
+    .not.toBe(first);
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').fill('重新打开后改的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('重新打开后改的译文');
+  await expect(page.locator('.toast').filter({ hasText: '工程已经切换' })).toHaveCount(0);
+});
+
+test('large text switched twice while the first change is on its way: the last choice is the one kept', async ({ page }) => {
+  await api('PUT', '/api/prefs', { largeText: false });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/prefs', async (route) => {
+    if (route.request().method() !== 'PUT') return route.continue();
+    if (++asked.n === 1) await held;
+    await route.continue().catch(() => undefined);
+  });
+  await page.keyboard.press('Control+Shift+L');
+  await expect.poll(() => asked.n).toBe(1);
+  await page.keyboard.press('Control+Shift+L');
+  await page.waitForTimeout(300);
+  release();
+  await expect.poll(() => asked.n).toBe(2);
+  await page.waitForTimeout(500);
+  expect((await api<{ prefs: { largeText: boolean } }>('GET', '/api/bootstrap')).prefs.largeText).toBe(false);
+  await page.unroute('**/api/prefs');
+});

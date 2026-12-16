@@ -431,7 +431,7 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             disabled={human || !draft.source.trim() || wb.translate.running}
             title={human ? '人工写的或已定稿的译文不会被重译；要重译请先清空译文。'
               : draft.source.trim() ? '沿用上次的翻译方式。已配置 API 时会直接发送这句及相关上下文，服务商可能收费。' : '这句还没有原文'}
-            onClick={() => void flush().then(() => ed.retranslateSelected(bubble.id))}
+            onClick={() => void flush().then(() => ed.retranslateSelected(bubble.id, true))}
           >
             {hasText ? '重译这句' : '翻译这句'}
           </button>

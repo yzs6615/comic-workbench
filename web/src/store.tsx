@@ -1,5 +1,6 @@
 // App state and actions. Every action goes through server/app.py; nothing is simulated here.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { api, ApiError, waitJob } from './lib/api';
 import { describeUnsaved, discardAll, focusUnsaved, hasUnsaved, settle } from './lib/pending';
 import { closeAsked, inShell, previewChrome, shell, shellReady, windowState } from './lib/shell';
@@ -119,6 +120,8 @@ function useWorkbenchState() {
   const hold = useCallback(() => {
     holds.current += 1;
     setLeavingNow(true);
+    // Nothing new is opened from here on (a command could open a sheet with a draft of its own).
+    setPaletteOpen(false);
     // The editor's field being typed in lets go (and saves at once), so no key reaches it meanwhile.
     // A sheet keeps its cursor: it is above the hold, with its own draft (and the question about it).
     const active = document.activeElement;
@@ -129,7 +132,9 @@ function useWorkbenchState() {
       if (released) return;
       released = true;
       holds.current -= 1;
-      if (!holds.current) setLeavingNow(false);
+      // At once (not on the next render): 继续修改 puts the cursor back in a field the hold had
+      // made inert and read-only.
+      if (!holds.current) flushSync(() => setLeavingNow(false));
     };
   }, []);
   /** ``work`` (a way of leaving) runs with the editor held still from its first step to its last. */
@@ -224,12 +229,18 @@ function useWorkbenchState() {
   // -- preferences
 
   const prefsRequest = useRef(0);
+  // Written one at a time, in the order chosen: a change held up on its way never lands after a
+  // later one (the last choice is the one kept, here and after a reload).
+  const prefsWriting = useRef<Promise<unknown>>(Promise.resolve());
   const savePrefs = useCallback(
     async (patch: Partial<Prefs>) => {
       setPrefs((p) => ({ ...p, ...patch }));
       const request = ++prefsRequest.current;
       try {
-        const saved = await api<Prefs>('PUT', '/api/prefs', patch);
+        const write = () => api<Prefs>('PUT', '/api/prefs', patch);
+        const run = prefsWriting.current.then(write, write);
+        prefsWriting.current = run.catch(() => undefined);
+        const saved = await run;
         // A quicker second toggle wins: an older reply never flips the switch back.
         if (request === prefsRequest.current) setPrefs(saved);
       } catch (error) {
@@ -474,12 +485,17 @@ function useWorkbenchState() {
     try {
       // Names the opening it closes: a late close never closes a chapter opened after it.
       await api('POST', '/api/session/close', undefined, { open: session?.openId });
-      setSession(null);
     } catch (error) {
       fail(error);
+      await goHome();
+      return;
     }
-    await goHome();
-  }), [fail, goHome, held, session?.openId, settleEdits]);
+    // Closed: home at once. Everything was settled before the close and nothing could be typed or
+    // opened since (held), so there is nothing left to ask about — and nowhere left to save it.
+    setSession(null);
+    setView('home');
+    void refreshHome();
+  }), [fail, goHome, held, refreshHome, session?.openId, settleEdits]);
 
   /** The window's × and the system's close (Alt+F4): the last change is saved before it goes. */
   const closeWindow = useCallback(held(async () => {

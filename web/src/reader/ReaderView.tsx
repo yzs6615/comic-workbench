@@ -137,6 +137,9 @@ export function ReaderView() {
   /** A chapter on its way (from the first step of its loading to the last): the chapter still shown
    *  is not turned or corrected meanwhile — it is being left, and a correction could no longer be saved. */
   const changing = useRef(false);
+  /** Bookmarks and read marks, one at a time in the order made (inTurn); how many are not done. */
+  const marking = useRef<Promise<unknown>>(Promise.resolve());
+  const marksOut = useRef(0);
   const [loading, setLoading] = useState(true);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -269,6 +272,9 @@ export function ReaderView() {
 
   /** ReadingArea.go_to (with the mode it is read in). */
   const goTo = useCallback((page: number, offset = 0, nextMode: ReadingMode = live.current.mode) => {
+    // Every way of turning (keys, the page picker, a bookmark, the mode): not while the chapter is
+    // being left for another — the place could no longer be kept.
+    if (changing.current) return;
     const count = live.current.pages.length;
     if (!count) return;
     const i = Math.min(Math.max(0, page), count - 1);
@@ -286,6 +292,8 @@ export function ReaderView() {
       changing.current = true;
       try {
         await saveNow();
+        // A bookmark or read mark made here is sent (and answered) for this chapter first.
+        await marking.current;
       } catch (error) {
         changing.current = false;
         throw error;
@@ -703,13 +711,21 @@ export function ReaderView() {
   };
 
   // Marks and bookmarks go out one at a time, in the order they were made: a request held up on
-  // its way never lands after a later one (the last one made is the one the chapter keeps).
-  const marking = useRef<Promise<unknown>>(Promise.resolve());
+  // its way never lands after a later one (the last one made is the one the chapter keeps). Leaving
+  // the reader, or this chapter for another, waits for them: none is sent for a chapter left.
   const inTurn = <T,>(work: () => Promise<T>): Promise<T> => {
-    const run = marking.current.then(work, work);
+    marksOut.current += 1;
+    const run = marking.current.then(work, work).finally(() => {
+      marksOut.current -= 1;
+    });
     marking.current = run.catch(() => undefined);
     return run;
   };
+  useEffect(() => registerPending({
+    flush: () => marking.current.then(() => true),
+    dirty: () => marksOut.current > 0,
+    describe: () => '书签或已读标记还在保存。',
+  }), []);
 
   const setRead = async (isRead: boolean) => {
     if (!data?.chapter) return;

@@ -13,7 +13,7 @@ import { PlanPicker } from '../components/PlanPicker';
 import { ApiError } from '../lib/api';
 import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
-import type { Channel, TierKey, TranslatePlan, TranslateRun, TranslateScope, TranslateSettings } from '../lib/types';
+import { afterStart, type Channel, type TierKey, type TranslatePlan, type TranslateRun, type TranslateScope, type TranslateSettings } from '../lib/types';
 import { useWorkbench } from '../store';
 import { useEditor } from './EditorContext';
 import { ModelService } from './ModelService';
@@ -188,7 +188,12 @@ export function TranslateFlow() {
             setPlanFor(key);
           }
         })
-        .catch((error) => seq === planSeq.current && wb.fail(error));
+        .catch((error) => {
+          if (seq !== planSeq.current) return;
+          wb.fail(error);
+          // 重译这句 had nothing to show yet: the editor is the user's again (keys, menus, 翻译).
+          if (!visibleNow.current) close();
+        });
     }, plan ? 160 : 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -203,8 +208,9 @@ export function TranslateFlow() {
         const state = await api<import('../lib/types').TranslateState>('POST', '/api/translate/start', {
           planId: current.planId, key: form.key, imageKey: form.imageKey, remember: form.remember, replies,
         });
-        // Its first progress event may have arrived before this reply: keep the newer one.
-        wb.setTranslate((prev) => (prev.token === state.token ? prev : state));
+        // Its first progress event may have arrived before this reply, or the run (and a later one)
+        // may have ended before it: what was heard since stands.
+        wb.setTranslate((prev) => afterStart(prev, state));
         if (replies && state.token !== undefined) setHeld({ token: state.token, replies, prompts: prompts ?? [] });
         draft = null;
         sendingNow.current = false;

@@ -105,6 +105,8 @@ function useEditorState() {
     scope: TranslateScope; quick: boolean; stamp: number; ids?: number[]; language?: string;
     pageId: number | null; selectedId: number | null;
   } | null>(null);
+  const translatingNow = useRef(translating);
+  translatingNow.current = translating;
   const [historyOpen, setHistoryOpen] = useState(false);
   // 整章校对: the scanned chapter, and the line to open on (else the first of 优先处理).
   const [review, setReview] = useState<{ data: ReviewData; start: number | null; stamp: number } | null>(null);
@@ -1244,7 +1246,8 @@ function useEditorState() {
 
   /** translate_dialog / open_translation: the sheet decides; quick sends at once when settings are complete. */
   const openTranslation = useCallback(
-    (scope: TranslateScope = 'chapter', quick = false, roles?: { ids: number[]; language: string }) => {
+    (scope: TranslateScope = 'chapter', quick = false, roles?: { ids: number[]; language: string },
+      target?: { pageId: number | null; selectedId: number | null }) => {
       if (live.current.pageId === null) {
         say('请先导入漫画，并填写或识别原文。');
         return;
@@ -1257,11 +1260,17 @@ function useEditorState() {
         say('正在找对白，完成或停止后再翻译。');
         return;
       }
+      // 重译这句 still on its way (its settings, its plan, its start): the next one waits for it,
+      // never taking over its plan.
+      if (translatingNow.current) {
+        say('上一次翻译还在发送，请稍候再试。');
+        return;
+      }
       setMenu(null);
-      // The page and line chosen now are what it is for: 重译这句 never goes to a line chosen while
-      // its settings are fetched.
-      setTranslating({ scope, quick, stamp: Date.now(), pageId: live.current.pageId,
-        selectedId: live.current.selectedId, ...(roles ?? {}) });
+      // The page and line it is for (as asked, or chosen now): 重译这句 never goes to a line chosen
+      // while its settings are fetched.
+      setTranslating({ scope, quick, stamp: Date.now(), pageId: target ? target.pageId : live.current.pageId,
+        selectedId: target ? target.selectedId : live.current.selectedId, ...(roles ?? {}) });
     },
     [say, wb.scan.running, wb.translate.running],
   );
@@ -1396,8 +1405,10 @@ function useEditorState() {
   }, []);
 
   /** retranslate_selected: one line, with the desktop window's two refusals. */
+  /** ``kept``: asked from the line's own panel once its words were saved — the line chosen since
+   *  then (if another) stays chosen; the translation still goes to the line it was asked for. */
   const retranslateSelected = useCallback(
-    (id = live.current.selectedId) => {
+    (id = live.current.selectedId, kept = false) => {
       const region = live.current.detail?.bubbles.find((b) => b.id === id);
       if (!region) return;
       if (!region.source.trim()) {
@@ -1408,8 +1419,10 @@ function useEditorState() {
         say('这句是人工写的或已定稿的译文，不会被重译；要重译请先清空译文。');
         return;
       }
-      setSelectedId(region.id);
-      openTranslation('selected', true);
+      // The line it was asked for, even if another was chosen while its words were being saved;
+      // that choice stays.
+      if (!kept || live.current.selectedId === null) setSelectedId(region.id);
+      openTranslation('selected', true, undefined, { pageId: live.current.pageId, selectedId: region.id });
     },
     [openTranslation, say],
   );

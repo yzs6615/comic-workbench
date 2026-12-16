@@ -213,9 +213,13 @@ function Editor() {
     };
   }, [modal, setPeek]);
 
-  // Commands from the palette (Ctrl+K), which lives outside the editor.
+  // Commands from the palette (Ctrl+K), which lives outside the editor. None while the chapter is
+  // being left: a sheet opened now would hold a draft the leaving could not wait for.
+  const leavingNow = useRef(wb.leaving);
+  leavingNow.current = wb.leaving;
   useEffect(() => {
     const onCommand = (event: Event) => {
+      if (leavingNow.current) return;
       const command = (event as CustomEvent<string>).detail;
       if (command === 'translate') ed.openTranslation('chapter');
       else if (command === 'retranslate') ed.retranslateSelected();

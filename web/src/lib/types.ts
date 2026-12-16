@@ -710,6 +710,13 @@ export interface PageOcrFound { pageId: number; version: number; candidates: Ocr
 
 /** The answer to 停止 (a picture of the run as it was then) never brings back a run that has ended
  *  since, nor replaces a newer run's state: what was taken in after it stands. */
+/** The answer to 开始 (the run as it was when it began): what has been heard of this run since, or
+ *  of a later one (another window's, say, already ended), is newer and stands. */
+export function afterStart(prev: TranslateState, reply: TranslateState): TranslateState {
+  if (prev.token !== undefined && reply.token !== undefined && reply.token <= prev.token) return prev;
+  return reply;
+}
+
 export function afterStop(prev: TranslateState, reply: TranslateState): TranslateState {
   if (prev.token !== undefined && reply.token !== undefined) {
     if (reply.token < prev.token) return prev;
