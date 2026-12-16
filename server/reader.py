@@ -66,7 +66,7 @@ def _stamp(project, page_id) -> str:
     return hashlib.sha1(repr(parts).encode("utf-8")).hexdigest()[:16]
 
 
-REPLACED = "本章的工程文件已在别处被换成另一份，这句没有保存。请回到书架重新打开本章，再改这一句。"
+REPLACED = "本章的工程文件在阅读时变了（被换成另一份，或有页面换了处理版本），这句没有保存。请回到书架重新打开本章，再改这一句。"
 
 
 def _file_identity(path) -> tuple:
@@ -95,8 +95,8 @@ class Reader:
         self.project: Project | None = None
         # The opened file's identity (_file_identity): part of every cache key below.
         self._file: tuple = ()
-        # Every page's imported picture as the chapter was opened (Project.picture_marks): a save
-        # checks the file it writes is still that project.
+        # Every page's pictures as the chapter was opened (Project.picture_marks): a save checks the
+        # file it writes is still that project, its pages showing the versions shown here.
         self._pictures: dict[int, tuple] = {}
         self._pages: OrderedDict = OrderedDict()   # (path, page id, stamp) → encoded translated page
         self._sources: OrderedDict = OrderedDict()  # (path, page id, version) → QImage
@@ -456,8 +456,9 @@ class Reader:
             with writer.transaction():
                 # The file at the path is the one that was opened: another project copied over it in
                 # place (Windows refuses renaming an open file, not overwriting it) keeps the old pages
-                # on screen here, while the words would go into the other one. Imported pictures never
-                # change, so any page of the chapter tells: pages deleted since are no sign of it.
+                # on screen here, while the words would go into the other one. Any page of the chapter
+                # tells, by its imported picture or the version it shows; pages deleted since do not.
+                # A version chosen elsewhere since (the editor) is refused, too: reopened, it is shown.
                 now = writer.picture_marks()
                 kept = [p for p in self._pictures if p in now]
                 if not kept or any(now[p] != self._pictures[p] for p in kept):

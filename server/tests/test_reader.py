@@ -300,16 +300,47 @@ class ReaderTest(unittest.TestCase):
         # The page being corrected is the same picture with the same lines; the next page is not.
         self.copied_over_is_refused("被另一版覆盖的章", colors=("#FFFFFF", "#2040C0"))
 
-    def copied_over_is_refused(self, name, colors):
+    def test_a_page_version_chosen_elsewhere_while_reading_asks_for_the_chapter_again(self):
+        # The editor choosing another version of a page is told from a file put in place no more
+        # than by its pictures: the line is not saved, and saves again once the chapter is reopened.
+        book, (path,) = self.book("阅读中换版本")
+        opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
+        page = opened["pages"][0]
+        bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
+        edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+
+        def clean():
+            with closing(Project.open(path)) as project:
+                project.add_version(project.pages()[1].id, png(color="#2040C0"))
+        self.ctx.core.run(clean)
+        self.refused("POST", "/api/reader/save", 400, "处理版本", json={
+            "pageId": page["id"], "bubbleId": bubble, "base": edit["base"], "fields": {"translation": "换版本时改的"}})
+        self.ctx.core.run(self.ctx.reader.close)
+        self.ok("POST", "/api/reader/open", json={"bookId": book})
+        edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        saved = self.ok("POST", "/api/reader/save", json={
+            "pageId": page["id"], "bubbleId": bubble, "base": edit["base"], "fields": {"translation": "重开后改的"}})
+        self.assertTrue(saved["saved"])
+
+    def test_another_version_of_the_same_import_copied_over_is_refused_too(self):
+        # Every imported picture the same: the other version shows a cleaned picture on page 2.
+        self.copied_over_is_refused("被同源版本覆盖的章", colors=("#FFFFFF", "#FFFFFF"), cleaned=1)
+
+    def copied_over_is_refused(self, name, colors, cleaned=None):
         book, (path,) = self.book(name)
         other = self.chapter(f"{name}的另一份", colors=colors)      # same page numbers, versions and lines
+        if cleaned is not None:
+            def clean():
+                with closing(Project.open(other)) as project:
+                    project.add_version(project.pages()[cleaned].id, png(color="#2040C0"))
+            self.ctx.core.run(clean)
         opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
         page = opened["pages"][0]
         bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
         edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
         # Renaming the open file away is refused on Windows; copying over it in place is not.
         shutil.copyfile(other, path)
-        self.refused("POST", "/api/reader/save", 400, "换成另一份", json={
+        self.refused("POST", "/api/reader/save", 400, "被换成另一份", json={
             "pageId": page["id"], "bubbleId": bubble, "base": edit["base"], "fields": {"translation": "只给红色这份的译文"}})
         self.ctx.core.run(self.ctx.reader.close)
 

@@ -1659,10 +1659,14 @@ class Project:
         return row["image"]
 
     def picture_marks(self) -> dict[int, tuple]:
-        """Each page's imported picture (never changed once imported), told apart cheaply: its
-        length and its first and last 4 KiB. Tells this project's file from another put in its place."""
-        return {row[0]: tuple(row[1:]) for row in self._connection.execute(
-            "SELECT id, length(image), substr(image, 1, 4096), substr(image, -4096) FROM pages")}
+        """Each page's pictures, told apart cheaply (length, first and last 4 KiB): the imported one,
+        never changed once imported, and the version shown now. Tells this project's file from
+        another put in its place, even another version of the same import; choosing another
+        version of a page tells, too."""
+        return {row[0]: tuple(row[1:]) for row in self._connection.execute("""
+            SELECT p.id, length(p.image), substr(p.image, 1, 4096), substr(p.image, -4096), p.active_version,
+                   length(v.image), substr(v.image, 1, 4096), substr(v.image, -4096)
+            FROM pages p LEFT JOIN page_versions v ON v.id=p.active_version AND v.page_id=p.id""")}
 
     def bubbles(self, page_id: int) -> list[Bubble]:
         rows = self._connection.execute(
