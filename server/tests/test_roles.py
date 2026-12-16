@@ -17,10 +17,10 @@ from role_vision import parse_roles
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.support import PageClient
+from tests.sample_projects import rehearsal_review
 
 TOKEN = "roles-token-456"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SAMPLE = Path(__file__).resolve().parents[2] / "样例" / "看图校对" / "排练场-看图校对.comicproj"
 _settings_dir = TemporaryDirectory()
 _patchers = []
 
@@ -78,7 +78,7 @@ class RolesTest(unittest.TestCase):
     def setUp(self):
         QtCore.QSettings("ComicWorkbench", "Translation").clear()
         self.path = self.root / f"roles-{time.monotonic_ns()}.comicproj"
-        shutil.copyfile(SAMPLE, self.path)
+        shutil.copyfile(rehearsal_review(), self.path)
         session = self.ok("POST", "/api/projects/open", json={"path": str(self.path)})
         self.page = session["pages"][0]["id"]
 

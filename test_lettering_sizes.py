@@ -61,6 +61,10 @@ class EvenWeightTests(unittest.TestCase):
 
     def test_outline_drawing_keeps_every_glyph_where_the_layout_put_it(self):
         font = QFont(qt_family("Noto Sans CJK SC"))
+        # Unhinted, so the plain drawing rasterizes the same outlines draw_lettering strokes. Qt's default
+        # hinting snaps the plain glyphs to the pixel grid on Linux (FreeType), which moves their ink away
+        # from the outlines even though both are laid out in the same place.
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         layouts, _height, _width = _layout("石墨先生…\n再见Abc", font, 30, 260, ((2, 4),))
         origin = QPointF(20, 20)
         plain = _ink(layouts, lambda p: [p.setPen(QColor("#151515")), *(l.draw(p, origin) for l in layouts)])

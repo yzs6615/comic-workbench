@@ -19,10 +19,10 @@ from ocr_engine import OcrLine
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.support import PageClient
+from tests.sample_projects import benefit_night
 
 TOKEN = "prepare-token-321"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SAMPLE = Path(__file__).resolve().parents[2] / "样例" / "独立拟声词图层" / "义演之夜-独立拟声词.comicproj"
 _settings_dir = TemporaryDirectory()
 _patchers = []
 
@@ -83,7 +83,7 @@ class PrepareTest(unittest.TestCase):
 
     def setUp(self):
         self.path = self.root / f"prepare-{time.monotonic_ns()}.comicproj"
-        shutil.copyfile(SAMPLE, self.path)
+        shutil.copyfile(benefit_night(), self.path)
         session = self.ok("POST", "/api/projects/open", json={"path": str(self.path)})
         self.pages = [p["id"] for p in session["pages"]]
 

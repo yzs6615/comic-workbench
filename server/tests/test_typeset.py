@@ -18,10 +18,10 @@ import translation_provider
 from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.support import PageClient, update
+from tests.sample_projects import rehearsal_review
 
 TOKEN = "typeset-token-789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SAMPLE = Path(__file__).resolve().parents[2] / "样例" / "看图校对" / "排练场-看图校对.comicproj"
 _settings_dir = TemporaryDirectory()
 _patchers = []
 
@@ -66,7 +66,7 @@ class TypesetTest(unittest.TestCase):
 
     def setUp(self):
         self.path = self.root / f"typeset-{time.monotonic_ns()}.comicproj"
-        shutil.copyfile(SAMPLE, self.path)
+        shutil.copyfile(rehearsal_review(), self.path)
         session = self.ok("POST", "/api/projects/open", json={"path": str(self.path)})
         self.page = session["pages"][0]["id"]
         self.ids = [b.id for b in self.bubbles()]

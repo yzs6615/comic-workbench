@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from storage import Project
+from tests.sample_projects import emphasis_reply
 from translation_jobs import plan_translation, run_translation
 from translation_provider import ModelConfig
 
@@ -207,7 +208,7 @@ class TranslationJobsTests(unittest.TestCase):
         self.assertEqual(self.project.bubbles(self.first)[0].emphasis, ((4, 6),))
 
     def test_archived_page_and_ranked_offline_replay(self):
-        archive = Path(__file__).parent / "样例" / "WorkBuddy句内强调" / "WorkBuddy首次回复.json"
+        archive = emphasis_reply()
         rows = json.loads(archive.read_text(encoding="utf-8"))["translations"]
         self.assertEqual(sum(bool(row["lettering"]["emphasis"]) for row in rows), 14)
         page = self.project.add_page("replay.png", b"fixture").id

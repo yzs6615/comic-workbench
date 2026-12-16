@@ -17,10 +17,7 @@ from reader_dialog import ReaderDialog
 from reader_edit import ReaderEditDialog
 from shelf_dialog import ShelfDialog
 from storage import Project
-
-
-SAMPLES = Path(__file__).parent / "样例"
-REHEARSAL = SAMPLES / "长短译文校对/排练场-长短译文.comicproj"
+from tests.sample_projects import locksmith_day, rehearsal_variants
 
 
 class ReaderWorkflowTest(unittest.TestCase):
@@ -34,8 +31,8 @@ class ReaderWorkflowTest(unittest.TestCase):
     def test_two_chapters_edit_at_reading_position_and_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
-            first = copyfile(SAMPLES / "修锁铺的一天.comicproj", folder / "01.comicproj")
-            second = copyfile(REHEARSAL, folder / "02.comicproj")
+            first = copyfile(locksmith_day(), folder / "01.comicproj")
+            second = copyfile(rehearsal_variants(), folder / "02.comicproj")
             initial_bytes = first.read_bytes()
             shelf_path = folder / "library.sqlite3"
             store = LibraryStore(shelf_path)
@@ -127,7 +124,7 @@ class ReaderWorkflowTest(unittest.TestCase):
 
     def test_cancel_and_concurrent_edit_protect_existing_text(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = copyfile(REHEARSAL, Path(temp) / "chapter.comicproj")
+            path = copyfile(rehearsal_variants(), Path(temp) / "chapter.comicproj")
             preview = Project.open(path, readonly=True)
             writer = Project.open(path)
             try:

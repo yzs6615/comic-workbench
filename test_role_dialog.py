@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog
 from role_dialog import RoleDialog, WorkBuddyRoleExchange
 from role_vision import parse_roles
 from storage import Project
+from tests.sample_projects import rehearsal_variants
 from translation_provider import ModelConfig
 
 
@@ -28,8 +29,7 @@ class RoleWindowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        sample = Path(__file__).parent / "样例/长短译文校对/排练场-长短译文.comicproj"
-        self.project = Project.open(copyfile(sample, self.root / "roles.comicproj"))
+        self.project = Project.open(copyfile(rehearsal_variants(), self.root / "roles.comicproj"))
         self.addCleanup(self.project.close)
         self.page = self.project.pages()[0].id
         self.dlg = RoleDialog(self.project, self.page)
