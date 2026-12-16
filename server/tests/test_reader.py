@@ -1,8 +1,10 @@
 """作品书架 and the reader (Phase 4a): shelf management, reading progress, pages, bookmarks, in-place edits."""
 from __future__ import annotations
 
+import shutil
 import time
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +17,7 @@ from server.app import AppContext, create_app
 from server.prefs import Folders
 from server.tests.test_editor import png
 from server.tests.support import PageClient
+from storage import Project
 
 TOKEN = "reader-token-321"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -94,11 +97,11 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(job["status"], "done", job.get("error"))
         return job["result"]
 
-    def chapter(self, name: str, pages: int = 2) -> Path:
+    def chapter(self, name: str, pages: int = 2, color: str = "#FFFFFF") -> Path:
         """A chapter project of ``pages`` pages with one translated line each; left open in the session."""
         folder = self.root / f"{name}-{time.monotonic_ns()}"
         folder.mkdir()
-        data = self.ctx.core.run(png)
+        data = self.ctx.core.run(lambda: png(color=color))
         for i in range(1, pages + 1):
             (folder / f"{i:02d}.png").write_bytes(data)
         self.wait(self.ok("POST", "/api/import/run", json={"paths": [str(folder)]}))
@@ -264,6 +267,57 @@ class ReaderTest(unittest.TestCase):
         bubbles = self.ctx.core.run(lambda: self.ctx.host.session.project.bubbles(page["id"]))
         self.assertEqual((bubbles[0].source, bubbles[0].source_origin), ("改过的原文", "manual"))
 
+
+    def test_another_project_copied_over_the_chapter_is_drawn_from_its_own_pictures(self):
+        book, (path,) = self.book("换过的文件")
+        other = self.chapter("另一份", color="#2040C0")          # same pages and lines, another picture
+
+        def page_image():
+            opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
+            page = opened["pages"][0]
+            lettered = self.api("GET", f"/api/reader/pages/{page['id']}/image", params={"k": page["stamp"], "r": self.reading})
+            self.assertEqual(lettered.status_code, 200)
+            bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
+            edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+            preview = self.api("GET", "/api/reader/draft.png", params={"k": edit["preview"]["key"]}).content
+            self.ctx.core.run(self.ctx.reader.close)
+            return page["stamp"], lettered.content, edit["preview"]["key"], preview
+
+        stamp, before, key, preview = page_image()
+        time.sleep(0.05)
+        shutil.copyfile(other, path)
+        stamp_again, after, key_again, preview_again = page_image()
+        self.assertEqual(stamp_again, stamp)                    # nothing in the chapter tells them apart…
+        self.assertNotEqual(after, before)                      # …but the page is drawn from the new file
+        self.assertNotEqual(key_again, key)
+        self.assertNotEqual(preview_again, preview)
+
+    def test_a_line_s_preview_shows_its_neighbours_as_they_are_now(self):
+        book, (path,) = self.book("邻句")
+
+        def add_neighbour(text):
+            def work():
+                with closing(Project.open(path)) as project:
+                    with project.transaction():
+                        page = project.pages()[0]
+                        lines = project.bubbles(page.id)
+                        if len(lines) < 2:
+                            region = project.add_bubble(page.id, [(20, 200), (380, 200), (380, 340), (20, 340)])
+                            project.update_bubble(replace(region, source="邻句原文"))
+                            lines = project.bubbles(page.id)
+                        project.set_translation(lines[1], text, "confirmed", "zh-Hans")
+            self.ctx.core.run(work)
+
+        add_neighbour("OLD 111")
+        opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
+        page = opened["pages"][0]
+        bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
+        first = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        self.ctx.core.run(self.ctx.reader.close)
+        add_neighbour("NEW 7777777")                            # the line next to it, changed elsewhere
+        self.ok("POST", "/api/reader/open", json={"bookId": book})
+        again = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        self.assertNotEqual(again["preview"]["key"], first["preview"]["key"])
 
     def test_a_window_left_on_another_chapter_neither_reads_nor_writes_the_one_open_now(self):
         # Two chapters made alike: page 1, line 1 carry the same text, so the old snapshot of one

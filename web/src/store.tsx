@@ -265,30 +265,54 @@ function useWorkbenchState() {
 
   useEffect(() => {
     const turns = sessionTurns.current;
+    // Anything the user does before the start-up answer comes (a click, a key: the shelf chosen, a
+    // book being named, another chapter opened) is newer than it: the answer then neither switches
+    // to the chapter open at load nor puts its failure in place of the page.
+    let touched = false;
+    const touch = () => {
+      touched = true;
+    };
+    window.addEventListener('pointerdown', touch, true);
+    window.addEventListener('keydown', touch, true);
+    const untouch = () => {
+      window.removeEventListener('pointerdown', touch, true);
+      window.removeEventListener('keydown', touch, true);
+    };
+    const untouched = () => !touched && turns === sessionTurns.current && viewNow.current === 'home';
     api<Bootstrap>('GET', '/api/bootstrap')
       .then((data) => {
+        untouch();
         setBoot(data);
         // Settings changed here before this answer came are newer: they stay.
         const now = { ...data.prefs, ...prefsLocal.current };
         setPrefs(now);
         paintTheme(now.theme);
         paintLarge(now.largeText);
-        // The chapter open when the page loaded is shown only if the user is still where the page
-        // started: one opened (or the reader, the shelf) meanwhile is never taken away for it.
-        if (data.session && turns === sessionTurns.current && viewNow.current === 'home') {
+        // The chapter open when the page loaded is shown only if the user has done nothing yet:
+        // whatever they turned to meanwhile is never taken away for it.
+        if (data.session && untouched()) {
           showSession(data.session);
           setView('project');
         }
       })
-      .catch((error) => setBootError(error.message));
+      .catch((error) => {
+        untouch();
+        // Nothing done on the page yet: the failure is the page. Otherwise what is open (a chapter,
+        // a sheet being filled in) stays, and the failure is said.
+        if (untouched()) setBootError(error.message);
+        else say(`没有读到工作台的启动信息（${error.message}）。正在做的事不受影响；刷新页面可以重试。`, 'warn', 10000);
+      });
     void refreshHome();
     void shellReady.then(async (ready) => {
       setHasShell(ready);
       if (ready) setMaximized((await shell.info()).maximized);
     });
     const offState = windowState.on((state) => setMaximized(state === 'maximized'));
-    return offState;
-  }, [refreshHome]);
+    return () => {
+      untouch();
+      offState();
+    };
+  }, [refreshHome, say]);
 
   // -- preferences
 
@@ -324,8 +348,13 @@ function useWorkbenchState() {
         // changed here is taken from the answer: a setting another window changed meanwhile (large
         // text, say) is not shown as on while this page is still painted without it.
         if (request === prefsRequest.current) {
-          const mine = Object.fromEntries(Object.keys(patch).map((key) => [key, saved[key as keyof Prefs]]));
+          const mine = Object.fromEntries(Object.keys(patch).map((key) => [key, saved[key as keyof Prefs]])) as Partial<Prefs>;
           setPrefs((p) => ({ ...p, ...mine }));
+          prefsLocal.current = { ...prefsLocal.current, ...mine };
+          // The service may keep another value (a later change made elsewhere wins over this one, made
+          // earlier but heard last): the page is painted as the switch now shows, never only the switch.
+          if (mine.theme !== undefined) paintTheme(mine.theme);
+          if (mine.largeText !== undefined) paintLarge(mine.largeText);
         }
       } catch (error) {
         fail(error);

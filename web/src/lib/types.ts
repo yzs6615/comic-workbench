@@ -724,10 +724,13 @@ export function afterStop(prev: TranslateState, reply: TranslateState): Translat
 /** Two views of numbered runs (a translation, a dialogue scan), the one shown and one just heard
  *  (an answer, a chapter summary, an event): an earlier run never replaces a later one, and a run
  *  seen ended is never shown running again by a view taken before it ended. */
-export function laterRun<T extends { running: boolean; token?: number }>(prev: T, next: T): T {
+export function laterRun<T extends { running: boolean; token?: number; done?: number; linesDone?: number }>(prev: T, next: T): T {
   if (prev.token !== undefined && next.token !== undefined) {
     if (next.token < prev.token) return prev;
     if (next.token === prev.token && !prev.running && next.running) return prev;
+    // The same run still going: its count only grows, so one with less done was taken earlier.
+    if (next.token === prev.token && prev.running && next.running
+      && ((next.done ?? 0) < (prev.done ?? 0) || (next.linesDone ?? 0) < (prev.linesDone ?? 0))) return prev;
   }
   return next;
 }

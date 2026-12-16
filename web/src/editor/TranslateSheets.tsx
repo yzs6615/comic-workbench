@@ -180,7 +180,7 @@ export function TranslateFlow() {
     const key = JSON.stringify(form);
     const timer = setTimeout(() => {
       api<TranslatePlan>('POST', '/api/translate/plan', {
-        ...form, pageId: request.pageId, selectedId: request.selectedId, ids: request.ids,
+        ...form, pageId: request.pageId, selectedId: request.selectedId, ids: request.ids, expectSource: request.expectSource,
       })
         .then((next) => {
           if (seq === planSeq.current) {
@@ -308,6 +308,7 @@ export function TranslateFlow() {
     try {
       current = await api<TranslatePlan>('POST', '/api/translate/plan', {
         ...form, pageId: request?.pageId ?? null, selectedId: request?.selectedId ?? null, ids: request?.ids,
+        expectSource: request?.expectSource,
       });
     } catch (error) {
       wb.fail(error);

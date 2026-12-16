@@ -1049,3 +1049,33 @@ test('a chapter summary read while a line was being translated, answered after i
     await api('PUT', '/api/prefs', { reviewMode: 'anomalies' });
   }
 });
+
+test('重译这句 whose source, once saved, was changed elsewhere before it was planned sends nothing', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('source' in body.fields) || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();                          // saved at the service; answer held
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('#f-source').fill(`${one.source}（这边改的）`);
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await expect.poll(async () => (await detail()).bubbles[0].source).toBe(`${one.source}（这边改的）`);
+  await updateLine(d.page.id, one.id, { source: '另一个窗口随后改的原文' });   // after this page's save landed
+  release();
+  await expect(page.locator('.toast', { hasText: '原文刚在别处被改过' })).toBeVisible();
+  await page.waitForTimeout(800);
+  expect(model.seen.length).toBe(sent);
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+  await page.unroute('**/api/session/pages/*/edit');
+});

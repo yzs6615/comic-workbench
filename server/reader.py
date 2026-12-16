@@ -10,6 +10,7 @@ Core thread only.
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 import sqlite3
 from collections import OrderedDict
@@ -65,6 +66,16 @@ def _stamp(project, page_id) -> str:
     return hashlib.sha1(repr(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def _file_identity(path) -> tuple:
+    """Which file a chapter's path held when it was opened: another project copied over the same
+    path (same page numbers and versions, other pictures) is another file to every cache."""
+    try:
+        st = os.stat(path)
+        return str(path), st.st_ino, st.st_mtime_ns, st.st_size
+    except OSError:
+        return str(path), secrets.token_hex(4)
+
+
 class Reader:
     def __init__(self, host, folders):
         self.host = host
@@ -79,6 +90,8 @@ class Reader:
         self.asked: float | None = None
         self.progress_seq: int | None = None
         self.project: Project | None = None
+        # The opened file's identity (_file_identity): part of every cache key below.
+        self._file: tuple = ()
         self._pages: OrderedDict = OrderedDict()   # (path, page id, stamp) → encoded translated page
         self._sources: OrderedDict = OrderedDict()  # (path, page id, version) → QImage
         self._drafts: OrderedDict = OrderedDict()   # key → PNG of the draft preview
@@ -212,6 +225,7 @@ class Reader:
                 marks = library.bookmarks(chapter.id)
         if chapter is not None:
             try:
+                self._file = _file_identity(chapter.path)
                 self.project = Project.open(chapter.path, readonly=True)
                 with self.project.transaction():
                     for page in self.project.pages():
@@ -269,7 +283,7 @@ class Reader:
 
     def _source(self, page_id: int) -> QImage:
         project = self._open()
-        key = (str(project.path), page_id, project.active_version(page_id))
+        key = (self._file, page_id, project.active_version(page_id))
         image = self._sources.get(key)
         if image is None:
             image = QImage.fromData(project.image_bytes(page_id))
@@ -294,7 +308,7 @@ class Reader:
                 return imaging.encode(self._source(page_id)), "image/png"
             return data, kind
         with project.transaction():
-            key = (str(project.path), page_id, _stamp(project, page_id))
+            key = (self._file, page_id, _stamp(project, page_id))
             data = self._pages.get(key)
             if data is None:
                 picture = render_page(self._source(page_id), project.bubbles(page_id), _page_effects(project, page_id))
@@ -404,7 +418,10 @@ class Reader:
             margin = max(24, round(max(box.width(), box.height()) * 0.35))
             crop = box.adjusted(-margin, -margin, margin, margin).intersected(QRect(0, 0, image.width(), image.height()))
             picture = render_page(image, [shown if b.id == shown.id else b for b in bubbles], effects).copy(crop)
-        key = hashlib.sha1(repr((str(project.path), page_id, repr(shown), crop.getRect())).encode("utf-8")).hexdigest()[:16]
+            # The whole page drawn around the line (its neighbours, the effects, the picture), not only
+            # the line: a neighbour changed in another window is a new preview.
+            page_stamp = _stamp(project, page_id)
+        key = hashlib.sha1(repr((self._file, page_id, page_stamp, repr(shown), crop.getRect())).encode("utf-8")).hexdigest()[:16]
         if key not in self._drafts:
             self._drafts[key] = imaging.encode(picture)
             while len(self._drafts) > 24:

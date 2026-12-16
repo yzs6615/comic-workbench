@@ -1108,6 +1108,78 @@ test('a read of the shelf answered after a later one never puts back the older r
   await onFirstPage();
 });
 
+/** 雨夜's bookmarks taken off again (a test that left one), as another window would. */
+async function dropMarks() {
+  const { long } = await onFirstPage();
+  const set = await api<{ reading: string; bookmarks: { id: number }[] }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  for (const mark of set.bookmarks ?? []) {
+    await api('DELETE', `/api/reader/bookmarks/${mark.id}`, undefined, undefined, { 'X-Reading-Id': set.reading });
+  }
+  await api('PUT', `/api/shelf/chapters/${long.id}/read`, { isRead: false });
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': set.reading });
+}
+
+/** 雨夜 in the reader, a bookmark added with its answer held: leaving waits for it. */
+async function markHeld(page: Page) {
+  await dropMarks();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(600);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/reader/bookmarks', async (route) => {
+    if (route.request().method() !== 'POST' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.getByRole('button', { name: '加书签' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  return () => release();
+}
+
+test('marks still waiting their turn are given up with 放弃修改并离开: none is sent afterwards', async ({ page }) => {
+  const release = await markHeld(page);
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    if (request.method() === 'PUT' && /\/api\/shelf\/chapters\/\d+\/read$/.test(request.url())) reads.push(request.url());
+  });
+  await page.getByRole('switch', { name: '本章已读' }).click();       // waits behind the bookmark
+  await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
+  const ask = page.getByRole('button', { name: '放弃修改并离开' });
+  await expect(ask).toBeVisible({ timeout: 10_000 });             // the bookmark has not answered
+  await ask.click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  release();
+  await page.waitForTimeout(1200);
+  expect(reads).toEqual([]);
+  const { long } = await onFirstPage();
+  const set = await api<{ reading: string; chapter: { isRead: boolean } }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  expect(set.chapter.isRead).toBe(false);
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': set.reading });
+  await page.unroute('**/api/reader/bookmarks');
+  await dropMarks();
+});
+
+test('while the reader waits to be left, its keys turn no page and open no menu', async ({ page }) => {
+  const release = await markHeld(page);
+  await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
+  await expect(page.locator('.inert-wrap[inert]')).toHaveCount(1);
+  await expect(odometer(page)).toHaveText('01/21');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(300);
+  await expect(odometer(page)).toHaveText('01/21');
+  await expect(page.getByRole('menu', { name: '按阅读顺序选择对白' })).toHaveCount(0);
+  release();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await page.unroute('**/api/reader/bookmarks');
+  await dropMarks();
+});
+
 /** In the reader, a way out asked while this page's place is still being written (its answer held),
  *  then the reader left by the title bar's 作品书架 and another chapter opened in the editor. */
 async function leftAnotherWay(page: Page, asked: () => Promise<void>) {

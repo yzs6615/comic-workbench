@@ -38,9 +38,13 @@ function useDrafts(bubble: BubbleData | null) {
   const keepMine = useCallback(() => {
     if (page !== null && id !== null) void drafts.keepMine(page, id);
   }, [drafts, page, id]);
+  // 改用这一版: once taken (and anything else typed in the line saved), the page is read again, so the
+  // canvas and every check (定稿 needs a translation) see the line as it now is.
+  const { reloadShown } = ed;
   const takeTheirs = useCallback(() => {
-    if (page !== null && id !== null) void drafts.takeTheirs(page, id);
-  }, [drafts, page, id]);
+    if (page === null || id === null) return;
+    void drafts.takeTheirs(page, id).then(() => void reloadShown());
+  }, [drafts, page, id, reloadShown]);
 
   // While a translation runs the desktop window greyed itself out; here the fields only read.
   // Leaving the chapter (its saves waited for, the chapter being closed): nothing new is typed.
@@ -653,14 +657,28 @@ function Lettering({ bubble, flush }: { bubble: BubbleData; flush: () => Promise
   const sizeSave = useRef<{ page: number; id: number; size: number } | null>(null);
   const edRef = useRef(ed);   // through a ref: a re-render never sends the step early
   edRef.current = ed;
+  // The size last sent for a line and not answered yet: the next step is measured from it, not from
+  // the size the page last read (+ then − back to where it was is a change to send).
+  const sizeSent = useRef<{ id: number; size: number } | null>(null);
   useEffect(() => setSize(String(bubble.font.size)), [bubble.font.size]);
   const sendSize = useCallback(() => {
     clearTimeout(sizeTimer.current);
     const job = sizeSave.current;
     sizeSave.current = null;
     if (!job) return Promise.resolve(true);
+    const sent = { id: job.id, size: job.size };
+    sizeSent.current = sent;
+    const settled = () => {
+      if (sizeSent.current === sent) sizeSent.current = null;
+    };
     return edRef.current.edit('update', { id: job.id, fields: { fontSize: job.size } }, { select: false, pageId: job.page })
-      .then((response) => Boolean(response));
+      .then((response) => {
+        settled();
+        return Boolean(response);
+      }, (error) => {
+        settled();
+        throw error;
+      });
   }, []);
   useEffect(() => () => void sendSize(), [bubble.id, sendSize]);
   useEffect(() => registerPending({
@@ -690,7 +708,8 @@ function Lettering({ bubble, flush }: { bubble: BubbleData; flush: () => Promise
       return;
     }
     setSize(String(n));
-    if (n === bubble.font.size || ed.pageId === null) {
+    const now = sizeSent.current?.id === bubble.id ? sizeSent.current.size : bubble.font.size;
+    if (n === now || ed.pageId === null) {
       sizeSave.current = null;
       return;
     }

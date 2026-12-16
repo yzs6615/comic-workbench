@@ -246,6 +246,9 @@ class TranslatePlanBody(BaseModel):
     imageModel: str = Field(default="", max_length=400)
     imageKey: str = Field(default="", max_length=4096)
     textOnly: bool = False
+    # 重译这句: the source the page just saved for the line, which is what the user asked to have
+    # translated; planned only if the line still has it (translate.plan).
+    expectSource: str | None = Field(default=None, max_length=100_000)
 
 
 class TranslateStartBody(BaseModel):

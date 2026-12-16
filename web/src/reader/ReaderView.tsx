@@ -15,6 +15,9 @@ import type { ReaderBookmark, ReaderData, ReaderPage, ReaderPageDetail, ReadingM
 import { useWorkbench } from '../store';
 import { ReaderEdit, type EditTarget } from './ReaderEdit';
 
+/** A mark given up (放弃修改并离开) before its turn came: never sent, and nothing to say about it. */
+class GivenUp extends Error {}
+
 export const ZOOMS = [50, 75, 100, 125, 150, 175, 200, 250, 300]; // 100 = 适合窗口
 const GAP = 10;               // between pages in continuous reading
 const PAD = 16;               // around the page turned to, in single-page reading…
@@ -623,7 +626,9 @@ export function ReaderView() {
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
   keys.current = (event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing || editing || menu) return;
+    // Leaving the reader, waiting for its marks to be written (the window inert): no page is turned,
+    // no chapter changed and no menu opened meanwhile.
+    if (event.defaultPrevented || event.isComposing || editing || menu || wb.leaving) return;
     const target = event.target as HTMLElement | null;
     const root = rootRef.current;
     if (!root || isTyping(target)) return;
@@ -737,9 +742,13 @@ export function ReaderView() {
   // Marks and bookmarks go out one at a time, in the order they were made: a request held up on
   // its way never lands after a later one (the last one made is the one the chapter keeps). Leaving
   // the reader, or this chapter for another, waits for them: none is sent for a chapter left.
+  // 放弃修改并离开 gives up the marks not sent yet: one still waiting its turn then goes nowhere.
+  const marksGiven = useRef(0);
   const inTurn = <T,>(work: () => Promise<T>): Promise<T> => {
     marksOut.current += 1;
-    const run = marking.current.then(work, work).finally(() => {
+    const given = marksGiven.current;
+    const mine = () => (given === marksGiven.current ? work() : Promise.reject(new GivenUp()));
+    const run = marking.current.then(mine, mine).finally(() => {
       marksOut.current -= 1;
     });
     marking.current = run.catch(() => undefined);
@@ -748,6 +757,9 @@ export function ReaderView() {
   useEffect(() => registerPending({
     flush: () => marking.current.then(() => true),
     dirty: () => marksOut.current > 0,
+    discard: () => {
+      marksGiven.current += 1;
+    },
     describe: () => '书签或已读标记还在保存。',
   }), []);
 
@@ -767,7 +779,7 @@ export function ReaderView() {
         chapters: d.chapters.map((c) => (c.id === id ? { ...c, isRead } : c)),
       });
     } catch (error) {
-      fail(error);
+      if (!(error instanceof GivenUp)) fail(error);
     }
   };
 
@@ -799,7 +811,7 @@ export function ReaderView() {
       }
       wb.say(result.message);
     } catch (error) {
-      fail(error);
+      if (!(error instanceof GivenUp)) fail(error);
     }
     const now = document.activeElement;
     if (!editingNow.current && (now === trigger || now === document.body || now === null)) focusArea();
@@ -818,7 +830,7 @@ export function ReaderView() {
       }
       wb.say(`已移出书签：${mark.label}`);
     } catch (error) {
-      fail(error);
+      if (!(error instanceof GivenUp)) fail(error);
     }
   };
 

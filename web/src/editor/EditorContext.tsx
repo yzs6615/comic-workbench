@@ -104,6 +104,8 @@ function useEditorState() {
   const [translating, setTranslating] = useState<{
     scope: TranslateScope; quick: boolean; stamp: number; ids?: number[]; language?: string;
     pageId: number | null; selectedId: number | null;
+    /** 重译这句: the line's source as saved from this page at the press, the one to be translated. */
+    expectSource?: string;
   } | null>(null);
   const translatingNow = useRef(translating);
   translatingNow.current = translating;
@@ -152,8 +154,11 @@ function useEditorState() {
 
   // This editor is gone (another chapter opened, or this one again): what it asked for is old news.
   const alive = useRef(true);
-  useEffect(() => () => {
-    alive.current = false;
+  useEffect(() => {
+    alive.current = true; // mounted (again, under React's development double mount)
+    return () => {
+      alive.current = false;
+    };
   }, []);
   const adoptState = useCallback(
     (state: Partial<EditorState>) => {
@@ -174,10 +179,11 @@ function useEditorState() {
 
   const refreshState = useCallback(async () => {
     try {
-      const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
+      const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId }, () => alive.current);
       if (state?.session) adoptState(state);
     } catch (error) {
-      fail(error);
+      // Asked by an editor since left (another chapter opened): its failure is not this chapter's.
+      if (alive.current) fail(error);
     }
   }, [adoptState, fail]);
 
@@ -221,7 +227,7 @@ function useEditorState() {
           // The page is gone (deleted in another window): the chapter is read again, and what is
           // shown moves to its first page (or to none), so nothing is left pointing at it.
           try {
-            const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
+            const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId }, () => alive.current);
             if (request !== pageRequest.current) return;
             if (state?.session && !state.session.pages.some((p) => p.id === id)) {
               adoptState(state);
@@ -1010,7 +1016,9 @@ function useEditorState() {
       let fresh: Lines | undefined;
       if (id !== null) {
         const bubble = page?.bubbles.find((b) => b.id === id);
-        if (bubble && !bubble.translation.trim()) {
+        // The words on screen at the press (typed, saved, or taken from another window by 改用这一版):
+        // the page as last read may still have the line's older, empty translation.
+        if (bubble && !(seen?.translation ?? bubble.translation).trim()) {
           say('这句还没有译文，写好后再定稿。');
           setFocusRequest({ field: 'translation', stamp: Date.now() });
           return;
@@ -1038,16 +1046,24 @@ function useEditorState() {
       }
       // The chapter as the service has it now (another window may have made lines final, or undone
       // them, since this one last heard): the next line and the count left come from there.
+      // The chapter could not be read as it is now (no answer, or changes kept crossing the read):
+      // what this window knows is used to move on, but never to say the chapter is all final.
+      let unsure = false;
       if (!fresh) {
         try {
-          const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
+          const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId }, () => alive.current);
           if (state?.session) {
             adoptState(state);
             fresh = state.lines;
-          }
+          } else if (!state) unsure = true;
         } catch {
-          // What this window knows is used instead.
+          unsure = true;
         }
+      }
+      const unknown = '没能读到整章现在的定稿情况，这次没有跳句。稍后再按 Ctrl+Enter 确认。';
+      if (unsure && !confirmedNow && stillHere()) {
+        say(unknown, 'warn', 10000);
+        return;
       }
       const l = fresh ?? live.current.lines;
       const left = l.lines.filter(([, , final]) => !final).length;
@@ -1069,7 +1085,7 @@ function useEditorState() {
       const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), live.current.pageId, id, 1,
         { unfinished: true, wrap: true });
       if (!place) {
-        say(left ? `还有 ${left} 句没定稿。` : '整章的对白都已定稿。');
+        say(unsure ? unknown : left ? `还有 ${left} 句没定稿。` : '整章的对白都已定稿。', unsure ? 'warn' : 'info');
         return;
       }
       await goToLine(place[0], place[1], true);
@@ -1198,6 +1214,9 @@ function useEditorState() {
     [orderPages],
   );
 
+  /** The page shown, read again as it is now (its line chosen stays chosen). */
+  const reloadShown = useCallback(() => loadPage(live.current.pageId, live.current.selectedId), [loadPage]);
+
   const deletePage = useCallback(
     (id = live.current.pageId) => {
       if (id === null) return;
@@ -1260,7 +1279,7 @@ function useEditorState() {
   /** translate_dialog / open_translation: the sheet decides; quick sends at once when settings are complete. */
   const openTranslation = useCallback(
     (scope: TranslateScope = 'chapter', quick = false, roles?: { ids: number[]; language: string },
-      target?: { pageId: number | null; selectedId: number | null }) => {
+      target?: { pageId: number | null; selectedId: number | null; expectSource?: string }) => {
       if (live.current.pageId === null) {
         say('请先导入漫画，并填写或识别原文。');
         return;
@@ -1283,7 +1302,8 @@ function useEditorState() {
       // The page and line it is for (as asked, or chosen now): 重译这句 never goes to a line chosen
       // while its settings are fetched.
       setTranslating({ scope, quick, stamp: Date.now(), pageId: target ? target.pageId : live.current.pageId,
-        selectedId: target ? target.selectedId : live.current.selectedId, ...(roles ?? {}) });
+        selectedId: target ? target.selectedId : live.current.selectedId, expectSource: target?.expectSource,
+        ...(roles ?? {}) });
     },
     [say, wb.scan.running, wb.translate.running],
   );
@@ -1426,6 +1446,10 @@ function useEditorState() {
     async (id = live.current.selectedId) => {
       const pageId = live.current.pageId;
       if (id === null || pageId === null) return;
+      // The source on screen at the press: once saved, it is the one to be translated — if the line
+      // has another by the time it is planned (changed in another window), nothing is sent.
+      const pressed = live.current.detail?.page.id === pageId ? live.current.detail.bubbles.find((b) => b.id === id) : undefined;
+      const expectSource = pressed ? drafts.view(pageId, pressed).words.source : undefined;
       if (!(await drafts.flushLine(pageId, id))) {
         say('这句的修改还没有保存成功，先处理右栏的提示再继续。', 'warn');
         return;
@@ -1442,7 +1466,7 @@ function useEditorState() {
         return;
       }
       if (live.current.selectedId === null) setSelectedId(region.id);
-      openTranslation('selected', true, undefined, { pageId, selectedId: region.id });
+      openTranslation('selected', true, undefined, { pageId, selectedId: region.id, expectSource });
     },
     [drafts, openTranslation, say],
   );
@@ -1776,7 +1800,7 @@ function useEditorState() {
     effectEdit, setEffectEdit, effectsPreview, setEffectsPreview, startEffectDraw, editEffect, saveEffect, toggleEffect,
     deleteEffect, setEffectsLayer,
     setPeek, setOriginal, setZoom, setMenu, setHelpOpen, setRenaming, setOcrResult, setRefindAsk, setOcrLanguage,
-    setFocusRequest, select, pick, activate, edit, post, loadPage, refreshState, goToPage, goToLine, stepPage,
+    setFocusRequest, select, pick, activate, edit, post, loadPage, reloadShown, refreshState, goToPage, goToLine, stepPage,
     stepRegion, nextDoubt, nextReview, resolveDoubt, adoptDoubt, setReviewMode, jumpTo, jumpToStatus, editTranslation, focusCanvas, setMode, toggleMode,
     startDraw, drawShape, cancelDraw, startSplit, startMerge, strokeDone, confirmSplit, pickMerge, confirmMerge,
     deleteSelected, reshape, moveRegion, resetMasks, confirmNext, confirmPage, history, copyBubble, duplicateBubble,

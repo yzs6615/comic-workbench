@@ -65,7 +65,8 @@ class DialogueScan:
     def state(self) -> dict:
         job = self._job
         if job is None:
-            return {"running": False, "message": ""}
+            # Numbered even before any scan (0), as translate.state: older than any scan started since.
+            return {"running": False, "message": "", "token": self._token}
         return {
             "running": not job.finished, "mode": job.mode, "total": len(job.page_ids), "done": job.done,
             "found": job.found, "failed": job.failed, "preserved": job.preserved, "pageId": job.page_id,

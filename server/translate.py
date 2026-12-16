@@ -229,7 +229,9 @@ class Translation:
     def state(self) -> dict:
         run = self._run
         if run is None:
-            return {"running": False}
+            # No run yet in this service's life: still numbered (0, before any run), so a page can tell
+            # this picture from one of a run that has started since.
+            return {"running": False, "token": self._token}
         return {"running": not run.finished, "message": run.message, "done": run.done, "total": run.total,
                 "scope": run.planned.scope, "tier": run.planned.tier, "detail": run.detail, "error": run.error,
                 "stopped": run.stopped, "continueCheck": run.continue_check, "token": run.token,
@@ -341,9 +343,16 @@ class Translation:
         key = str(body.get("key") or "").strip() or self._key("text", endpoint)
         image_key = str(body.get("imageKey") or "").strip() or self._key("image", image_endpoint)
 
+        expect_source = body.get("expectSource")
         plan, ink, count = None, [], ""
         try:
             with project.transaction():
+                if expect_source is not None and scope == "selected" and not roles:
+                    # The line's source was changed elsewhere after this page saved its own: another
+                    # version would be sent without the user seeing it. Nothing is planned.
+                    line = next((b for b in project.bubbles(page_id) if b.id == selected_id), None)
+                    if line is not None and line.source != expect_source:
+                        raise RuntimeError("这句的原文刚在别处被改过，没有重译。请先看一下现在的原文，再重译。")
                 if roles:
                     wanted = body.get("ids")
                     affected = [b for b in pending_roles(project, page_id)

@@ -157,6 +157,15 @@ class ApiTest(unittest.TestCase):
             tint(False)
             self.api("PUT", "/api/prefs", json={"foldRoles": False})
 
+    def test_runs_are_numbered_before_the_first_one(self):
+        # 0 before any run of this service: a page can tell this picture from a run started since.
+        translate = self.api("GET", "/api/translate").json()
+        self.assertFalse(translate["running"])
+        self.assertIsInstance(translate.get("token"), int)
+        scan = self.api("GET", "/api/session/scan").json()
+        self.assertFalse(scan["running"])
+        self.assertIsInstance(scan.get("token"), int)
+
     def test_auto_switches_are_shared_with_desktop_window(self):
         self.api("PUT", "/api/prefs", json={"autoFind": False, "autoContinue": True})
         try:

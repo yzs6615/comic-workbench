@@ -1484,3 +1484,160 @@ test('a large-text change sent before a reload and reaching the service after th
   await page.unroute('**/api/prefs');
   await api('PUT', '/api/prefs', { largeText: false, theme: 'light' });
 });
+
+/** The start-up answer held: handled by ``then`` once released. */
+async function holdBootstrap(page: Page, then: 'answer' | 'fail') {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/bootstrap', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    const response = then === 'answer' ? await route.fetch() : null;
+    await held;
+    if (response) await route.fulfill({ response }).catch(() => undefined);
+    else await route.abort('failed').catch(() => undefined);
+  });
+  return { asked, release: () => release() };
+}
+
+test('the start-up answer failing after another chapter was opened leaves that chapter open and editable', async ({ page }) => {
+  await api('POST', '/api/projects/practice');
+  const first = (await session()).path;
+  await api('POST', '/api/projects/practice');
+  const second = (await session()).path;
+  await api('POST', '/api/projects/open', { path: first });
+  const start = await holdBootstrap(page, 'fail');
+  await openWorkbench(page);
+  await expect.poll(() => start.asked.n).toBe(1);
+  await openRecent(page, second);
+  start.release();
+  await expect(page.locator('.sb-message')).toContainText('没有读到工作台的启动信息');
+  await expect(page.locator('.boot-error')).toHaveCount(0);
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', second);
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').fill('启动信息没读到时改的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('启动信息没读到时改的译文');
+  await page.unroute('**/api/bootstrap');
+});
+
+test('the start-up answer coming after the shelf was chosen stays on the shelf, with the book being named', async ({ page }) => {
+  await api('POST', '/api/projects/practice');                    // open on the service as the page loads
+  const start = await holdBootstrap(page, 'answer');
+  await openWorkbench(page);
+  await expect.poll(() => start.asked.n).toBe(1);
+  await page.getByRole('tab', { name: /作品书架/ }).click();
+  await page.locator('.ledger-add').click();
+  const sheet = page.getByRole('dialog', { name: '新建作品' });
+  await sheet.locator('input').fill('启动时起的作品名');
+  start.release();
+  await page.waitForTimeout(800);
+  await expect(page.locator('.cv-page')).toHaveCount(0);
+  await expect(sheet.locator('input')).toHaveValue('启动时起的作品名');
+  await sheet.getByRole('button', { name: '取消' }).click();
+  await page.unroute('**/api/bootstrap');
+});
+
+test('a line whose translation was taken from another window by 改用这一版 is made final by Ctrl+Enter', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  const field = page.locator('#f-translation');
+  await field.fill('');
+  await field.blur();
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('');
+  await updateLine(d.page.id, one.id, { translation: '另一个窗口写的译文' });   // another window
+  await field.fill('这边的另一版');
+  await field.blur();
+  const take = page.getByRole('button', { name: '改用这一版' });
+  await expect(take).toBeVisible();
+  await take.click();
+  await expect(field).toHaveValue('另一个窗口写的译文');
+  await field.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  expect((await detail()).bubbles[0].translation).toBe('另一个窗口写的译文');
+});
+
+test('a large-text change the service kept a later one over is painted as the switch now shows', async ({ page }) => {
+  await api('PUT', '/api/prefs', { largeText: false });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/prefs', async (route) => {
+    if (route.request().method() !== 'PUT' || ++asked.n > 1) return route.continue();
+    await held;                                                    // held before the service
+    await route.continue().catch(() => undefined);
+  });
+  await page.keyboard.press('Control+Shift+L');                    // on here, made first
+  await expect.poll(() => asked.n).toBe(1);
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.large)).toBe('true');
+  // Another window turns it on and off again, later.
+  await api('PUT', '/api/prefs', { largeText: true, stamp: Date.now() });
+  await api('PUT', '/api/prefs', { largeText: false, stamp: Date.now() + 1 });
+  release();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.large)).not.toBe('true');
+  expect((await api<{ prefs: { largeText: boolean } }>('GET', '/api/bootstrap')).prefs.largeText).toBe(false);
+  await page.unroute('**/api/prefs');
+});
+
+test('a summary read for a chapter left, crossed by a change in the one opened since, says nothing there', async ({ page }) => {
+  await api('POST', '/api/projects/practice');
+  const first = (await session()).path;
+  await api('POST', '/api/projects/practice');
+  const second = (await session()).path;
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/state', async (route) => {
+    if (route.request().method() !== 'GET' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await openRecent(page, first);
+  await expect.poll(() => asked.n).toBeGreaterThan(0);
+  await openRecent(page, second);
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').fill('第二章里先改的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('第二章里先改的译文');
+  release();
+  await page.waitForTimeout(1000);
+  await expect(page.locator('.toast', { hasText: '工程已经切换' })).toHaveCount(0);
+  await expect(page.locator('.sb-message', { hasText: '工程已经切换' })).toHaveCount(0);
+  await page.unroute('**/api/session/state');
+});
+
+test('a size step sent, then taken back before its answer, is saved as taken back', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  const size = async () => (await api<{ bubbles: { id: number; font: { size: number } }[] }>('GET', `/api/session/pages/${d.page.id}`))
+    .bubbles.find((b) => b.id === one.id)!.font.size;
+  const before = await size();
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('fontSize' in body.fields) || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();                          // written; its answer held
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  const stepper = page.getByRole('group', { name: '字号' });
+  await stepper.getByRole('button', { name: '字号增大' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await expect.poll(size).toBe(before + 1);
+  await stepper.getByRole('button', { name: '字号减小' }).click();   // back to where it was
+  await page.waitForTimeout(400);
+  release();
+  await expect.poll(size).toBe(before);
+  await page.unroute('**/api/session/pages/*/edit');
+});
