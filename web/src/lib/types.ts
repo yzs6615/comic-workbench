@@ -331,6 +331,9 @@ export interface TranslateSettings {
 /** TranslationDialog.refresh/update_delivery: everything the dialog says about a choice. */
 export interface TranslatePlan {
   planId: string | null;
+  /** What sending it would send (lines, batches, context, pictures), in a few characters: two plans
+   *  with the same contents send the same. */
+  contents?: string;
   scope: TranslateScope;
   count: string;
   description: string;

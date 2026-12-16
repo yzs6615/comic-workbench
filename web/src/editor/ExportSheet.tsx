@@ -69,8 +69,10 @@ interface Run {
   message: string;
   result: ExportResult | null;
   instant: boolean;
+  /** The format this export writes (its name): what the ring says it exported, whatever is chosen. */
+  name: string;
 }
-const IDLE: Run = { state: 'idle', done: 0, total: 0, message: '', result: null, instant: false };
+const IDLE: Run = { state: 'idle', done: 0, total: 0, message: '', result: null, instant: false, name: '' };
 
 /** A question about replacing a chapter file that is already there. */
 interface Ask {
@@ -148,6 +150,8 @@ export function ExportSheet() {
   };
 
   const choose = (next: string) => {
+    // The format being exported stays chosen until it is written: what is said afterwards is about it.
+    if (loading) return;
     setExtension(next);
     dropAsk();
     setError('');
@@ -184,7 +188,7 @@ export function ExportSheet() {
     }
     dropAsk();
     setError('');
-    setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在保存修改…', result: null, instant: keyed });
+    setRun({ state: 'loading', done: 0, total: plan.pages, message: '正在保存修改…', result: null, instant: keyed, name: format.name });
     // What is typed is saved first; a change that cannot be saved stops the export (it is shown).
     if (!(await live.current.ed.settleForExport())) {
       setRun(IDLE);
@@ -271,7 +275,7 @@ export function ExportSheet() {
             <Icon name="alert" size={14} />
             <span id="ex-ask-text" className="ex-ask-text mr-auto">
               {ask.text}
-              <span className="ex-ask-path"><MiddlePath path={ask.target} /></span>
+              <span className="ex-ask-path num">{ask.target}</span>
             </span>
             <button type="button" className="btn btn-quiet" autoFocus onClick={dropAsk}>保留</button>
             <button type="button" className="btn btn-primary" onClick={() => void start(ask)}>替换</button>
@@ -296,7 +300,7 @@ export function ExportSheet() {
               progress={run.total ? run.done / run.total : 0}
               label={`导出 ${format?.name ?? ''}`}
               busyLabel={`正在导出 ${run.done}/${run.total}`}
-              doneLabel={`${format?.name ?? ''} 已导出，再按一次重新导出`}
+              doneLabel={`${run.name || format?.name || ''} 已导出，再按一次重新导出`}
               title="导出（Enter）"
               disabled={!format}
               instant={run.instant}
@@ -318,6 +322,7 @@ export function ExportSheet() {
                 columns={3}
                 value={extension}
                 onChange={choose}
+                disabled={loading}
                 className="ex-plans"
                 options={plan.formats.map((f) => ({
                   value: f.extension,

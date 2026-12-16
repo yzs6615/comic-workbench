@@ -207,7 +207,8 @@ test('a plan for a folder left behind never shows up: the question names, and �
   await expect(shown).toHaveAttribute('title', path.join(b, `${stem}.cbz`));
   await sheet.locator('.dl').click();
   const ask = sheet.getByRole('alertdialog', { name: '替换导出文件' });
-  await expect(ask.locator('.ex-path')).toHaveAttribute('title', path.join(b, `${stem}.cbz`));
+  // The whole path, readable without hovering: the folders that tell A from B included.
+  await expect(ask.locator('.ex-ask-path')).toHaveText(path.join(b, `${stem}.cbz`));
   // A's answer arrives late: nothing it says is shown, and 替换 still means B.
   release();
   await page.waitForTimeout(400);
@@ -219,6 +220,37 @@ test('a plan for a folder left behind never shows up: the question names, and �
   await page.unroute('**/api/export/plan**');
   await page.keyboard.press('Escape');
   for (const dir of [a, b]) rmSync(dir, { force: true, recursive: true });
+});
+
+test('while an export is under way its format stays chosen, and what is said afterwards is about it', async ({ page }) => {
+  const { stem, folder } = await practice(page, 'light');
+  rmSync(folder, { force: true, recursive: true });
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  const cards = sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio');
+  await cards.nth(3).click();                                   // CBZ
+  await expect(sheet.locator('.dl')).toHaveAccessibleName('导出 CBZ');
+  // Its start is held up; meanwhile PDF is clicked.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/export/start', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await sheet.locator('.dl').click();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'loading');
+  await cards.nth(4).click({ force: true });
+  await expect(cards.nth(3)).toHaveAttribute('aria-checked', 'true');
+  await expect(cards.nth(4)).toHaveAttribute('aria-checked', 'false');
+  await expect(sheet.locator('.ex-dest .ex-path')).toHaveAttribute('title', path.join(folder, `${stem}.cbz`));
+  release();
+  await expect(sheet.locator('.dl')).toHaveAttribute('data-state', 'done');
+  await expect(sheet.locator('.dl')).toHaveAccessibleName('CBZ 已导出，再按一次重新导出');
+  expect(existsSync(path.join(folder, `${stem}.cbz`))).toBe(true);
+  expect(existsSync(path.join(folder, `${stem}.pdf`))).toBe(false);
+  await page.unroute('**/api/export/start');
+  await page.keyboard.press('Escape');
 });
 
 test('Ctrl+Shift+E exports the pages at once; EPUB reading direction; elsewhere; one page; from 整章校对 (night)', async ({ page }) => {

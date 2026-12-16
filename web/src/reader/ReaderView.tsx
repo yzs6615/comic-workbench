@@ -9,6 +9,7 @@ import { LeafTabs } from '../components/LeafTabs';
 import { Menu, type MenuEntry } from '../editor/Menu';
 import { api, ApiError, assetUrl } from '../lib/api';
 import { comboOf, isTyping } from '../lib/hotkeys';
+import { registerPending } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type { ReaderBookmark, ReaderData, ReaderPage, ReaderPageDetail, ReadingMode } from '../lib/types';
 import { useWorkbench } from '../store';
@@ -25,6 +26,11 @@ const TURN_PAST_END = 240;    // …and one scrolled to its end after two more
 const TURN_PAUSE_MS = 140;
 const HOLD_MS = 350;          // press and hold: the original
 const SAVE_MS = 220;          // where reading stopped is written this long after it settles
+const LEAVING_WAIT = 4000;     // an opening waits at most this long for the place the last reader left
+
+/** The place the reader last left in this window, on its way to be written: the next opening waits
+ *  for it, so it never overtakes that place and leaves it refused. */
+let lastLeaving: Promise<unknown> = Promise.resolve();
 export const CONTROLS =
   '左右方向键翻页，Ctrl 加左右方向键切章。滚轮滚动或翻页，Ctrl 加滚轮缩放，放大后按 Shift 加左右方向键横移。' +
   'Ctrl+0 恢复适合窗口。按住空格或鼠标查看原图，松开恢复。按回车选择本页对白。';
@@ -155,6 +161,8 @@ export function ReaderView() {
   }, []);
   /** The place being written now: what comes after it (leaving, another chapter) waits for it. */
   const writing = useRef<Promise<void>>(Promise.resolve());
+  /** The place the service has taken (answered): the tab going away sends any other one. */
+  const landed = useRef('');
   const saveNow = useCallback(() => {
     window.clearTimeout(saveTimer.current);
     // Read from the page while it is there; when it is being left (no page any more), the place it
@@ -167,6 +175,7 @@ export function ReaderView() {
     const run = writing.current.then(async () => {
       try {
         await api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading });
+        landed.current = key;
       } catch (error) {
         if (saved.current === key) saved.current = '';
         wbRef.current.say(`进度未保存：${message(error)}`, 'warn', 6000);
@@ -175,6 +184,23 @@ export function ReaderView() {
     writing.current = run;
     return run;
   }, [placeNow]);
+
+  // The tab going away (reload, close) sends the place last shown, if the service has not taken it
+  // yet, in a request that outlives the page: no unmount comes then to write it.
+  useEffect(() => registerPending({
+    flush: () => Promise.resolve(true),
+    dirty: () => false,
+    beacon: () => {
+      const body = placeNow() ?? shownAt.current;
+      const key = body ? JSON.stringify(body) : '';
+      const reading = readingRef.current;
+      if (!body || !reading || key === landed.current) return;
+      window.clearTimeout(saveTimer.current);
+      saved.current = key;
+      void api('POST', '/api/reader/progress', { ...body, seq: ++sent.current }, { reading, keepalive: true })
+        .catch(() => undefined);
+    },
+  }), [placeNow, saveNow]);
 
   const sync = useCallback(() => {
     const el = scroller.current;
@@ -277,7 +303,10 @@ export function ReaderView() {
     if (!request) return;
     // When it was asked: an open held up on its way never replaces one asked later (another window).
     const asked = Date.now();
-    void load(() => api<ReaderData>('POST', '/api/reader/open', { bookId: request.bookId, chapterId: request.chapterId, sent: asked }));
+    // After the place the reader left just before is written (at most a few seconds' wait).
+    const before = Promise.race([lastLeaving, new Promise((resolve) => window.setTimeout(resolve, LEAVING_WAIT))]);
+    void load(() => before.then(() =>
+      api<ReaderData>('POST', '/api/reader/open', { bookId: request.bookId, chapterId: request.chapterId, sent: asked })));
     wb.say(HINT, 'info', 6000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.stamp]);
@@ -292,7 +321,11 @@ export function ReaderView() {
       // No opening learned yet: nothing to close here (the chapter, when it arrives, is let go of
       // by name in load); a close naming none would be refused anyway.
       if (!opening) return;
-      void saveNow().finally(() => void api('POST', '/api/reader/close', undefined, { reading: opening }).catch(() => undefined));
+      const written = saveNow();
+      // The reader opened next in this window (the title bar's 首页 or 作品书架, then 继续阅读 at
+      // once) waits for this place: an opening made first would leave it refused on its way.
+      lastLeaving = written.catch(() => undefined);
+      void written.finally(() => void api('POST', '/api/reader/close', undefined, { reading: opening }).catch(() => undefined));
     };
   },
     // eslint-disable-next-line react-hooks/exhaustive-deps

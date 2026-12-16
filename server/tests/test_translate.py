@@ -219,6 +219,26 @@ class TranslateTest(unittest.TestCase):
         self.assertEqual(len(preview), 2)
         self.assertIn("仅在对话回复", preview[0]["content"])
 
+    def test_a_plans_contents_change_when_what_it_would_send_changes(self):
+        """H-03: the sheet compares what it showed with what a click would send, not the button's words."""
+        ids = self.chapter((("Good morning.", ""),))
+        form = dict(scope="chapter", tier="quick", channel="api", endpoint=self.endpoint, model="test-model")
+        first = self.plan(**form)
+        self.assertEqual((first["targets"], first["ok"]), (1, "发送并翻译"))
+        self.assertTrue(first["contents"])
+        again = self.plan(**form)
+        self.assertNotEqual(again["planId"], first["planId"])
+        self.assertEqual(again["contents"], first["contents"])          # the same lines: the same contents
+
+        def give_source():
+            project = self.ctx.host.session.project
+            bubble = next(b for b in project.bubbles(self.pages[0]) if b.id == ids[0][1])
+            project.update_bubble(replace(bubble, source="Second window"))
+        self.ctx.core.run(give_source)                                   # another window gives line 2 a source
+        later = self.plan(**form)
+        self.assertEqual((later["targets"], later["ok"]), (2, "发送并翻译"))  # the button says the same
+        self.assertNotEqual(later["contents"], first["contents"])
+
     def test_workbuddy_batches_check_each_reply_and_save_everything_at_once(self):
         ids = self.chapter()
         plan = self.plan(scope="chapter", tier="quick", channel="workbuddy")

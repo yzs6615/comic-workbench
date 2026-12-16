@@ -131,6 +131,9 @@ function useEditorState() {
   const copiedText = useRef<string | null>(null);   // what Ctrl+C put on the system clipboard
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pageRequest = useRef(0);
+  /** Counts the pages taken in from this window's own changes: a read begun before one of them
+   *  landed never replaces it. */
+  const pageWrote = useRef(0);
   const live = useRef({ pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode });
   live.current = { pageId, detail, selectedId, lines, session, mode, draw, review: wb.prefs.reviewMode };
 
@@ -171,8 +174,16 @@ function useEditorState() {
         return;
       }
       try {
-        const page = await api<PageDetail>('GET', `/api/session/pages/${id}`);
-        if (request !== pageRequest.current) return;
+        let page: PageDetail;
+        for (let tries = 0; ; tries += 1) {
+          const wrote = pageWrote.current;
+          page = await api<PageDetail>('GET', `/api/session/pages/${id}`);
+          if (request !== pageRequest.current) return;
+          // A change made here landed while this was being read: what was read may be older than
+          // it (the field would go back to words already replaced, and the next save be refused),
+          // so it is read again rather than shown.
+          if (wrote === pageWrote.current || tries >= 4) break;
+        }
         setDetail(page);
         if (select !== undefined) setSelectedId(select !== null && page.bubbles.some((b) => b.id === select) ? select : null);
       } catch (error) {
@@ -192,6 +203,7 @@ function useEditorState() {
       if (response.page) {
         if (!moved || response.page.page.id === live.current.pageId) {
           if (response.page.page.id !== live.current.pageId) pageRequest.current += 1;
+          pageWrote.current += 1;
           setPageId(response.page.page.id);
           setDetail(response.page);
         }
@@ -928,14 +940,23 @@ function useEditorState() {
         }
       }
       const l = fresh ?? live.current.lines;
+      const left = l.lines.filter(([, , final]) => !final).length;
+      // The line pressed on, shown final here, is not final there (undone in another window): it is
+      // what is left to look over, so the view stays on it, read again, and nothing is made final.
+      const pressedNow = id === null ? undefined : l.lines.find(([, bubble]) => bubble === id);
+      if (!confirmedNow && pressedNow && !pressedNow[2]) {
+        if (target.page !== null && live.current.pageId === target.page) void loadPage(target.page, id);
+        setFocusRequest({ field: 'translation', stamp: Date.now() });
+        say(`这句的定稿在别处撤回了，现在还没定稿（全章还有 ${left} 句没定稿）。看过之后再按 Ctrl+Enter 定稿。`, 'warn', 10000);
+        return;
+      }
       const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), live.current.pageId, id, 1,
         { unfinished: true, wrap: true });
       if (!place) {
-        say('整章的对白都已定稿。');
+        say(left ? `还有 ${left} 句没定稿。` : '整章的对白都已定稿。');
         return;
       }
       await goToLine(place[0], place[1], true);
-      const left = l.lines.filter(([, , final]) => !final).length;
       say(confirmedNow ? `已定稿。还有 ${left} 句没定稿，Ctrl+Z 可撤回刚才的定稿。` : `还有 ${left} 句没定稿。`);
     },
     [adoptState, api, drafts, edit, goToLine, loadPage, say],
@@ -1570,6 +1591,17 @@ function useEditorState() {
     },
     [drafts, loadPage, post, say],
   );
+
+  // The line asked about is gone (deleted in another window, its page removed): the question goes
+  // with it and the editor's keys answer again. A page still on its way to be read is waited for.
+  useEffect(() => {
+    if (!confirmAsFor) return;
+    const pageGone = !session.pages.some((p) => p.id === confirmAsFor.pageId);
+    const lineGone = detail?.page.id === confirmAsFor.pageId && !detail.bubbles.some((b) => b.id === confirmAsFor.id);
+    if (!pageGone && !lineGone) return;
+    setConfirmAsFor(null);
+    say('要定稿的这句已经不在了（可能在别的窗口删掉了），没有定稿。', 'warn', 8000);
+  }, [confirmAsFor, detail, say, session.pages]);
 
   /** fallback_ink: a generated lettering layer back to local lettering. */
   const localInk = useCallback(() => {

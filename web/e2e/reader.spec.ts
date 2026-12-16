@@ -457,6 +457,75 @@ test('leaving while the page turned to is still on its way to be written waits f
   await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
 });
 
+/** The chapter of many pages, its place written on its first page; returns the chapter and its pages. */
+async function onFirstPage() {
+  const shelf = await api<Shelf>('GET', '/api/shelf');
+  const long = shelf.books.find((b) => b.id === bookId)!.chapters.find((c) => c.title.includes('雨夜'))!;
+  const set = await api<{ reading: string; pages: { id: number }[] }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  await api('POST', '/api/reader/progress', { chapterId: long.id, pageId: set.pages[0].id, offset: 0, mode: 'paged' },
+    undefined, { 'X-Reading-Id': set.reading });
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': set.reading });
+  return { long, pages: set.pages };
+}
+
+test('作品书架 in the title bar, then 继续阅读 at once: the new opening waits for the place on its way', async ({ page }) => {
+  const { pages } = await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(500);
+  // The place of the page turned to leaves after 220ms and is held up on its way.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let hold = true;
+  await page.route('**/api/reader/progress', async (route) => {
+    if (hold) {
+      hold = false;
+      await held;
+    }
+    await route.continue();
+  });
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(500);
+  await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  const opened = page.waitForResponse('**/api/reader/open');
+  await book.locator('.row-resume').click();
+  await page.waitForTimeout(300);
+  release();
+  const d = await (await opened).json() as { position: { pageId: number } | null };
+  expect(d.position?.pageId).toBe(pages[1].id);
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.unroute('**/api/reader/progress');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+});
+
+test('the window reloaded right after a page is turned still writes the page turned to', async ({ page }) => {
+  const { long, pages } = await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(500);                              // the place it opened at is written
+  // Every place sent from here on is held until the window has reloaded: an ordinary request is
+  // let go of with its page, one made to outlive it is not.
+  let reloaded = false;
+  await page.route('**/api/reader/progress', async (route) => {
+    while (!reloaded) await new Promise((resolve) => setTimeout(resolve, 50));
+    await route.continue().catch(() => undefined);
+  });
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(400);                              // its usual write is out, and held
+  await page.reload();
+  reloaded = true;
+  await page.locator('.app').waitFor();
+  await page.waitForTimeout(800);
+  await page.unroute('**/api/reader/progress');
+  const again = await api<{ reading: string; position: { pageId: number } | null }>('POST', '/api/reader/open', { bookId, chapterId: long.id, sent: Date.now() });
+  expect(again.position?.pageId).toBe(pages[1].id);
+  await api('POST', '/api/reader/close', undefined, undefined, { 'X-Reading-Id': again.reading });
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

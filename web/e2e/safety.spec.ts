@@ -644,6 +644,100 @@ test('a line refused for a source changed elsewhere shows that source, to be loo
   await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
 });
 
+test('Ctrl+Enter on a line shown final here but undone in another window stays on it, to be looked over', async ({ page }) => {
+  await api('PUT', '/api/prefs', { autoContinue: false });
+  await practice(page);
+  const [, two] = (await detail()).bubbles;
+  const chosen = page.locator('.insp-list .ln[aria-selected="true"]');
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  // Another window takes line 2's 定稿 back: it is now the only line left, and this one is not told.
+  await api('POST', '/api/session/undo');
+  expect((await detail()).bubbles.map((b) => b.state)).toEqual(['confirmed', 'machine']);
+  const sent: string[] = [];
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    sent.push((route.request().postDataJSON() as { op: string }).op);
+    await route.continue();
+  });
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('.sb-message')).toContainText('这句的定稿在别处撤回了');
+  await expect(page.locator('.sb-message')).not.toContainText('都已定稿');
+  await expect(chosen).toHaveAttribute('data-id', String(two.id));
+  expect(sent).not.toContain('confirm');
+  expect((await detail()).bubbles[1].state).toBe('machine');
+  // Looked over as it is now: Ctrl+Enter makes it final.
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[1].state).toBe('confirmed');
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('a page read begun before a save of this window landed never puts the older words back', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  const saves = watchSaves(page);
+  await updateLine(d.page.id, one.id, { source: '外部已保存的新原文' });
+  // The page read again after the refusal below is held up, its answer made before the save.
+  let arrived = () => {};
+  const asked = new Promise<void>((resolve) => { arrived = resolve; });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let hold = true;
+  await page.route(`**/api/session/pages/${d.page.id}`, async (route) => {
+    if (!hold || route.request().method() !== 'GET') return route.continue();
+    hold = false;
+    const response = await route.fetch();
+    arrived();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.getByRole('alert')).toContainText('原文已经在别处改过');
+  await asked;
+  // Meanwhile a new translation is typed and saved.
+  await page.locator('#f-translation').fill('新近保存的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('新近保存的译文');
+  release();
+  await page.waitForTimeout(600);
+  await expect(page.locator('#f-translation')).toHaveValue('新近保存的译文');
+  // The next change goes on from it: saved, not refused as made against older words.
+  await page.locator('#f-translation').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.type('！');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('新近保存的译文！');
+  expect(saves.every((status) => status === 200)).toBe(true);
+  await page.unroute(`**/api/session/pages/${d.page.id}`);
+});
+
+test('定稿并指定语言 for a line deleted in another window goes away and gives the editor its keys back', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^翻译/ }).click();
+  await page.getByRole('menu', { name: '翻译' }).locator('[role^="menuitem"]').filter({ hasText: /^定稿并指定语言/ }).click();
+  const sheet = page.getByRole('dialog', { name: '定稿并指定语言' });
+  await expect(sheet).toBeVisible();
+  // Another window deletes the line.
+  await api('POST', `/api/session/pages/${d.page.id}/edit`, { op: 'delete', ids: [one.id] });
+  await sheet.getByRole('button', { name: '定稿' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(page.locator('.insp-list .ln')).toHaveCount(d.bubbles.length - 1);
+  // The editor answers its keys again.
+  await page.locator('.cv').focus();
+  await page.keyboard.press('F1');
+  await expect(page.getByRole('dialog', { name: '操作指南与快捷键' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  expect((await detail()).bubbles.every((b) => b.state !== 'confirmed')).toBe(true);
+});
+
 /** Holds this page's saves of one field until released; returns the release. */
 async function holdSaves(page: Page, field: 'source' | 'translation') {
   let release = () => {};

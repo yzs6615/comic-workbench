@@ -475,3 +475,42 @@ test('the API channel: settings fold, progress and 停止 in the status bar, edi
   await page.keyboard.press('Escape');
   await api('PUT', '/api/prefs', { theme: 'light' });
 });
+
+// After the API run above: it sends through the API, which the next opening would remember.
+test('a line given its source elsewhere after the preview is not sent unseen: the sheet shows it first', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  await updateLine(d.page.id, two.id, { source: '' });
+  await page.keyboard.press('Control+t');
+  const sheet = page.getByRole('dialog', { name: '翻译整章' });
+  await expect(sheet).toBeVisible();
+  const unfold = sheet.getByRole('button', { name: /更改设置/ });
+  if (await unfold.isVisible()) await unfold.click();
+  await sheet.getByRole('switch', { name: '重新翻译范围内已有的机器译文' }).click();
+  await sheet.getByRole('tab', { name: '模型 API' }).click();
+  await sheet.getByRole('button', { name: /服务商/ }).click();
+  await page.getByRole('menu', { name: '选择模型服务' }).getByRole('menuitemcheckbox', { name: /自定义 API/ }).click();
+  await sheet.getByLabel('服务地址').fill(endpoint);
+  await sheet.getByLabel('模型', { exact: true }).fill('stand-in');
+  await expect(sheet.locator('.tr-ok')).toHaveText('发送并翻译');
+  await expect(sheet).toContainText('待翻译 1 句');
+  await sheet.getByRole('button', { name: '预览发送内容' }).click();
+  const preview = page.getByRole('dialog', { name: '预览发送内容' });
+  await expect(preview.locator('.pv-head').first()).toContainText('1 处对白');
+  await preview.getByRole('button', { name: '返回', exact: true }).click();
+  // Another window gives line 2 its source; the sheet still shows what was previewed.
+  await updateLine(d.page.id, two.id, { source: 'Second window' });
+  await expect(sheet).toContainText('待翻译 1 句');
+  const asked = model.seen.length;
+  await sheet.locator('.tr-ok').click();
+  await expect(page.locator('.sb-message')).toContainText('要发送的内容刚有变化');
+  await expect(sheet).toContainText('待翻译 2 句');
+  await page.waitForTimeout(400);
+  expect(model.seen.length).toBe(asked);                        // nothing sent unseen
+  // Seen now: sent as shown, both lines.
+  await sheet.locator('.tr-ok').click();
+  await expect.poll(() => model.seen.length).toBe(asked + 1);
+  expect([...model.seen.at(-1)!].sort((x, y) => x - y)).toEqual([one.id, two.id].sort((x, y) => x - y));
+  await expect.poll(async () => (await detail()).bubbles[1].translation).toBe(`新译文 ${two.id}`);
+});

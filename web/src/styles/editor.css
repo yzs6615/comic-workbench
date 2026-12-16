@@ -822,6 +822,10 @@ textarea.field { min-height: 52px; }
 .plan-card b { font: 400 16px/1.2 var(--font-serif); letter-spacing: 0.04em; }
 .plan-card small { color: var(--text-muted); font-size: var(--fs-hint); }
 .plan-card[aria-checked="true"] small { color: var(--text-secondary); }
+/* Held while the choice is in use (an export under way): the others step back and do not answer. */
+.plans[aria-disabled="true"] .plan-card { cursor: default; }
+.plans[aria-disabled="true"] .plan-card:not([aria-checked="true"]) { opacity: 0.45; }
+.plans[aria-disabled="true"] .plan-card:hover:not([aria-checked="true"]) { border-color: var(--border-subtle); }
 .plan-card:focus-visible { outline: none; }
 .plan-card:focus-visible b { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
 .plan-mark { position: absolute; top: 10px; left: 12px; display: inline-flex; color: var(--text-muted); }
@@ -1329,7 +1333,7 @@ textarea.field.pf-text { height: 78px; resize: none; line-height: 1.5; }
 .ex-ask { display: flex; flex: 1; align-items: center; gap: 8px; color: var(--text-primary); font-size: var(--fs-small); }
 .ex-ask > svg { color: var(--status-check); }
 .ex-ask-text { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
-.ex-ask-path { display: flex; min-width: 0; color: var(--text-secondary); font-size: var(--fs-hint); }
+.ex-ask-path { min-width: 0; color: var(--text-secondary); font-size: var(--fs-hint); overflow-wrap: anywhere; word-break: break-all; }
 
 /* ui-moments · download-ring: the primary button folds to a square around the ring */
 .dl {

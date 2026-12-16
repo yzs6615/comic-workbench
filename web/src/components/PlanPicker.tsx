@@ -22,6 +22,7 @@ export function PlanPicker<T extends string>({
   label,
   columns = options.length,
   className = '',
+  disabled = false,
 }: {
   options: PlanOption<T>[];
   value: T;
@@ -29,6 +30,8 @@ export function PlanPicker<T extends string>({
   label: string;
   columns?: number;
   className?: string;
+  /** Held while what was chosen is in use (an export under way): seen, focusable, not changed. */
+  disabled?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const ring = useRef<HTMLSpanElement>(null);
@@ -56,6 +59,7 @@ export function PlanPicker<T extends string>({
   }, [index, options.length]);
 
   const choose = (next: T, viaKeyboard: boolean) => {
+    if (disabled) return;
     setInstant(viaKeyboard || !motionOK() || !placed.current);
     onChange(next);
   };
@@ -64,6 +68,7 @@ export function PlanPicker<T extends string>({
     const step = { ArrowRight: 1, ArrowDown: columns, ArrowLeft: -1, ArrowUp: -columns }[event.key];
     if (step === undefined) return;
     event.preventDefault();
+    if (disabled) return;
     const target = Math.min(options.length - 1, Math.max(0, index + step));
     if (target === index) return;
     choose(options[target].value, true);
@@ -76,6 +81,7 @@ export function PlanPicker<T extends string>({
       className={`plans ${className}`}
       role="radiogroup"
       aria-label={label}
+      aria-disabled={disabled || undefined}
       style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
       data-instant={instant ? '' : undefined}
       onKeyDown={onKey}

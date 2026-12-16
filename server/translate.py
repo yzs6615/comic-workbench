@@ -13,6 +13,8 @@ next batch. Edits wait until the run ends, as the desktop window greyed itself o
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 import uuid
@@ -70,6 +72,17 @@ def language_value(text: str) -> str:
 class _Stop(Exception):
     pass
 
+
+
+def _contents(plan, ink, shots: int) -> str:
+    """What sending this plan would send, in a few characters: the lines, every batch's words (the
+    context read around them included), the pictures and the balloons lettered. Two plans with the
+    same contents send the same; a line given its source elsewhere since changes them."""
+    if plan is None:
+        return ""
+    body = [sorted(plan.targets), [[r.ids, r.messages, r.pictures] for r in plan.requests],
+            [[b.id, b.translation] for b in ink], shots]
+    return hashlib.sha1(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 @dataclass
 class Planned:
@@ -361,7 +374,8 @@ class Translation:
                 self._plans = {v.id: v for v in kept}
                 self._plans[planned.id] = planned
         return {
-            "planId": planned.id if planned else None, "scope": scope, "count": count,
+            "planId": planned.id if planned else None, "contents": _contents(plan, ink, shots), "scope": scope,
+            "count": count,
             "description": DESCRIPTIONS[tier], "summary": " · ".join(summary), "ok": ok,
             "okEnabled": preview, "destination": "".join(parts), "issue": issue, "invalid": invalid,
             "preview": preview, "needText": need_text, "showChannel": show_channel, "showApi": api and show_channel,

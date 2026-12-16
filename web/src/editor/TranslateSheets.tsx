@@ -240,8 +240,10 @@ export function TranslateFlow() {
   const submit = useCallback(async () => {
     // One check at a time for this opening; one left over from an earlier opening holds nothing.
     if (!form || sending || checking.current === opening.current) return;
-    // What the button said when it was clicked: only that is done.
+    // What the button said when it was clicked, and what the sheet (and its preview) showed would be
+    // sent: only that is done.
     const clicked = plan?.ok;
+    const shown = plan?.contents;
     const seq = ++planSeq.current;
     const opened = opening.current;
     let current: TranslatePlan;
@@ -272,6 +274,14 @@ export function TranslateFlow() {
       wb.say(`设置刚改过，按钮现在是「${current.ok}」。确认后再点。`, 'warn', 8000);
       return;
     }
+    // What would be sent is no longer what was shown (another window gave a line its source, made
+    // one final…): nothing is sent; the sheet now says what a click will send, to be looked over.
+    if (current.okEnabled && shown !== current.contents) {
+      setFolded(false);
+      setVisible(true);
+      wb.say(`要发送的内容刚有变化：${current.count.split('。')[0]}。可以先预览，确认后再点「${current.ok}」。`, 'warn', 12000);
+      return;
+    }
     if (current.invalid) {
       setFolded(false);
       setVisible(true);
@@ -285,7 +295,7 @@ export function TranslateFlow() {
       return;
     }
     void send(current);
-  }, [ed.pageId, ed.selectedId, form, plan?.ok, request?.ids, send, sending, wb]);
+  }, [ed.pageId, ed.selectedId, form, plan?.contents, plan?.ok, request?.ids, send, sending, wb]);
 
   // The first answer decides how the sheet opens: folded when settings are known and complete,
   // and 重译这句 sends at once then (open_translation(quick=True)).
