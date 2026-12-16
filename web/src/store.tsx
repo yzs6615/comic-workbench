@@ -2,7 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { api, ApiError, waitJob } from './lib/api';
-import { describeUnsaved, discardAll, focusUnsaved, hasUnsaved, settle } from './lib/pending';
+import { describeUnsaved, discardAll, focusUnsaved, hasUnsaved, registerPending, settle } from './lib/pending';
 import { closeAsked, inShell, previewChrome, shell, shellReady, windowState } from './lib/shell';
 import { currentTheme, paintLarge, paintTheme } from './lib/theme';
 import type { Bootstrap, ImportPlan, Job, Prefs, RecentCard, ScanState, Session, SettingsSection, ShelfBook, Theme, TranslateState } from './lib/types';
@@ -44,7 +44,24 @@ function useWorkbenchState() {
     theme: currentTheme(), reviewMode: 'anomalies', autoContinue: false, autoFind: true, largeText: false, tint: true,
     foldRoles: false, foldLettering: false, railOpen: true, inspectorOpen: true,
   });
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSessionState] = useState<Session | null>(null);
+  // The chapter shown, and how many times one was opened or closed here. A summary asked for before
+  // the last of these (an answer held up on its way) never puts back the chapter shown before it.
+  const sessionNow = useRef<Session | null>(null);
+  const sessionTurns = useRef(0);
+  /** A chapter opened or closed here: the one shown from now on. */
+  const showSession = useCallback((next: Session | null) => {
+    sessionNow.current = next;
+    sessionTurns.current += 1;
+    setSessionState(next);
+  }, []);
+  /** What is known now of the chapter shown (its pages, its steps): a summary of another opening —
+   *  one shown before, or one opened in another window since — changes nothing here. */
+  const setSession = useCallback((next: Session) => {
+    if (!sessionNow.current || next.openId !== sessionNow.current.openId) return;
+    sessionNow.current = next;
+    setSessionState(next);
+  }, []);
   const [view, setView] = useState<View>('home');
   const [homeTab, setHomeTab] = useState<HomeTab>('recent');
   const [recent, setRecent] = useState<RecentCard[] | null>(null);
@@ -64,7 +81,21 @@ function useWorkbenchState() {
   // The status line (the desktop window's statusBar().showMessage) and the dialogue scan's progress.
   const [status, setStatus] = useState<StatusLine | null>(null);
   const [scan, setScan] = useState<ScanState>({ running: false, message: '' });
-  const [translate, setTranslate] = useState<TranslateState>({ running: false });
+  const [translate, setTranslateState] = useState<TranslateState>({ running: false });
+  // How each recent run ended, as heard (its last progress event): a run whose 开始 was answered
+  // only after a later one began can still be told how it ended (the WorkBuddy replies it took).
+  const runEnds = useRef(new Map<number, TranslateState>());
+  const setTranslate = useCallback((next: TranslateState | ((prev: TranslateState) => TranslateState)) => {
+    setTranslateState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next;
+      if (!value.running && value.token !== undefined) {
+        runEnds.current.set(value.token, value);
+        if (runEnds.current.size > 24) runEnds.current.delete(runEnds.current.keys().next().value!);
+      }
+      return value;
+    });
+  }, []);
+  const runEnd = useCallback((token: number) => runEnds.current.get(token), []);
   // 整章校对 open over the editor: the index shows 檢査 as the current place.
   const [reviewing, setReviewing] = useState(false);
   // The reader (ReaderDialog): which book, and the chapter asked for (null = where it was left).
@@ -188,16 +219,22 @@ function useWorkbenchState() {
 
   // -- start-up
 
+  // Counts the reads of the home page: one overtaken by a later read (asked after it, answered
+  // before it) never puts back the older shelf — a read mark made in between, say.
+  const homeAsked = useRef(0);
   const refreshHome = useCallback(async () => {
+    const asked = ++homeAsked.current;
     try {
       const [r, s] = await Promise.all([
         api<{ items: RecentCard[] }>('GET', '/api/recent?limit=20'),
         api<{ books: ShelfBook[]; error: string | null }>('GET', '/api/shelf'),
       ]);
+      if (asked !== homeAsked.current) return;
       setRecent(r.items);
       setShelf(s.books);
       setShelfError(s.error);
     } catch (error) {
+      if (asked !== homeAsked.current) return;
       fail(error);
       setRecent((v) => v ?? []);
       setShelf((v) => v ?? []);
@@ -212,7 +249,7 @@ function useWorkbenchState() {
         paintTheme(data.prefs.theme);
         paintLarge(data.prefs.largeText);
         if (data.session) {
-          setSession(data.session);
+          showSession(data.session);
           setView('project');
         }
       })
@@ -232,23 +269,47 @@ function useWorkbenchState() {
   // Written one at a time, in the order chosen: a change held up on its way never lands after a
   // later one (the last choice is the one kept, here and after a reload).
   const prefsWriting = useRef<Promise<unknown>>(Promise.resolve());
+  /** Changes waiting behind another one, not sent yet: the page going away sends them (beacon). */
+  const prefsUnsent = useRef<Partial<Prefs>[]>([]);
   const savePrefs = useCallback(
     async (patch: Partial<Prefs>) => {
       setPrefs((p) => ({ ...p, ...patch }));
       const request = ++prefsRequest.current;
+      const entry = { ...patch };
+      prefsUnsent.current.push(entry);
       try {
-        const write = () => api<Prefs>('PUT', '/api/prefs', patch);
+        const write = () => {
+          prefsUnsent.current = prefsUnsent.current.filter((e) => e !== entry);
+          return api<Prefs>('PUT', '/api/prefs', patch);
+        };
         const run = prefsWriting.current.then(write, write);
         prefsWriting.current = run.catch(() => undefined);
         const saved = await run;
-        // A quicker second toggle wins: an older reply never flips the switch back.
-        if (request === prefsRequest.current) setPrefs(saved);
+        // A quicker second toggle wins: an older reply never flips the switch back. Only what was
+        // changed here is taken from the answer: a setting another window changed meanwhile (large
+        // text, say) is not shown as on while this page is still painted without it.
+        if (request === prefsRequest.current) {
+          const mine = Object.fromEntries(Object.keys(patch).map((key) => [key, saved[key as keyof Prefs]]));
+          setPrefs((p) => ({ ...p, ...mine }));
+        }
       } catch (error) {
         fail(error);
       }
     },
     [fail],
   );
+  // Reloaded or closed with a change still waiting behind another: it leaves in a request that
+  // outlives the page, so the last choice is the one kept.
+  useEffect(() => registerPending({
+    flush: () => Promise.resolve(true),
+    dirty: () => false,
+    beacon: () => {
+      if (!prefsUnsent.current.length) return;
+      const last = Object.assign({}, ...prefsUnsent.current) as Partial<Prefs>;
+      prefsUnsent.current = [];
+      void api('PUT', '/api/prefs', last, { keepalive: true }).catch(() => undefined);
+    },
+  }), []);
 
   const setTheme = useCallback(
     (theme: Theme, viaKeyboard = false) => {
@@ -274,14 +335,14 @@ function useWorkbenchState() {
 
   const enter = useCallback(
     (summary: Session) => {
-      setSession(summary);
+      showSession(summary);
       setView('project');
       if (summary.added?.length) setLastAdded({ ids: summary.added, stamp: Date.now() });
       if (summary.scan) setScan(summary.scan);
       if (summary.notice) toast(summary.notice);
       void refreshHome();
     },
-    [refreshHome, toast],
+    [refreshHome, showSession, toast],
   );
 
   const guard = useCallback(
@@ -464,13 +525,17 @@ function useWorkbenchState() {
 
   /** The open chapter's summary again, after it was changed from somewhere else (the reader). */
   const refreshSession = useCallback(async () => {
+    const turns = sessionTurns.current;
     try {
       const state = await api<{ session: Session | null }>('GET', '/api/session');
-      setSession(state.session);
+      // Another chapter opened (or this one closed) here since it was asked: its answer is old.
+      if (turns !== sessionTurns.current) return;
+      if (state.session) setSession(state.session);
+      else showSession(null);
     } catch {
       /* the next action reports it */
     }
-  }, []);
+  }, [setSession, showSession]);
 
   /** 返回「…」 from the shelf or the reader: back to the open chapter, settling the reader first. */
   const returnToProject = useCallback(held(async () => {
@@ -492,10 +557,10 @@ function useWorkbenchState() {
     }
     // Closed: home at once. Everything was settled before the close and nothing could be typed or
     // opened since (held), so there is nothing left to ask about — and nowhere left to save it.
-    setSession(null);
+    showSession(null);
     setView('home');
     void refreshHome();
-  }), [fail, goHome, held, refreshHome, session?.openId, settleEdits]);
+  }), [fail, goHome, held, refreshHome, session?.openId, settleEdits, showSession]);
 
   /** The window's × and the system's close (Alt+F4): the last change is saved before it goes. */
   const closeWindow = useCallback(held(async () => {
@@ -523,7 +588,7 @@ function useWorkbenchState() {
     setHomeTab, setPaletteOpen, setDragging, setPending, dismissToast, toast, fail,
     savePrefs, setTheme, toggleTheme, toggleLarge, refreshHome,
     openProject, chooseProject, newProject, practice, importImages, importFolder, importPaths, runImport,
-    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, leaving: leavingNow, reveal, setView, setSession, say, setScan, setTranslate, setIntent,
+    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, leaving: leavingNow, reveal, setView, setSession, say, setScan, setTranslate, runEnd, setIntent,
     setBusy, setReviewing, reading, openReader, closeReader, refreshSession,
   };
 }

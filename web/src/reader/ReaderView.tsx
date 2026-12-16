@@ -137,6 +137,8 @@ export function ReaderView() {
   /** A chapter on its way (from the first step of its loading to the last): the chapter still shown
    *  is not turned or corrected meanwhile — it is being left, and a correction could no longer be saved. */
   const changing = useRef(false);
+  /** The same, for the page: while another chapter is on its way the one shown takes no scrolling. */
+  const [leavingChapter, setLeavingChapter] = useState(false);
   /** Bookmarks and read marks, one at a time in the order made (inTurn); how many are not done. */
   const marking = useRef<Promise<unknown>>(Promise.resolve());
   const marksOut = useRef(0);
@@ -232,7 +234,9 @@ export function ReaderView() {
 
   const sync = useCallback(() => {
     const el = scroller.current;
-    if (!el || pending.current) return;
+    // Another chapter on its way: the place in this one was written when it was asked for, and is
+    // not moved now (no place of the chapter being left is sent after it).
+    if (!el || pending.current || changing.current) return;
     const [page] = positionOf(live.current.layout, el.scrollTop);
     setView((v) => (v.top === el.scrollTop && v.page === page ? v : { top: el.scrollTop, page }));
     shownAt.current = placeNow() ?? shownAt.current;
@@ -290,12 +294,14 @@ export function ReaderView() {
     async (call: () => Promise<ReaderData>, edge?: 'first' | 'last') => {
       const from = readingRef.current;
       changing.current = true;
+      setLeavingChapter(true);
       try {
         await saveNow();
         // A bookmark or read mark made here is sent (and answered) for this chapter first.
         await marking.current;
       } catch (error) {
         changing.current = false;
+        setLeavingChapter(false);
         throw error;
       }
       setLoading(true);
@@ -336,6 +342,7 @@ export function ReaderView() {
         if (error instanceof ApiError && error.status === 404 && readingRef.current === from) wbRef.current.closeReader();
       } finally {
         changing.current = false;
+        setLeavingChapter(false);
         setLoading(false);
       }
     },
@@ -437,6 +444,10 @@ export function ReaderView() {
   const wheelRef = useRef<(event: WheelEvent) => void>(() => undefined);
   wheelRef.current = (event: WheelEvent) => {
     const el = scroller.current;
+    if (changing.current) {
+      event.preventDefault();
+      return;
+    }
     if (!el || !live.current.layout.indices.length || !event.deltaY || menu || editing) return;
     const rect = el.getBoundingClientRect();
     if (event.ctrlKey) {
@@ -556,14 +567,21 @@ export function ReaderView() {
     setHeld(false);
   };
 
+  /** Counts the lines asked to be corrected: only the last one asked opens, once its page's place
+   *  is written — never one asked before it, over it or over its words. */
+  const editAsked = useRef(0);
   const edit = async (target: { pageId: number; id: number }) => {
-    if (changing.current) return;
+    if (changing.current || editingNow.current) return;
+    const asked = ++editAsked.current;
     const reading = readingRef.current;
     await saveNow();
     const page = pages.findIndex((p) => p.id === target.pageId);
     const detail = details[target.pageId] ?? (await fetchDetail(pages[page]));
     // Another chapter on its way, or here, since it was asked: the line belongs to one being left.
     if (changing.current || readingRef.current !== reading || gone.current) return;
+    // Another line asked for since (its sheet opens instead), or a sheet already open (with what is
+    // typed in it): this one is let go.
+    if (asked !== editAsked.current || editingNow.current) return;
     const line = detail?.lines.find((l) => l.id === target.id);
     setHover(null);
     setEditing({ pageId: target.pageId, bubbleId: target.id, page: page + 1, line: line?.number ?? 0, reading: readingRef.current });
@@ -728,7 +746,7 @@ export function ReaderView() {
   }), []);
 
   const setRead = async (isRead: boolean) => {
-    if (!data?.chapter) return;
+    if (!data?.chapter || changing.current) return;
     const id = data.chapter.id;
     const mine = ++readSent.current;
     try {
@@ -749,7 +767,8 @@ export function ReaderView() {
 
   const addBookmark = async () => {
     const el = scroller.current;
-    if (!el || !pages.length) return;
+    // Another chapter on its way: a mark made now could only be sent after this chapter is left.
+    if (!el || !pages.length || changing.current) return;
     const [i, offset] = positionOf(layout, el.scrollTop);
     // Where the cursor was: given back to the page afterwards only if it is still there (a sheet
     // opened meanwhile keeps it).
@@ -781,6 +800,7 @@ export function ReaderView() {
   };
 
   const removeBookmark = async (mark: ReaderBookmark) => {
+    if (changing.current) return;
     try {
       const reading = readingRef.current;
       const mine = ++markSent.current;
@@ -1010,6 +1030,7 @@ export function ReaderView() {
         <div
           ref={scroller}
           className={`rd-scroll ${hover && !showOriginal ? 'over-line' : ''}`}
+          data-switching={leavingChapter || undefined}
           tabIndex={0}
           role="document"
           aria-label={hasPages ? `漫画阅读区，第 ${current + 1} 页，共 ${pages.length} 页` : emptyLines[0]}

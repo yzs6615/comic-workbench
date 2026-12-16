@@ -524,3 +524,46 @@ test('pages exported beside a page changed by hand go to a folder of their own: 
   await page.unroute('**/api/reveal');
   await page.keyboard.press('Escape');
 });
+
+test('another folder chosen while its plan is on its way shows that folder, not the last one; one not had is asked again', async ({ page }) => {
+  const { stem } = await practice(page, 'light');
+  const away = path.join(DATA, '导出 e2e D');
+  rmSync(away, { force: true, recursive: true });
+  mkdirSync(away, { recursive: true });
+  await page.locator('.cv').focus();
+  await page.keyboard.press('Control+Alt+e');
+  const sheet = page.getByRole('dialog', { name: '导出整章' });
+  await sheet.getByRole('radiogroup', { name: '导出格式' }).getByRole('radio').nth(3).click();
+  const where = sheet.locator('.ex-dest .ex-path');
+  const label = sheet.locator('.ex-dest .field-label');
+  await expect(where).toHaveAttribute('title', /\.cbz$/);
+  // The other folder's plan: the first ask gets no answer at all, the next is held up.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/export/plan**', async (route) => {
+    if (!route.request().url().includes('folder=')) return route.continue();
+    asked.n += 1;
+    if (asked.n === 1) return route.abort('failed');
+    if (asked.n === 2) await held;
+    await route.continue().catch(() => undefined);
+  });
+  page.once('dialog', (dialog) => void dialog.accept(away));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await expect(label).toHaveText('未能核对');
+  await expect(where).toHaveAttribute('title', away);
+  // The same folder chosen again: asked again — shown as being checked, nothing to copy meanwhile.
+  page.once('dialog', (dialog) => void dialog.accept(away));
+  await sheet.getByRole('button', { name: '更改位置…' }).click();
+  await expect.poll(() => asked.n).toBe(2);
+  await expect(label).toHaveText('正在核对');
+  await expect(where).toHaveAttribute('title', away);
+  await expect(sheet.getByRole('button', { name: '复制路径' })).toBeDisabled();
+  release();
+  await expect(where).toHaveAttribute('title', path.join(away, `${stem}.cbz`));
+  await expect(label).toHaveText('保存到');
+  await page.unroute('**/api/export/plan**');
+  await page.keyboard.press('Escape');
+  rmSync(away, { force: true, recursive: true });
+});

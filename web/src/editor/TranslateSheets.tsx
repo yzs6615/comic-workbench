@@ -13,7 +13,7 @@ import { PlanPicker } from '../components/PlanPicker';
 import { ApiError } from '../lib/api';
 import { useUnsaved } from '../lib/pending';
 import { shell } from '../lib/shell';
-import { afterStart, type Channel, type TierKey, type TranslatePlan, type TranslateRun, type TranslateScope, type TranslateSettings } from '../lib/types';
+import { afterStart, type TranslateState, type Channel, type TierKey, type TranslatePlan, type TranslateRun, type TranslateScope, type TranslateSettings } from '../lib/types';
 import { useWorkbench } from '../store';
 import { useEditor } from './EditorContext';
 import { ModelService } from './ModelService';
@@ -244,8 +244,19 @@ export function TranslateFlow() {
   // The run the replies went to has ended: all written, their batches are let go of; otherwise
   // each batch's reply is kept under its prompt (replacing an older one for the same prompt).
   useEffect(() => {
-    const t = wb.translate;
-    if (!held || t.running || t.token !== held.token) return;
+    const now = wb.translate;
+    if (!held) return;
+    let t: TranslateState;
+    if (now.token === held.token) {
+      if (now.running) return;
+      t = now;
+    } else if (now.token !== undefined && now.token > held.token) {
+      // A later run has begun (another window's, say) since this one: how this one ended, as heard;
+      // not heard (the window missed it), nothing is counted as written and every reply is kept.
+      t = wb.runEnd(held.token) ?? { running: false, token: held.token, done: 0, error: '没有收到这一轮的结果' };
+    } else {
+      return;
+    }
     const written = !t.error && !t.stopped && (t.total ?? 0) > 0 && t.done === t.total;
     // Batches are written in order and a run ends at the first one refused: the first ``done`` are in
     // the chapter (let go of), the rest are kept, each under its own prompt.

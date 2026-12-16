@@ -86,6 +86,9 @@ function useFieldKeys(flush: () => Promise<boolean>, retry: () => Promise<boolea
   };
 }
 
+/** 重译这句 or 识别选区 on a line whose words were not saved (refused, or no answer). */
+const UNSAVED_FIRST = '这句的修改还没有保存成功，先处理上面的提示再继续。';
+
 const FIELD_NAMES: Record<Field, string> = { source: '原文', translation: '译文', speaker: '说话人', listener: '听话人' };
 
 /** The line changed elsewhere while it was being typed here: both versions, and the choice. */
@@ -323,7 +326,17 @@ function Fields({ bubble }: { bubble: BubbleData }) {
       <Section no="03" zh="對白" en="LINE">
         <div className="field-head">
           <label htmlFor="f-source">{sourceLabel}</label>
-          <button type="button" className="link" onClick={() => void flush().then(() => ed.recognize())} title="重新识别这处对白的原文">
+          <button
+            type="button"
+            className="link"
+            // This line, as clicked: once what is typed in it is saved (not if that was refused or
+            // failed), its region is read — never the line chosen while the save was on its way.
+            onClick={() => {
+              const target = { pageId: ed.pageId, id: bubble.id };
+              void flush().then((ok) => (ok ? ed.recognize(null, target) : wb.say(UNSAVED_FIRST, 'warn')));
+            }}
+            title="重新识别这处对白的原文"
+          >
             <Icon name="scan" size={12} />
             识别选区…
           </button>
@@ -431,7 +444,8 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             disabled={human || !draft.source.trim() || wb.translate.running}
             title={human ? '人工写的或已定稿的译文不会被重译；要重译请先清空译文。'
               : draft.source.trim() ? '沿用上次的翻译方式。已配置 API 时会直接发送这句及相关上下文，服务商可能收费。' : '这句还没有原文'}
-            onClick={() => void flush().then(() => ed.retranslateSelected(bubble.id, true))}
+            // Sent only once this line's words are saved: never with another version of its source.
+            onClick={() => void flush().then((ok) => (ok ? ed.retranslateSelected(bubble.id, true) : wb.say(UNSAVED_FIRST, 'warn')))}
           >
             {hasText ? '重译这句' : '翻译这句'}
           </button>

@@ -603,6 +603,8 @@
 
 /* Leaving under way: the work being left takes no click (below every sheet, the leave question included). */
 .inert-wrap { display: contents; }
+/* Another chapter on its way (ReaderView.load): the one shown is not scrolled, dragged or clicked. */
+.rd-scroll[data-switching] { pointer-events: none; }
 .leave-hold {
   position: fixed;
   inset: 0;

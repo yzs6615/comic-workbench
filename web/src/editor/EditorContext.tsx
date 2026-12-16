@@ -150,8 +150,16 @@ function useEditorState() {
 
   // -- loading
 
+  // This editor is gone (another chapter opened, or this one again): what it asked for is old news.
+  const alive = useRef(true);
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
   const adoptState = useCallback(
     (state: Partial<EditorState>) => {
+      // An answer about another opening of the chapter (one opened since, here or in another
+      // window), or one arriving after this editor went, changes nothing it shows.
+      if (!alive.current || (state.session && state.session.openId !== openId)) return;
       if (state.session) setSession(state.session);
       if (state.lines) setLines(state.lines);
       if (state.undo) setUndo(state.undo);
@@ -159,7 +167,7 @@ function useEditorState() {
       if (state.translate) setTranslate(state.translate);
       if (state.clipboard !== undefined) setClipboard(state.clipboard);
     },
-    [setScan, setSession, setTranslate],
+    [openId, setScan, setSession, setTranslate],
   );
 
   const refreshState = useCallback(async () => {

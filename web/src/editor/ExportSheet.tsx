@@ -94,6 +94,8 @@ export function ExportSheet() {
   const [plan, setPlan] = useState<ExportPlan | null>(null);
   /** The folder the plan shown was asked for: a plan for another one is never acted on. */
   const [planWhere, setPlanWhere] = useState<string | null>(null);
+  /** The folder whose plan could not be had (no answer, refused): chosen again, it is asked again. */
+  const [planFailed, setPlanFailed] = useState<string | null>(null);
   /** Counts the plans asked for: only the latest one's answer is shown. */
   const planAsked = useRef(0);
   const [extension, setExtension] = useState(request.extension ?? '.png');
@@ -124,6 +126,7 @@ export function ExportSheet() {
    *  same one asked again) is dropped: never shown, never acted on (null). */
   const load = async (where: string) => {
     const mine = ++planAsked.current;
+    setPlanFailed(null);
     try {
       const query = where ? `?folder=${encodeURIComponent(where)}` : '';
       const next = await api<ExportPlan>('GET', `/api/export/plan${query}`);
@@ -131,9 +134,11 @@ export function ExportSheet() {
       if (mine !== planAsked.current || gone.current) return null;
       setPlan(next);
       setPlanWhere(where);
+      setPlanFailed(null);
       return next;
     } catch (failure) {
       if (mine !== planAsked.current || gone.current) return null;
+      setPlanFailed(where);
       live.current.wb.fail(failure);
       if (!plan) live.current.ed.setExporting(null);
       return null;
@@ -258,6 +263,9 @@ export function ExportSheet() {
     dropAsk();
     setError('');
     setFolder(where);
+    // The same folder chosen again while its plan is missing (it failed, or is still on its way):
+    // asked again, as a new folder would be.
+    if (where === folder && planWhere !== folder) void load(where);
   };
 
   const changeFolder = async () => {
@@ -292,9 +300,12 @@ export function ExportSheet() {
   // Once exported, where it really went (PNG pages go to a folder of their own when the chosen one
   // already holds files of the same names): that is what 复制路径 copies and 打开文件夹 opens.
   const result = run.state === 'done' ? run.result ?? null : null;
+  // Another folder chosen, its plan not here yet (or not had): that folder is shown, being checked —
+  // never the last one's path, to copy or to export to.
+  const checking = Boolean(plan) && planWhere !== folder;
   const destination = result
     ? (format?.perPage || result.files.length !== 1 ? result.folder : result.files[0])
-    : format?.target ?? plan?.folder ?? '';
+    : checking ? folder || plan?.default || '' : format?.target ?? plan?.folder ?? '';
 
   return (
     <Sheet
@@ -376,9 +387,15 @@ export function ExportSheet() {
               </select>
             )}
             <div className="ex-dest">
-              <span className="field-label">{result ? '已保存到' : '保存到'}</span>
+              <span className="field-label">
+                {result ? '已保存到' : !checking ? '保存到' : planFailed === folder ? '未能核对' : '正在核对'}
+              </span>
               <MiddlePath path={destination} />
-              <CopyMorph text={destination} label="复制路径" className="btn-sm btn-quiet" />
+              {checking && planFailed === folder ? (
+                <button type="button" className="btn btn-sm btn-quiet" onClick={() => void load(folder)}>重试</button>
+              ) : (
+                <CopyMorph text={destination} label="复制路径" className="btn-sm btn-quiet" disabled={checking} />
+              )}
               <button type="button" className="btn btn-sm btn-quiet" disabled={loading} onClick={() => void changeFolder()}>
                 更改位置…
               </button>

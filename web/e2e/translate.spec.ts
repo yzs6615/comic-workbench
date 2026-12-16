@@ -907,3 +907,68 @@ test('重译这句 whose plan could not be asked for gives the editor back: 翻�
   await expect(chapter).toHaveCount(0);
   await page.unroute('**/api/translate/plan');
 });
+
+test('重译这句 whose words were refused (the line was saved elsewhere first) sends nothing', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('source' in body.fields) || ++asked.n > 1) return route.continue();
+    await held;                                                    // held before it reaches the service
+    await route.continue().catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('#f-source').fill(`${one.source}（这边改的）`);
+  await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await updateLine(d.page.id, one.id, { source: '另一个窗口先存的原文' });
+  release();
+  await expect(page.locator('.sb-message')).toContainText('还没有保存成功');
+  await page.waitForTimeout(800);
+  expect(model.seen.length).toBe(sent);
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('WorkBuddy replies whose 开始 is answered after a later run ended are settled: leaving does not ask', async ({ page }) => {
+  await api('PUT', '/api/translate/settings', { language: 'zh-Hans', channel: 'workbuddy' });
+  await practice(page);
+  const d = await detail();
+  const sheet = await workbuddySheet(page);
+  await sheet.locator('.tr-ok').click();
+  const ex = page.getByRole('dialog', { name: 'WorkBuddy 翻译' });
+  await ex.locator('.wb-reply').fill(answer(d.bubbles.map((b) => b.id)));
+  await expect(ex.locator('.wb-ready')).toHaveText('已就绪 1 / 1 批');
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/translate/start', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await ex.getByRole('button', { name: '使用全部译文' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  const idle = async () => !(await api<{ running: boolean }>('GET', '/api/translate')).running;
+  await expect.poll(idle, { timeout: 10_000 }).toBe(true);        // the replies are in the chapter
+  await expect.poll(async () => (await detail()).bubbles.map((b) => b.translation)).toEqual(d.bubbles.map((b) => `新译文 ${b.id}`));
+  // Another window translates the chapter, start to end.
+  const plan = await api<{ planId: string }>('POST', '/api/translate/plan', {
+    pageId: d.page.id, language: 'zh-Hans', scope: 'chapter', tier: 'quick', channel: 'api', redo: true, endpoint, model: 'stand-in',
+  });
+  await api('POST', '/api/translate/start', { planId: plan.planId });
+  await expect.poll(idle, { timeout: 10_000 }).toBe(true);
+  await page.waitForTimeout(400);
+  release();
+  await page.waitForTimeout(800);
+  await page.getByRole('navigation', { name: '位置' }).getByRole('button', { name: '首页' }).click();
+  await expect(page.locator('.home')).toBeVisible();
+  await page.unroute('**/api/translate/start');
+});

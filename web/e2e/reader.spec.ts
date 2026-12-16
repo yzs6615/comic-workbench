@@ -964,6 +964,150 @@ test('bookmarks and a read mark still on their way when the reader is left all l
   await onFirstPage();
 });
 
+test('two lines asked to be corrected while the place is being written: only the last one asked opens', async ({ page }) => {
+  await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(600);
+  const holds: (() => void)[] = [];
+  const asked = { n: 0 };
+  await page.route('**/api/reader/progress', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    asked.n += 1;
+    const response = await route.fetch();
+    await new Promise<void>((resolve) => holds.push(resolve));
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  const lines = page.getByRole('menu', { name: '按阅读顺序选择对白' });
+  await page.locator('.rd-scroll').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(odometer(page)).toHaveText('02/21');
+  await expect.poll(() => asked.n).toBe(1);                        // page 2's place written, its answer held
+  await page.keyboard.press('Enter');
+  await lines.getByRole('menuitem').first().click();               // a line of page 2 asked for
+  await page.locator('.rd-scroll').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(odometer(page)).toHaveText('03/21');
+  await page.keyboard.press('Enter');
+  await lines.getByRole('menuitem').first().click();               // then one of page 3
+  holds[0]();
+  await expect.poll(() => asked.n).toBe(2);                        // page 3's place on its way, held
+  const sheet = page.getByRole('dialog', { name: '校改这句对白' });
+  await page.waitForTimeout(500);
+  await expect(sheet).toHaveCount(0);                              // page 2's line does not open
+  holds[1]();
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toContainText('第 3 页 · 第 1 句');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await page.unroute('**/api/reader/progress');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await onFirstPage();
+});
+
+test('while the next chapter is on its way 连续滚动 does not scroll the chapter shown, nor write a place in it', async ({ page }) => {
+  await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.getByRole('tab', { name: '连续滚动' }).click();
+  await page.waitForTimeout(700);
+  const places: string[] = [];
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().includes('/api/reader/progress')) places.push(request.url());
+  });
+  const scroller = page.locator('.rd-scroll');
+  await scroller.focus();
+  const hold = await holdRequest(page, '**/api/reader/go', 'POST');
+  await page.keyboard.press('Control+ArrowRight');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  const top = await scroller.evaluate((el) => el.scrollTop);
+  const written = places.length;
+  const box = (await scroller.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 900);
+  await page.waitForTimeout(600);
+  expect(await scroller.evaluate((el) => el.scrollTop)).toBe(top);
+  expect(places.length).toBe(written);
+  hold.release();
+  await expect(page.locator('.rd-chapter')).toContainText('第10话 两句对白');
+  await page.unroute('**/api/reader/go');
+  await page.getByRole('tab', { name: '单页翻阅' }).click();
+  await page.waitForTimeout(400);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await onFirstPage();
+});
+
+test('while the next chapter is on its way no bookmark is added to the chapter shown', async ({ page }) => {
+  await onFirstPage();
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  const marks: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/api/reader/bookmarks')) marks.push(request.method());
+  });
+  await page.locator('.rd-scroll').focus();
+  const hold = await holdRequest(page, '**/api/reader/go', 'POST');
+  await page.keyboard.press('Control+ArrowRight');
+  await expect.poll(() => hold.state.asked).toBe(1);
+  await page.getByRole('button', { name: '加书签' }).click();
+  await page.waitForTimeout(400);
+  expect(marks).toEqual([]);
+  await expect(page.locator('.rd-marks .num')).toHaveText('00');
+  hold.release();
+  await expect(page.locator('.rd-chapter')).toContainText('第10话 两句对白');
+  await page.waitForTimeout(400);
+  expect(marks).toEqual([]);
+  await page.unroute('**/api/reader/go');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await onFirstPage();
+});
+
+test('a read of the shelf answered after a later one never puts back the older read marks', async ({ page }) => {
+  const { long } = await onFirstPage();
+  await api('PUT', `/api/shelf/chapters/${long.id}/read`, { isRead: false });
+  const book = await shelfTab(page, 'light');
+  await expect(book).toBeVisible();
+  await page.waitForTimeout(400);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/shelf', async (route) => {
+    if (route.request().method() !== 'GET' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await page.keyboard.press('Escape');                             // back: the shelf read again, held
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await expect.poll(() => asked.n).toBe(1);
+  const read = page.getByRole('switch', { name: '本章已读' });
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await read.click();
+  await expect(read).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');                             // back again: read once more, answered
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await expect.poll(() => asked.n).toBe(2);
+  await expect(book).toContainText('已读 1 章');
+  release();
+  await page.waitForTimeout(600);
+  await expect(book).toContainText('已读 1 章');
+  await page.unroute('**/api/shelf');
+  await api('PUT', `/api/shelf/chapters/${long.id}/read`, { isRead: false });
+  await onFirstPage();
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

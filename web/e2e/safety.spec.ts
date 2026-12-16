@@ -1277,3 +1277,126 @@ test('large text switched twice while the first change is on its way: the last c
   expect((await api<{ prefs: { largeText: boolean } }>('GET', '/api/bootstrap')).prefs.largeText).toBe(false);
   await page.unroute('**/api/prefs');
 });
+
+/** A chapter opened from Ctrl+K's recent projects, by its file. */
+async function openRecent(page: Page, file: string) {
+  const stem = path.basename(file, '.comicproj');
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await palette.getByRole('combobox').fill(stem);
+  const exact = new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  await palette.getByRole('option').filter({ has: page.locator('.truncate', { hasText: exact }) }).first().click();
+  await expect(palette).toHaveCount(0);
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', file);
+  await page.locator('.cv-page').waitFor();
+}
+
+test('a summary of the chapter left, answered after another was opened, never takes the window back to it', async ({ page }) => {
+  await api('POST', '/api/projects/practice');
+  const first = (await session()).path;
+  await api('POST', '/api/projects/practice');
+  const second = (await session()).path;
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/state', async (route) => {
+    if (route.request().method() !== 'GET' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await openRecent(page, first);
+  await expect.poll(() => asked.n).toBeGreaterThan(0);          // its summary read, the answer held
+  await openRecent(page, second);
+  release();
+  await page.waitForTimeout(600);
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', second);
+  expect((await session()).path).toBe(second);
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').fill('第二章里改的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('第二章里改的译文');
+  await page.unroute('**/api/session/state');
+});
+
+test('识别选区 with its words still being saved reads the line it was clicked on, whatever is chosen meanwhile', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one, two] = d.bubbles;
+  const typed = `${one.source}。`;
+  await page.route('**/api/ocr/languages', (route) => route.fulfill({ json: { languages: [{ tag: 'ja', name: '日本語' }] } }));
+  const read: string[] = [];
+  await page.route('**/recognize', (route) => {
+    read.push(route.request().url());
+    return route.fulfill({ json: { text: '识别出的字', current: typed } });
+  });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('source' in body.fields) || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.locator('#f-source').fill(typed);
+  await page.getByRole('button', { name: '识别选区…' }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await page.locator(`.insp-list .ln[data-id="${two.id}"]`).click();
+  release();
+  const language = page.getByRole('dialog', { name: '用 Windows 文字识别' });
+  const result = page.getByRole('dialog', { name: '识别出的原文' });
+  await expect(language.or(result)).toBeVisible();
+  if (await language.isVisible()) await language.getByRole('button', { name: '识别', exact: true }).click();
+  await expect(result).toBeVisible();
+  expect(read).toHaveLength(1);
+  expect(read[0]).toContain(`/bubbles/${one.id}/recognize`);
+  await result.getByRole('button', { name: '替换原文' }).click();
+  await expect(result).toBeHidden();
+  await expect.poll(async () => (await detail()).bubbles[0].source).toBe('识别出的字');
+  expect((await detail()).bubbles[1].source).toBe(two.source);
+  await page.unroute('**/api/session/pages/*/edit');
+  await page.unroute('**/recognize');
+  await page.unroute('**/api/ocr/languages');
+});
+
+test('large text switched on in another window is not shown as on here, where the page is still painted without it', async ({ page }) => {
+  await api('PUT', '/api/prefs', { largeText: false, theme: 'light' });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  const prefs = async () => (await api<{ prefs: { largeText: boolean; theme: string } }>('GET', '/api/bootstrap')).prefs;
+  await api('PUT', '/api/prefs', { largeText: true });             // another window
+  await page.keyboard.press('Control+Shift+T');                    // this one changes only the theme
+  await expect.poll(async () => (await prefs()).theme).toBe('dark');
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Control+Shift+L');                    // large text, as this page shows it: on
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.large)).toBe('true');
+  await expect.poll(async () => (await prefs()).largeText).toBe(true);
+  await api('PUT', '/api/prefs', { largeText: false, theme: 'light' });
+});
+
+test('a large-text change still waiting behind another when the page is reloaded is the one kept', async ({ page }) => {
+  await api('PUT', '/api/prefs', { largeText: false });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/prefs', async (route) => {
+    if (route.request().method() !== 'PUT' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();                          // written; its answer held
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.keyboard.press('Control+Shift+L');
+  await expect.poll(() => asked.n).toBe(1);
+  await page.keyboard.press('Control+Shift+L');                    // waits behind the first
+  await page.waitForTimeout(380);
+  await page.reload();
+  release();
+  await expect.poll(async () => (await api<{ prefs: { largeText: boolean } }>('GET', '/api/bootstrap')).prefs.largeText).toBe(false);
+  await page.unroute('**/api/prefs');
+});
