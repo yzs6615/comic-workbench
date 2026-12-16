@@ -86,7 +86,7 @@ function useFieldKeys(flush: () => Promise<boolean>, retry: () => Promise<boolea
   };
 }
 
-/** 重译这句 or 识别选区 on a line whose words were not saved (refused, or no answer). */
+/** 识别选区 on a line whose words were not saved (refused, or no answer). */
 const UNSAVED_FIRST = '这句的修改还没有保存成功，先处理上面的提示再继续。';
 
 const FIELD_NAMES: Record<Field, string> = { source: '原文', translation: '译文', speaker: '说话人', listener: '听话人' };
@@ -445,7 +445,7 @@ function Fields({ bubble }: { bubble: BubbleData }) {
             title={human ? '人工写的或已定稿的译文不会被重译；要重译请先清空译文。'
               : draft.source.trim() ? '沿用上次的翻译方式。已配置 API 时会直接发送这句及相关上下文，服务商可能收费。' : '这句还没有原文'}
             // Sent only once this line's words are saved: never with another version of its source.
-            onClick={() => void flush().then((ok) => (ok ? ed.retranslateSelected(bubble.id, true) : wb.say(UNSAVED_FIRST, 'warn')))}
+            onClick={() => void ed.retranslateSelected(bubble.id)}
           >
             {hasText ? '重译这句' : '翻译这句'}
           </button>

@@ -47,6 +47,10 @@ export interface ApiOptions {
   reading?: string | null;
 }
 
+/** Changes this page made that the service has answered: a summary read across one of them may
+ *  have been taken before it, so it is not trusted (readSettled). */
+let written = 0;
+
 export async function api<T>(method: string, path: string, body?: unknown, options: ApiOptions = {}): Promise<T> {
   let response: Response;
   try {
@@ -79,7 +83,20 @@ export async function api<T>(method: string, path: string, body?: unknown, optio
     }
     throw new ApiError(message, response.status, stale, conflict);
   }
+  if (method !== 'GET') written += 1;
   return (await response.json()) as T;
+}
+
+/** A summary (the chapter's pages, its undo, its runs) read with nothing changed here while it was
+ *  on its way. One that crossed a change of this page's (a page deleted, a line made final) may
+ *  describe the chapter before it: it is read again; null if changes keep crossing it. */
+export async function readSettled<T>(path: string, options: ApiOptions = {}): Promise<T | null> {
+  for (let tries = 0; tries < 4; tries += 1) {
+    const before = written;
+    const reply = await api<T>('GET', path, undefined, options);
+    if (written === before) return reply;
+  }
+  return null;
 }
 
 /** api() bound to one chapter opening: every request it makes carries that chapter's openId. */

@@ -1108,6 +1108,59 @@ test('a read of the shelf answered after a later one never puts back the older r
   await onFirstPage();
 });
 
+/** In the reader, a way out asked while this page's place is still being written (its answer held),
+ *  then the reader left by the title bar's 作品书架 and another chapter opened in the editor. */
+async function leftAnotherWay(page: Page, asked: () => Promise<void>) {
+  await onFirstPage();
+  await api('POST', '/api/session/close');
+  const book = await shelfTab(page, 'light');
+  await book.locator('.row-resume').click();
+  await expect(page.locator('.rd-chapter')).toContainText('第2话 雨夜的约定');
+  await expect(page.locator('.rd-lettered').first()).toBeVisible();
+  await page.waitForTimeout(600);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const writes = { n: 0 };
+  await page.route('**/api/reader/progress', async (route) => {
+    if (route.request().method() !== 'POST' || ++writes.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await page.locator('.rd-scroll').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(odometer(page)).toHaveText('02/21');
+  await expect.poll(() => writes.n).toBe(1);                       // page 2's place written, its answer held
+  await asked();                                                   // waits for that answer
+  await page.locator('.tb-crumb').getByRole('button', { name: '作品书架' }).click();
+  await expect(page.locator('.reader')).toHaveCount(0);
+  await page.getByRole('tab', { name: /最近打开/ }).click();
+  await page.getByRole('button', { name: '试用示例' }).first().click();
+  await page.locator('.cv-page').waitFor();
+  const other = (await api<{ session: { path: string } }>('GET', '/api/session/state')).session.path;
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', other);
+  release();
+  await page.waitForTimeout(1000);
+  // The chapter opened since stays, here and at the service.
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', other);
+  await expect(page.locator('.cv-page')).toBeVisible();
+  expect((await api<{ session: { path: string } }>('GET', '/api/session/state')).session.path).toBe(other);
+  await page.unroute('**/api/reader/progress');
+  await api('POST', '/api/session/close');
+  await onFirstPage();
+}
+
+test('在编辑器中打开本章 asked before the reader was left another way, and another chapter opened, goes nowhere', async ({ page }) => {
+  await leftAnotherWay(page, () => page.getByRole('button', { name: '在编辑器中打开本章' }).click());
+});
+
+test('返回书架 (Esc) asked before the reader was left another way, and another chapter opened, never takes that one away', async ({ page }) => {
+  await leftAnotherWay(page, async () => {
+    await page.locator('.rd-scroll').focus();
+    await page.keyboard.press('Escape');
+  });
+});
+
 test('a chapter whose file moved says so, and is relinked from the reader', async ({ page }) => {
   const moved = path.join(READ, '搬走的第10话.comicproj');
   renameSync(chapterPath(2), moved);

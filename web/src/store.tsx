@@ -1,11 +1,12 @@
 // App state and actions. Every action goes through server/app.py; nothing is simulated here.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { api, ApiError, waitJob } from './lib/api';
+import { api, ApiError, readSettled, waitJob } from './lib/api';
 import { describeUnsaved, discardAll, focusUnsaved, hasUnsaved, registerPending, settle } from './lib/pending';
 import { closeAsked, inShell, previewChrome, shell, shellReady, windowState } from './lib/shell';
 import { currentTheme, paintLarge, paintTheme } from './lib/theme';
 import type { Bootstrap, ImportPlan, Job, Prefs, RecentCard, ScanState, Session, SettingsSection, ShelfBook, Theme, TranslateState } from './lib/types';
+import { laterRun } from './lib/types';
 import type { ToastItem } from './components/Chrome';
 
 /** Why leaving the chapter stopped to ask, and what the user chose. */
@@ -63,6 +64,8 @@ function useWorkbenchState() {
     setSessionState(next);
   }, []);
   const [view, setView] = useState<View>('home');
+  const viewNow = useRef(view);
+  viewNow.current = view;
   const [homeTab, setHomeTab] = useState<HomeTab>('recent');
   const [recent, setRecent] = useState<RecentCard[] | null>(null);
   const [shelf, setShelf] = useState<ShelfBook[] | null>(null);
@@ -80,14 +83,27 @@ function useWorkbenchState() {
   const [lastAdded, setLastAdded] = useState<{ ids: number[]; stamp: number } | null>(null);
   // The status line (the desktop window's statusBar().showMessage) and the dialogue scan's progress.
   const [status, setStatus] = useState<StatusLine | null>(null);
-  const [scan, setScan] = useState<ScanState>({ running: false, message: '' });
+  const [scan, setScanState] = useState<ScanState>({ running: false, message: '' });
+  // A view of the scan heard late (a start or stop answered after it ended, an old summary) never
+  // shows an ended scan running again.
+  const scanNow = useRef(scan);
+  const setScan = useCallback((next: ScanState | ((prev: ScanState) => ScanState)) => {
+    setScanState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : laterRun(prev, next);
+      scanNow.current = value;
+      return value;
+    });
+  }, []);
   const [translate, setTranslateState] = useState<TranslateState>({ running: false });
   // How each recent run ended, as heard (its last progress event): a run whose 开始 was answered
   // only after a later one began can still be told how it ended (the WorkBuddy replies it took).
   const runEnds = useRef(new Map<number, TranslateState>());
+  const translateNow = useRef(translate);
   const setTranslate = useCallback((next: TranslateState | ((prev: TranslateState) => TranslateState)) => {
     setTranslateState((prev) => {
-      const value = typeof next === 'function' ? next(prev) : next;
+      // Heard as it stands (an event, a summary, an answer): never an earlier or ended run revived.
+      const value = typeof next === 'function' ? next(prev) : laterRun(prev, next);
+      translateNow.current = value;
       if (!value.running && value.token !== undefined) {
         runEnds.current.set(value.token, value);
         if (runEnds.current.size > 24) runEnds.current.delete(runEnds.current.keys().next().value!);
@@ -96,6 +112,12 @@ function useWorkbenchState() {
     });
   }, []);
   const runEnd = useCallback((token: number) => runEnds.current.get(token), []);
+  /** A summary (an answer, a chapter read) taken while a run was going that is already known to have
+   *  ended, or before a later run began: all of it is older than what is shown (the step the chapter
+   *  is at, its lines), not only its run. */
+  const behind = useCallback((state: { scan?: ScanState | null; translate?: TranslateState | null }) =>
+    Boolean((state.scan && laterRun(scanNow.current, state.scan) !== state.scan)
+      || (state.translate && laterRun(translateNow.current, state.translate) !== state.translate)), []);
   // 整章校对 open over the editor: the index shows 檢査 as the current place.
   const [reviewing, setReviewing] = useState(false);
   // The reader (ReaderDialog): which book, and the chapter asked for (null = where it was left).
@@ -242,13 +264,18 @@ function useWorkbenchState() {
   }, [fail]);
 
   useEffect(() => {
+    const turns = sessionTurns.current;
     api<Bootstrap>('GET', '/api/bootstrap')
       .then((data) => {
         setBoot(data);
-        setPrefs(data.prefs);
-        paintTheme(data.prefs.theme);
-        paintLarge(data.prefs.largeText);
-        if (data.session) {
+        // Settings changed here before this answer came are newer: they stay.
+        const now = { ...data.prefs, ...prefsLocal.current };
+        setPrefs(now);
+        paintTheme(now.theme);
+        paintLarge(now.largeText);
+        // The chapter open when the page loaded is shown only if the user is still where the page
+        // started: one opened (or the reader, the shelf) meanwhile is never taken away for it.
+        if (data.session && turns === sessionTurns.current && viewNow.current === 'home') {
           showSession(data.session);
           setView('project');
         }
@@ -270,17 +297,25 @@ function useWorkbenchState() {
   // later one (the last choice is the one kept, here and after a reload).
   const prefsWriting = useRef<Promise<unknown>>(Promise.resolve());
   /** Changes waiting behind another one, not sent yet: the page going away sends them (beacon). */
-  const prefsUnsent = useRef<Partial<Prefs>[]>([]);
+  const prefsUnsent = useRef<(Partial<Prefs> & { stamp: number })[]>([]);
+  /** When each change was made (its milliseconds, never twice the same): the service keeps a
+   *  setting's latest change, even if an earlier one — sent from this page before a reload, held up
+   *  on its way — reaches it last. */
+  const prefsStamp = useRef(0);
+  /** Every change made on this page: the start-up answer, if later, does not undo them. */
+  const prefsLocal = useRef<Partial<Prefs>>({});
   const savePrefs = useCallback(
     async (patch: Partial<Prefs>) => {
       setPrefs((p) => ({ ...p, ...patch }));
+      prefsLocal.current = { ...prefsLocal.current, ...patch };
       const request = ++prefsRequest.current;
-      const entry = { ...patch };
+      prefsStamp.current = Math.max(Date.now(), prefsStamp.current + 1);
+      const entry = { ...patch, stamp: prefsStamp.current };
       prefsUnsent.current.push(entry);
       try {
         const write = () => {
           prefsUnsent.current = prefsUnsent.current.filter((e) => e !== entry);
-          return api<Prefs>('PUT', '/api/prefs', patch);
+          return api<Prefs>('PUT', '/api/prefs', entry);
         };
         const run = prefsWriting.current.then(write, write);
         prefsWriting.current = run.catch(() => undefined);
@@ -305,7 +340,9 @@ function useWorkbenchState() {
     dirty: () => false,
     beacon: () => {
       if (!prefsUnsent.current.length) return;
-      const last = Object.assign({}, ...prefsUnsent.current) as Partial<Prefs>;
+      // Each setting as last chosen; stamped with the latest change, as all of them were made after
+      // anything already sent.
+      const last = Object.assign({}, ...prefsUnsent.current) as Partial<Prefs> & { stamp: number };
       prefsUnsent.current = [];
       void api('PUT', '/api/prefs', last, { keepalive: true }).catch(() => undefined);
     },
@@ -527,9 +564,10 @@ function useWorkbenchState() {
   const refreshSession = useCallback(async () => {
     const turns = sessionTurns.current;
     try {
-      const state = await api<{ session: Session | null }>('GET', '/api/session');
+      // Read again if a change made here (a page deleted, say) crossed it on the way.
+      const state = await readSettled<{ session: Session | null }>('/api/session');
       // Another chapter opened (or this one closed) here since it was asked: its answer is old.
-      if (turns !== sessionTurns.current) return;
+      if (!state || turns !== sessionTurns.current) return;
       if (state.session) setSession(state.session);
       else showSession(null);
     } catch {
@@ -588,7 +626,7 @@ function useWorkbenchState() {
     setHomeTab, setPaletteOpen, setDragging, setPending, dismissToast, toast, fail,
     savePrefs, setTheme, toggleTheme, toggleLarge, refreshHome,
     openProject, chooseProject, newProject, practice, importImages, importFolder, importPaths, runImport,
-    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, leaving: leavingNow, reveal, setView, setSession, say, setScan, setTranslate, runEnd, setIntent,
+    insertAfter, pasteFiles, goHome, closeProject, returnToProject, closeWindow, leaveAsk, answerLeave, leaving: leavingNow, reveal, setView, setSession, say, setScan, setTranslate, runEnd, behind, setIntent,
     setBusy, setReviewing, reading, openReader, closeReader, refreshSession,
   };
 }

@@ -972,3 +972,80 @@ test('WorkBuddy replies whose 开始 is answered after a later run ended are set
   await expect(page.locator('.home')).toBeVisible();
   await page.unroute('**/api/translate/start');
 });
+
+test('重译所选这句 from the 翻译 menu or the command palette, with the line\'s words refused, sends nothing either', async ({ page }) => {
+  await practice(page);
+  await quickReady();
+  const d = await detail();
+  const [one] = d.bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/pages/*/edit', async (route) => {
+    const body = route.request().postDataJSON() as { op: string; fields?: Record<string, unknown> };
+    if (body.op !== 'update' || !body.fields || !('source' in body.fields) || ++asked.n > 1) return route.continue();
+    await held;                                                    // held before it reaches the service
+    await route.continue().catch(() => undefined);
+  });
+  const sent = model.seen.length;
+  await page.locator('#f-source').fill(`${one.source}（这边改的）`);
+  // 翻译 → 重译所选这句, the field's save on its way.
+  await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^翻译/ }).click();
+  await page.getByRole('menu', { name: '翻译' }).locator('[role^="menuitem"]').filter({ hasText: /^重译所选这句/ }).click();
+  await expect.poll(() => asked.n).toBe(1);
+  await updateLine(d.page.id, one.id, { source: '另一个窗口先存的原文' });
+  release();
+  await expect(page.locator('.sb-message')).toContainText('还没有保存成功');
+  await page.waitForTimeout(800);
+  expect(model.seen.length).toBe(sent);
+  // The refusal still standing: the command palette's 重译所选这句 sends nothing either.
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await palette.getByRole('combobox').fill('重译所选这句');
+  await palette.getByRole('option', { name: /重译所选这句/ }).first().click();
+  await page.waitForTimeout(800);
+  expect(model.seen.length).toBe(sent);
+  expect((await detail()).bubbles[0].translation).toBe(one.translation);
+  await page.unroute('**/api/session/pages/*/edit');
+});
+
+test('a chapter summary read while a line was being translated, answered after it was written, does not bring the run back', async ({ page }) => {
+  await api('PUT', '/api/prefs', { reviewMode: 'anomalies' });
+  await practice(page);
+  await quickReady();
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  model.setDelay(1500);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  try {
+    await page.locator('.line-actions').getByRole('button', { name: '重译这句' }).click();
+    await expect(page.getByRole('status', { name: '翻译进度' })).toBeVisible();
+    await page.route('**/api/session/state', async (route) => {
+      if (route.request().method() !== 'GET' || ++asked.n > 1) return route.continue();
+      const response = await route.fetch();                        // taken while the run goes on
+      await held;
+      await route.fulfill({ response }).catch(() => undefined);
+    });
+    // 校对 → 逐句定稿 reads the chapter's summary again, while the model is still answering.
+    await page.getByRole('group', { name: /章节流程/ }).getByRole('button', { name: /^校对/ }).click();
+    await page.getByRole('menu', { name: '校对' }).locator('[role^="menuitem"]').filter({ hasText: /^逐句定稿/ }).click();
+    await expect.poll(() => asked.n).toBe(1);
+    await expect.poll(async () => (await detail()).bubbles[0].translation, { timeout: 10_000 }).toBe(`新译文 ${one.id}`);
+    await expect(page.getByRole('status', { name: '翻译进度' })).toHaveCount(0);
+    release();
+    await page.waitForTimeout(800);
+    await expect(page.getByRole('status', { name: '翻译进度' })).toHaveCount(0);
+    await page.locator('.cv').focus();
+    await page.keyboard.press('Control+t');
+    await expect(page.getByRole('dialog', { name: '翻译整章' })).toBeVisible();
+    await page.keyboard.press('Escape');
+  } finally {
+    model.setDelay(0);
+    release();
+    await page.unroute('**/api/session/state');
+    await api('PUT', '/api/prefs', { reviewMode: 'anomalies' });
+  }
+});

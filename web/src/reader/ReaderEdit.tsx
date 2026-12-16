@@ -45,20 +45,27 @@ export function ReaderEdit({
   const translationRef = useRef<HTMLTextAreaElement>(null);
   const seq = useRef(0);
 
+  // The cursor goes to the end of the translation once the line's words are shown: only then is the
+  // field enabled (a focus asked for before that, on a busy page, would be lost).
+  const focusOnce = useRef(true);
+  useEffect(() => {
+    if (!fields || !focusOnce.current) return;
+    focusOnce.current = false;
+    const el = translationRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [fields]);
+
   useEffect(() => {
     let alive = true;
+    focusOnce.current = true;
     api<ReaderEditData>('GET', `/api/reader/pages/${target.pageId}/bubbles/${target.bubbleId}`, undefined, { reading: target.reading })
       .then((d) => {
         if (!alive) return;
         setData(d);
         setFields({ source: d.source, translation: d.translation, speaker: d.speaker, listener: d.listener });
         setDraft(d);
-        requestAnimationFrame(() => {
-          const el = translationRef.current;
-          if (!el) return;
-          el.focus();
-          el.setSelectionRange(el.value.length, el.value.length);
-        });
       })
       .catch((e) => alive && setError(message(e)));
     return () => {

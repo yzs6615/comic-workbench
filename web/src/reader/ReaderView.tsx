@@ -701,8 +701,14 @@ export function ReaderView() {
 
   // -- the controls
 
+  // The way out asked last (返回书架, 在编辑器中打开本章): one asked before it, still waiting for this
+  // chapter's place to be written, goes nowhere once it is answered — and nothing does once the
+  // reader was left another way (the title bar, then another chapter opened, say).
+  const outAsked = useRef(0);
   const leave = async () => {
+    const asked = ++outAsked.current;
     await saveNow();
+    if (gone.current || asked !== outAsked.current) return;
     wb.closeReader();
   };
 
@@ -840,7 +846,9 @@ export function ReaderView() {
   const openInEditor = async () => {
     const chapter = data?.chapter;
     if (!chapter) return;
+    const asked = ++outAsked.current;
     await saveNow();
+    if (gone.current || asked !== outAsked.current) return;
     await wb.openProject(chapter.path);
   };
 

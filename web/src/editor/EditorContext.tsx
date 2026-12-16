@@ -1,7 +1,7 @@
 // Editor state and actions. Each action is the web twin of a Workbench method in app.py; every
 // change goes through server/editor.py, and every reply carries the page as the server now has it.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ApiError, openEvents, scopedApi, waitJob } from '../lib/api';
+import { ApiError, openEvents, readSettled, scopedApi, waitJob } from '../lib/api';
 import { flushAll, registerPending } from '../lib/pending';
 import { shell } from '../lib/shell';
 import type {
@@ -160,6 +160,8 @@ function useEditorState() {
       // An answer about another opening of the chapter (one opened since, here or in another
       // window), or one arriving after this editor went, changes nothing it shows.
       if (!alive.current || (state.session && state.session.openId !== openId)) return;
+      // Taken while a run was going that has ended since (or before a later one): all of it is old.
+      if (wb.behind(state)) return;
       if (state.session) setSession(state.session);
       if (state.lines) setLines(state.lines);
       if (state.undo) setUndo(state.undo);
@@ -167,13 +169,13 @@ function useEditorState() {
       if (state.translate) setTranslate(state.translate);
       if (state.clipboard !== undefined) setClipboard(state.clipboard);
     },
-    [openId, setScan, setSession, setTranslate],
+    [openId, setScan, setSession, setTranslate, wb.behind],
   );
 
   const refreshState = useCallback(async () => {
     try {
-      const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
-      if (state.session) adoptState(state);
+      const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
+      if (state?.session) adoptState(state);
     } catch (error) {
       fail(error);
     }
@@ -219,9 +221,9 @@ function useEditorState() {
           // The page is gone (deleted in another window): the chapter is read again, and what is
           // shown moves to its first page (or to none), so nothing is left pointing at it.
           try {
-            const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
+            const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
             if (request !== pageRequest.current) return;
-            if (state.session && !state.session.pages.some((p) => p.id === id)) {
+            if (state?.session && !state.session.pages.some((p) => p.id === id)) {
               adoptState(state);
               say('这一页已经不在了（可能在别的窗口删掉了），已转到现有的页面。', 'warn', 8000);
               void reloadRef.current(state.session.pages[0]?.id ?? null, null);
@@ -1038,8 +1040,8 @@ function useEditorState() {
       // them, since this one last heard): the next line and the count left come from there.
       if (!fresh) {
         try {
-          const state = await api<EditorState & { session: EditorState['session'] | null }>('GET', '/api/session/state');
-          if (state.session) {
+          const state = await readSettled<EditorState & { session: EditorState['session'] | null }>('/api/session/state', { open: openId });
+          if (state?.session) {
             adoptState(state);
             fresh = state.lines;
           }
@@ -1212,6 +1214,9 @@ function useEditorState() {
         const result = await api<{ queued: boolean; message: string; scan: EditorState['scan']; session: EditorState['session'] }>(
           'POST', '/api/session/scan', { pages, mode },
         );
+        // Answered after the scan it started was heard ending: its picture of the chapter (the step
+        // it is at — 停止识别) is older than what is shown.
+        if (wb.behind({ scan: result.scan })) return;
         setScan(result.scan);
         setSession(result.session);
         say(result.message);
@@ -1219,7 +1224,7 @@ function useEditorState() {
         fail(error);
       }
     },
-    [fail, say, setScan, setSession],
+    [fail, say, setScan, setSession, wb.behind],
   );
 
   /** refind_dialogue: ask first when unchanged automatic regions would be replaced. */
@@ -1412,11 +1417,20 @@ function useEditorState() {
     setSizesOpen(true);
   }, []);
 
-  /** retranslate_selected: one line, with the desktop window's two refusals. */
-  /** ``kept``: asked from the line's own panel once its words were saved — the line chosen since
-   *  then (if another) stays chosen; the translation still goes to the line it was asked for. */
+  /** retranslate_selected: one line, with the desktop window's two refusals. From every way in (the
+   *  line's panel, the 翻译 menu, the command palette, a shortcut) the line asked for has its words
+   *  saved first: if that save is refused or gets no answer, nothing is planned or sent — the model
+   *  never gets another version of its source. A line chosen while the save was on its way stays
+   *  chosen; the translation still goes to the line it was asked for. */
   const retranslateSelected = useCallback(
-    (id = live.current.selectedId, kept = false) => {
+    async (id = live.current.selectedId) => {
+      const pageId = live.current.pageId;
+      if (id === null || pageId === null) return;
+      if (!(await drafts.flushLine(pageId, id))) {
+        say('这句的修改还没有保存成功，先处理右栏的提示再继续。', 'warn');
+        return;
+      }
+      if (live.current.pageId !== pageId) return;
       const region = live.current.detail?.bubbles.find((b) => b.id === id);
       if (!region) return;
       if (!region.source.trim()) {
@@ -1427,12 +1441,10 @@ function useEditorState() {
         say('这句是人工写的或已定稿的译文，不会被重译；要重译请先清空译文。');
         return;
       }
-      // The line it was asked for, even if another was chosen while its words were being saved;
-      // that choice stays.
-      if (!kept || live.current.selectedId === null) setSelectedId(region.id);
-      openTranslation('selected', true, undefined, { pageId: live.current.pageId, selectedId: region.id });
+      if (live.current.selectedId === null) setSelectedId(region.id);
+      openTranslation('selected', true, undefined, { pageId, selectedId: region.id });
     },
-    [openTranslation, say],
+    [drafts, openTranslation, say],
   );
 
   const stopTranslation = useCallback(async () => {

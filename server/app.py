@@ -157,6 +157,8 @@ class PrefsBody(BaseModel):
     railOpen: bool | None = None
     inspectorOpen: bool | None = None
     reviewMode: str | None = Field(default=None, max_length=20)
+    # When the change was made on the page (its clock, in milliseconds): see update_prefs.
+    stamp: int | None = None
 
 
 class EditBody(BaseModel):
@@ -580,10 +582,22 @@ def create_app(ctx: AppContext, *, dev_origins: list[str] | None = None,
             "modelsAvailable": await run_in_threadpool(session_host.models_available),
         }
 
+    # When each setting was last changed, as the pages stamped it. A change made before one already
+    # kept (sent from a page since reloaded, and held up on its way) is not applied over it: the
+    # setting keeps the user's last choice whatever order the writes arrive in. Unstamped writes
+    # (older pages, tools) apply as they come.
+    prefs_stamps: dict[str, int] = {}
+
     @app.put("/api/prefs")
     async def update_prefs(body: PrefsBody):
         values = body.model_dump(exclude_none=True)
-        return ctx.prefs.update(values)
+        stamp = values.pop("stamp", None)
+        if stamp is not None:
+            values = {key: value for key, value in values.items() if stamp >= prefs_stamps.get(key, stamp)}
+        saved = ctx.prefs.update(values) if values else ctx.prefs.snapshot()
+        if stamp is not None:
+            prefs_stamps.update(dict.fromkeys(values, stamp))
+        return saved
 
     # -- start page
 

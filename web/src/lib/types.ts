@@ -718,9 +718,16 @@ export function afterStart(prev: TranslateState, reply: TranslateState): Transla
 }
 
 export function afterStop(prev: TranslateState, reply: TranslateState): TranslateState {
-  if (prev.token !== undefined && reply.token !== undefined) {
-    if (reply.token < prev.token) return prev;
-    if (reply.token === prev.token && !prev.running && reply.running) return prev;
+  return laterRun(prev, reply);
+}
+
+/** Two views of numbered runs (a translation, a dialogue scan), the one shown and one just heard
+ *  (an answer, a chapter summary, an event): an earlier run never replaces a later one, and a run
+ *  seen ended is never shown running again by a view taken before it ended. */
+export function laterRun<T extends { running: boolean; token?: number }>(prev: T, next: T): T {
+  if (prev.token !== undefined && next.token !== undefined) {
+    if (next.token < prev.token) return prev;
+    if (next.token === prev.token && !prev.running && next.running) return prev;
   }
-  return reply;
+  return next;
 }

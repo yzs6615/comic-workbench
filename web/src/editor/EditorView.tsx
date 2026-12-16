@@ -222,7 +222,7 @@ function Editor() {
       if (leavingNow.current) return;
       const command = (event as CustomEvent<string>).detail;
       if (command === 'translate') ed.openTranslation('chapter');
-      else if (command === 'retranslate') ed.retranslateSelected();
+      else if (command === 'retranslate') void ed.retranslateSelected();
       else if (command === 'history') ed.setHistoryOpen(true);
       else if (command === 'review') void ed.openReview();
       else if (command === 'export') ed.openExport();

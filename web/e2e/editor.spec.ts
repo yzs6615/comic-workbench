@@ -423,3 +423,42 @@ test('finding dialogue streams its progress and lands each page live', async ({ 
   // The whole scan is one undo step.
   await expect(page.locator('.cap-history button').first()).toHaveAttribute('title', /撤销/);
 });
+
+test('a scan\'s 开始 or 停止 answered after the scan ended does not show it running again', async ({ page }) => {
+  test.skip(!(await api<{ modelsAvailable: boolean }>('GET', '/api/bootstrap')).modelsAvailable, 'local models not installed');
+  test.setTimeout(240_000);
+  const scan = page.locator('.sb-scan');
+  const settled = async () => {
+    await page.waitForTimeout(800);
+    await expect(scan).toHaveCount(0);
+    await expect(page.locator('.cap-main')).not.toContainText('停止识别');
+    expect((await api<{ scan: { running: boolean } }>('GET', '/api/session/state')).scan.running).toBe(false);
+  };
+  for (const which of ['scan', 'scan/stop']) {
+    await page.goto('about:blank');                                 // the same address again would not reload
+    await fresh(page, 1);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const asked = { n: 0 };
+    await page.route(`**/api/session/${which}`, async (route) => {
+      if (route.request().method() !== 'POST' || ++asked.n > 1) return route.continue();
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response }).catch(() => undefined);
+    });
+    await expect(page.locator('.cap-main')).toContainText('自动找对白');
+    await page.locator('.cap-main').click();
+    await expect(scan).toBeVisible();
+    if (which === 'scan/stop') {
+      await expect(page.locator('.cap-main')).toContainText('停止识别');
+      await page.locator('.cap-main').click();
+    }
+    await expect.poll(() => asked.n).toBe(1);
+    // The scan ends (or stops) at the service and here, the answer still held.
+    await expect(scan).toHaveCount(0, { timeout: 150_000 });
+    await expect.poll(async () => (await api<{ scan: { running: boolean } }>('GET', '/api/session/state')).scan.running).toBe(false);
+    release();
+    await settled();
+    await page.unroute(`**/api/session/${which}`);
+  }
+});

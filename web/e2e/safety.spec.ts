@@ -1400,3 +1400,87 @@ test('a large-text change still waiting behind another when the page is reloaded
   await expect.poll(async () => (await api<{ prefs: { largeText: boolean } }>('GET', '/api/bootstrap')).prefs.largeText).toBe(false);
   await page.unroute('**/api/prefs');
 });
+
+test('the chapter open when the page loaded, answered after another was opened here, never takes the window back to it', async ({ page }) => {
+  await api('POST', '/api/projects/practice');
+  const first = (await session()).path;
+  await api('POST', '/api/projects/practice');
+  const second = (await session()).path;
+  await api('POST', '/api/projects/open', { path: first });          // open on the service as the page loads
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/bootstrap', async (route) => {
+    if (++asked.n > 1) return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await openWorkbench(page);
+  await expect.poll(() => asked.n).toBe(1);
+  await openRecent(page, second);
+  release();
+  await page.waitForTimeout(800);
+  await expect(page.locator('.tb-crumb .here')).toHaveAttribute('title', second);
+  expect((await session()).path).toBe(second);
+  const [one] = (await detail()).bubbles;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  await page.locator('#f-translation').fill('开页后打开的那章里改的译文');
+  await expect.poll(async () => (await detail()).bubbles[0].translation).toBe('开页后打开的那章里改的译文');
+  await page.unroute('**/api/bootstrap');
+});
+
+test('a chapter summary read as the chapter opened, answered after a line was made final, leaves 撤销 usable', async ({ page }) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const asked = { n: 0 };
+  await page.route('**/api/session/state', async (route) => {
+    if (route.request().method() !== 'GET' || ++asked.n > 1) return route.continue();
+    const response = await route.fetch();                          // nothing to undo yet
+    await held;
+    await route.fulfill({ response }).catch(() => undefined);
+  });
+  await practice(page);
+  await expect.poll(() => asked.n).toBeGreaterThan(0);
+  const undo = page.locator('.cap-history button').first();
+  await page.locator('#f-translation').press('Control+Enter');
+  await expect(undo).toBeEnabled();
+  release();
+  await page.waitForTimeout(800);
+  await expect(undo).toBeEnabled();
+  expect((await api<{ undo: { canUndo: boolean } }>('GET', '/api/session/state')).undo.canUndo).toBe(true);
+  await page.unroute('**/api/session/state');
+});
+
+test('a large-text change sent before a reload and reaching the service after the reloaded page\'s own does not undo it', async ({ page }) => {
+  await api('PUT', '/api/prefs', { largeText: false, theme: 'light' });
+  await api('POST', '/api/session/close');
+  await openWorkbench(page);
+  const prefs = async () => (await api<{ prefs: { largeText: boolean; theme: string } }>('GET', '/api/bootstrap')).prefs;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first: Record<string, unknown> | null = null;
+  const asked = { n: 0 };
+  await page.route('**/api/prefs', async (route) => {
+    if (route.request().method() !== 'PUT' || ++asked.n > 1) return route.continue();
+    first = route.request().postDataJSON();                       // held on its way: not at the service yet
+    await held;
+    await route.abort().catch(() => undefined);
+  });
+  await page.keyboard.press('Control+Shift+L');                    // large text on: held before the service
+  await expect.poll(() => asked.n).toBe(1);
+  await page.keyboard.press('Control+Shift+T');                    // the theme, then large text off: both
+  await page.keyboard.press('Control+Shift+L');                    // waiting behind it
+  await page.reload();
+  await page.locator('.app').waitFor();
+  // Sent as the page went (the theme shows it arrived), large text off with it.
+  await expect.poll(async () => (await prefs()).theme).toBe('dark');
+  expect((await prefs()).largeText).toBe(false);
+  release();
+  // The first change, made before the others, reaching the service only now.
+  expect(first).toMatchObject({ largeText: true });
+  await api('PUT', '/api/prefs', first);
+  expect((await prefs()).largeText).toBe(false);
+  await page.unroute('**/api/prefs');
+  await api('PUT', '/api/prefs', { largeText: false, theme: 'light' });
+});

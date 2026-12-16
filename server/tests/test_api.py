@@ -136,6 +136,27 @@ class ApiTest(unittest.TestCase):
             self.api("PUT", "/api/prefs", json={"theme": "light", "largeText": False})
         self.assertEqual(self.api("PUT", "/api/prefs", json={"theme": "neon"}).status_code, 400)
 
+    def test_a_change_made_earlier_and_arriving_later_does_not_undo_the_last_one(self):
+        def tint(value, stamp=None):
+            body = {"tint": value} if stamp is None else {"tint": value, "stamp": stamp}
+            reply = self.api("PUT", "/api/prefs", json=body)
+            self.assertEqual(reply.status_code, 200)
+            return reply.json()["tint"]
+        try:
+            self.assertTrue(tint(True, 2000))
+            self.assertFalse(tint(False, 3000))
+            # Made at 2500 (sent before a reload, held up on its way), heard after the change at 3000.
+            self.assertFalse(tint(True, 2500))
+            self.assertFalse(self.api("GET", "/api/bootstrap").json()["prefs"]["tint"])
+            # Only that setting is held to its last change: another in the same write still applies.
+            reply = self.api("PUT", "/api/prefs", json={"tint": True, "foldRoles": True, "stamp": 2600}).json()
+            self.assertFalse(reply["tint"])
+            self.assertTrue(reply["foldRoles"])
+            self.assertTrue(tint(True, 4000))
+        finally:
+            tint(False)
+            self.api("PUT", "/api/prefs", json={"foldRoles": False})
+
     def test_auto_switches_are_shared_with_desktop_window(self):
         self.api("PUT", "/api/prefs", json={"autoFind": False, "autoContinue": True})
         try:
