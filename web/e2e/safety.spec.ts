@@ -1641,3 +1641,55 @@ test('a size step sent, then taken back before its answer, is saved as taken bac
   await expect.poll(size).toBe(before);
   await page.unroute('**/api/session/pages/*/edit');
 });
+
+test('改用这一版 after the other window changed the line back shows the line as saved now, and Ctrl+Enter makes it final', async ({ page }) => {
+  await practice(page);
+  const d = await detail();
+  const [one] = d.bubbles;
+  const shown = one.translation;
+  await page.locator(`.insp-list .ln[data-id="${one.id}"]`).click();
+  const field = page.locator('#f-translation');
+  await expect(field).toHaveValue(shown);
+  await updateLine(d.page.id, one.id, { translation: '另一个窗口改的译文' });   // another window, no request held
+  await field.fill('这边写的第三种');
+  await field.blur();
+  const take = page.getByRole('button', { name: '改用这一版' });
+  await expect(take).toBeVisible();
+  await updateLine(d.page.id, one.id, { translation: shown });                    // and back again, before the choice
+  await take.click();
+  await expect(field).toHaveValue(shown);
+  await expect(page.locator('.sb-message')).toContainText('这句在别处又改了一次');
+  await field.press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles[0].state).toBe('confirmed');
+  expect((await detail()).bubbles[0].translation).toBe(shown);
+});
+
+test('Alt+↓ pressed, then a line chosen by hand at once: that line stays chosen and only it is made final', async ({ page }) => {
+  await api('PUT', '/api/prefs', {
+    theme: 'light', largeText: false, autoFind: false, tint: true, foldRoles: false,
+    foldLettering: false, railOpen: true, inspectorOpen: true, reviewMode: 'anomalies',
+  });
+  await api('POST', '/api/projects/practice');
+  const started = await api<{ id: string }>('POST', '/api/import/run', { paths: [path.join(RAW, '001.png')], intoCurrent: true });
+  await job(started.id);
+  const pageTwo = (await session()).pages[1].id;
+  const made = await api<{ selected: number }>('POST', `/api/session/pages/${pageTwo}/edit`,
+    { op: 'create', points: [[40, 40], [260, 40], [260, 150], [40, 150]] });
+  await updateLine(pageTwo, made.selected, { source: '第二页的原文', translation: '第二页的译文' });
+  await openWorkbench(page);
+  await page.locator('.cv-page').waitFor();
+  const d = await detail();
+  const [first, second] = d.bubbles;
+  const next = (await detail(1)).bubbles[0];                                      // the first line of page 2
+  await page.locator(`.insp-list .ln[data-id="${first.id}"]`).click();
+  const field = page.locator('#f-translation');
+  await field.fill('先改第一句');
+  await field.press('Alt+ArrowDown');
+  await page.locator(`.insp-list .ln[data-id="${second.id}"]`).click();           // no request held: just quick
+  await page.waitForTimeout(800);
+  await expect(page.locator(`.insp-list .ln[data-id="${second.id}"]`)).toHaveAttribute('aria-selected', 'true');
+  await page.locator('#f-translation').press('Control+Enter');
+  await expect.poll(async () => (await detail()).bubbles.find((b) => b.id === second.id)!.state).toBe('confirmed');
+  expect((await detail()).bubbles.find((b) => b.id === first.id)!.translation).toBe('先改第一句');
+  expect((await detail(1)).bubbles[0].state).toBe(next.state);
+});

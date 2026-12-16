@@ -292,6 +292,32 @@ class ReaderTest(unittest.TestCase):
         self.assertNotEqual(key_again, key)
         self.assertNotEqual(preview_again, preview)
 
+    def test_a_line_corrected_after_another_project_was_copied_over_the_open_chapter_is_not_saved(self):
+        book, (path,) = self.book("被覆盖的章")
+        other = self.chapter("覆盖用的另一份", color="#2040C0")    # same pages, versions and lines
+        opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
+        page = opened["pages"][0]
+        bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
+        edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        # Renaming the open file away is refused on Windows; copying over it in place is not.
+        shutil.copyfile(other, path)
+        self.refused("POST", "/api/reader/save", 400, "换成另一份", json={
+            "pageId": page["id"], "bubbleId": bubble, "base": edit["base"], "fields": {"translation": "只给红色这份的译文"}})
+        self.ctx.core.run(self.ctx.reader.close)
+
+        def first_line(of):
+            with closing(Project.open(of, readonly=True)) as project:
+                return project.bubbles(project.pages()[0].id)[0]
+        line = self.ctx.core.run(lambda: first_line(path))
+        self.assertEqual((line.translation, line.translation_state), ("译文1", "confirmed"))
+
+        # Opened again, the chapter is the file now at the path, and saves as usual.
+        opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
+        edit = self.ok("GET", f"/api/reader/pages/{page['id']}/bubbles/{bubble}")
+        saved = self.ok("POST", "/api/reader/save", json={
+            "pageId": page["id"], "bubbleId": bubble, "base": edit["base"], "fields": {"translation": "重开后改的译文"}})
+        self.assertTrue(saved["saved"])
+
     def test_a_line_s_preview_shows_its_neighbours_as_they_are_now(self):
         book, (path,) = self.book("邻句")
 

@@ -594,8 +594,16 @@ function useEditorState() {
     [goToPage, say],
   );
 
+  /** Still on the line ``from`` names (no other line or page chosen since). */
+  const stillAt = useCallback(
+    (from: { page: number | null; line: number | null }) =>
+      live.current.pageId === from.page && live.current.selectedId === from.line,
+    [],
+  );
+
   const stepRegion = useCallback(
-    (step: number, editField = false) => {
+    (step: number, editField = false, from?: { page: number | null; line: number | null }) => {
+      if (from && !stillAt(from)) return;              // another line was chosen meanwhile: it stays
       const { lines: l, pageId: p, selectedId: s } = live.current;
       const place = neighbourLine(l, live.current.session.pages.map((x) => x.id), p, s, step);
       if (!place) {
@@ -604,7 +612,7 @@ function useEditorState() {
       }
       void goToLine(place[0], place[1], editField);
     },
-    [goToLine, say],
+    [goToLine, say, stillAt],
   );
 
   const jumpTo = useCallback(
@@ -1800,7 +1808,7 @@ function useEditorState() {
     effectEdit, setEffectEdit, effectsPreview, setEffectsPreview, startEffectDraw, editEffect, saveEffect, toggleEffect,
     deleteEffect, setEffectsLayer,
     setPeek, setOriginal, setZoom, setMenu, setHelpOpen, setRenaming, setOcrResult, setRefindAsk, setOcrLanguage,
-    setFocusRequest, select, pick, activate, edit, post, loadPage, reloadShown, refreshState, goToPage, goToLine, stepPage,
+    setFocusRequest, select, pick, activate, edit, post, loadPage, reloadShown, refreshState, goToPage, goToLine, stepPage, stillAt,
     stepRegion, nextDoubt, nextReview, resolveDoubt, adoptDoubt, setReviewMode, jumpTo, jumpToStatus, editTranslation, focusCanvas, setMode, toggleMode,
     startDraw, drawShape, cancelDraw, startSplit, startMerge, strokeDone, confirmSplit, pickMerge, confirmMerge,
     deleteSelected, reshape, moveRegion, resetMasks, confirmNext, confirmPage, history, copyBubble, duplicateBubble,

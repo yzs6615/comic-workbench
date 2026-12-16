@@ -228,7 +228,10 @@ export class Drafts {
   keepMine(page: number, id: number): Promise<boolean> {
     const line = this.lines.get(keyOf(page, id));
     if (!line?.refusal?.theirs) return Promise.resolve(false);
+    // The refusal was the service's word, newer than the page last read: later reads are told
+    // apart from it (a change back to what the page showed before is a change, too).
     Object.assign(line.known, line.refusal.theirs);
+    Object.assign(line.seen, line.refusal.theirs);
     line.refusal = null;
     line.due = true;
     this.changed();
@@ -241,6 +244,7 @@ export class Drafts {
     if (!line?.refusal?.theirs) return Promise.resolve(true);
     const theirs = line.refusal.theirs;
     Object.assign(line.known, theirs);
+    Object.assign(line.seen, theirs);                  // as in keepMine: the page read next is compared with it
     for (const f of Object.keys(theirs) as Field[]) delete line.typed[f];
     line.refusal = null;
     line.due = hasTyped(line);

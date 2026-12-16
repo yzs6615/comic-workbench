@@ -66,6 +66,14 @@ def _stamp(project, page_id) -> str:
     return hashlib.sha1(repr(parts).encode("utf-8")).hexdigest()[:16]
 
 
+REPLACED = "本章的工程文件已在别处被换成另一份，这句没有保存。请回到书架重新打开本章，再改这一句。"
+
+
+def _picture(data: bytes) -> bytes:
+    """A page picture's fingerprint."""
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
 def _file_identity(path) -> tuple:
     """Which file a chapter's path held when it was opened: another project copied over the same
     path (same page numbers and versions, other pictures) is another file to every cache."""
@@ -92,6 +100,8 @@ class Reader:
         self.project: Project | None = None
         # The opened file's identity (_file_identity): part of every cache key below.
         self._file: tuple = ()
+        # Each page's picture as the chapter was opened (_picture): a save checks the file it writes.
+        self._pictures: dict[int, bytes] = {}
         self._pages: OrderedDict = OrderedDict()   # (path, page id, stamp) → encoded translated page
         self._sources: OrderedDict = OrderedDict()  # (path, page id, version) → QImage
         self._drafts: OrderedDict = OrderedDict()   # key → PNG of the draft preview
@@ -226,10 +236,13 @@ class Reader:
         if chapter is not None:
             try:
                 self._file = _file_identity(chapter.path)
+                self._pictures = {}
                 self.project = Project.open(chapter.path, readonly=True)
                 with self.project.transaction():
                     for page in self.project.pages():
-                        size = _size(self.project.image_bytes(page.id))
+                        data = self.project.image_bytes(page.id)
+                        self._pictures[page.id] = _picture(data)
+                        size = _size(data)
                         pages.append({"id": page.id, "name": page.name, "width": size.width(),
                                       "height": size.height(), "stamp": _stamp(self.project, page.id)})
                 message = NO_PAGES
@@ -447,6 +460,12 @@ class Reader:
         writer = Project.open(path)
         try:
             with writer.transaction():
+                # The file at the path is the one that was opened: another project copied over it in
+                # place (Windows refuses renaming an open file, not overwriting it) keeps the old pages
+                # on screen here, while the words would go into the other one.
+                shown = self._pictures.get(page_id)
+                if shown is not None and _picture(writer.image_bytes(page_id)) != shown:
+                    raise ValueError(REPLACED)
                 check_bubble_secret_constraint(writer, original.id, draft.translation)
                 writer.update_bubble(draft, expected=original)
         finally:

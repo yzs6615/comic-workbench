@@ -40,15 +40,23 @@ function useDrafts(bubble: BubbleData | null) {
   }, [drafts, page, id]);
   // 改用这一版: once taken (and anything else typed in the line saved), the page is read again, so the
   // canvas and every check (定稿 needs a translation) see the line as it now is.
+  // Changed elsewhere once more meanwhile: the line shows what is saved now, and says so.
   const { reloadShown } = ed;
+  const wb = useWorkbench();
   const takeTheirs = useCallback(() => {
     if (page === null || id === null) return;
-    void drafts.takeTheirs(page, id).then(() => void reloadShown());
-  }, [drafts, page, id, reloadShown]);
+    const theirs = view?.refusal?.theirs ?? {};
+    void drafts.takeTheirs(page, id).then(async () => {
+      await reloadShown();
+      const now = drafts.saved(page, id);
+      if (now && (Object.keys(theirs) as Field[]).some((f) => now[f] !== theirs[f])) {
+        wb.say('这句在别处又改了一次，现在显示的是刚保存的版本。', 'info', 8000);
+      }
+    });
+  }, [drafts, page, id, reloadShown, view?.refusal?.theirs, wb]);
 
   // While a translation runs the desktop window greyed itself out; here the fields only read.
   // Leaving the chapter (its saves waited for, the chapter being closed): nothing new is typed.
-  const wb = useWorkbench();
   const locked = wb.translate.running || wb.leaving;
   const bind = (field: Field) => ({
     value: view?.words[field] ?? '',
@@ -77,9 +85,11 @@ function useFieldKeys(flush: () => Promise<boolean>, retry: () => Promise<boolea
       event.preventDefault();
       event.stopPropagation();
       const step = event.key === 'ArrowDown' ? 1 : -1;
+      // From the line it was pressed on: a line chosen by hand while the words were being saved stays.
+      const from = { page: ed.pageId, line: ed.selectedId };
       void flush().then((ok) => {
-        if (ok) ed.stepRegion(step, true);
-        else ed.setFocusRequest({ field: 'translation', stamp: Date.now() });
+        if (ok) ed.stepRegion(step, true, from);
+        else if (ed.stillAt(from)) ed.setFocusRequest({ field: 'translation', stamp: Date.now() });
       });
     } else if (event.key === 'Escape' && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
