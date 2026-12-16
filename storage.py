@@ -1658,6 +1658,12 @@ class Project:
             raise KeyError(f"找不到页面 {page_id}。")
         return row["image"]
 
+    def picture_marks(self) -> dict[int, tuple]:
+        """Each page's imported picture (never changed once imported), told apart cheaply: its
+        length and its first and last 4 KiB. Tells this project's file from another put in its place."""
+        return {row[0]: tuple(row[1:]) for row in self._connection.execute(
+            "SELECT id, length(image), substr(image, 1, 4096), substr(image, -4096) FROM pages")}
+
     def bubbles(self, page_id: int) -> list[Bubble]:
         rows = self._connection.execute(
             """SELECT b.*, COALESCE(r.revision, 0) AS review_revision

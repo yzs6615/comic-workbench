@@ -97,13 +97,14 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(job["status"], "done", job.get("error"))
         return job["result"]
 
-    def chapter(self, name: str, pages: int = 2, color: str = "#FFFFFF") -> Path:
-        """A chapter project of ``pages`` pages with one translated line each; left open in the session."""
+    def chapter(self, name: str, pages: int = 2, color: str = "#FFFFFF", colors: tuple = ()) -> Path:
+        """A chapter project of ``pages`` pages with one translated line each; left open in the session.
+        ``colors`` gives the pages their own pictures (``color`` for the rest)."""
         folder = self.root / f"{name}-{time.monotonic_ns()}"
         folder.mkdir()
-        data = self.ctx.core.run(lambda: png(color=color))
         for i in range(1, pages + 1):
-            (folder / f"{i:02d}.png").write_bytes(data)
+            shade = colors[i - 1] if i <= len(colors) else color
+            (folder / f"{i:02d}.png").write_bytes(self.ctx.core.run(lambda: png(color=shade)))
         self.wait(self.ok("POST", "/api/import/run", json={"paths": [str(folder)]}))
 
         def fill():
@@ -293,8 +294,15 @@ class ReaderTest(unittest.TestCase):
         self.assertNotEqual(preview_again, preview)
 
     def test_a_line_corrected_after_another_project_was_copied_over_the_open_chapter_is_not_saved(self):
-        book, (path,) = self.book("被覆盖的章")
-        other = self.chapter("覆盖用的另一份", color="#2040C0")    # same pages, versions and lines
+        self.copied_over_is_refused("被覆盖的章", colors=("#2040C0", "#2040C0"))
+
+    def test_another_version_with_the_same_page_but_other_pages_copied_over_is_refused_too(self):
+        # The page being corrected is the same picture with the same lines; the next page is not.
+        self.copied_over_is_refused("被另一版覆盖的章", colors=("#FFFFFF", "#2040C0"))
+
+    def copied_over_is_refused(self, name, colors):
+        book, (path,) = self.book(name)
+        other = self.chapter(f"{name}的另一份", colors=colors)      # same page numbers, versions and lines
         opened = self.ok("POST", "/api/reader/open", json={"bookId": book})
         page = opened["pages"][0]
         bubble = self.ok("GET", f"/api/reader/pages/{page['id']}")["regions"][0]["id"]
